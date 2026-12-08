@@ -59,3 +59,11 @@ lean_lib «LeanInferProofs» where
 lean_exe «linfer» where
   root := `LeanInfer.Driver.Main
   supportInterpreter := false
+
+lean_exe «linfer-hexagon-emit» where
+  root := `LeanInfer.Hexagon.EmitCli
+  supportInterpreter := false
+
+lean_exe «linfer-cpu-test» where
+  root := `LeanInfer.Cpu.TileRef
+  supportInterpreter := false

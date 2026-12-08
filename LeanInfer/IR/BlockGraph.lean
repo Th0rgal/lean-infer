@@ -44,7 +44,8 @@ def tiledBytes (fmt : QuantFormat) (rows cols : Nat) : Nat :=
       let numSuperTiles := (numTiles + 3) / 4
       numSuperTiles * fmt.superTileBytes
     | .hqPage4K =>
-      let pages := (rows + 59) / 60
+      let rowSlots := (cols + 127) / 128
+      let pages := (rows * rowSlots + 59) / 60
       pages * 4096
     | .bf16 =>
       let raw := rows * cols * 2
@@ -133,14 +134,16 @@ inductive ChannelMixOp where
     packed into 4096-byte UFS 4.0 flash pages (`60` rows x `64 B` slot = `3840 B` + `240 B`
     FP16 group-64 scales + `16 B` header/CRC = `4096 B`, 64-byte slot alignment, zero page straddling). -/
 structure EngramHookSpec where
-  anchorLayer    : Nat
-  numHashHeads   : Nat
-  numRows        : Nat
-  embedDim       : Nat
-  rowPackedBytes : Nat
-  slotAlignBytes : Nat
-  rowsPerPage    : Nat
-  pageBytes      : Nat := 4096
+  anchorLayer      : Nat
+  numHashHeads     : Nat
+  numRows          : Nat
+  embedDim         : Nat
+  rowPackedBytes   : Nat
+  slotAlignBytes   : Nat
+  rowsPerPage      : Nat
+  scaleBytesPerRow : Nat := 4
+  headerBytes      : Nat := 16
+  pageBytes        : Nat := 4096
   deriving Repr, DecidableEq, Inhabited, BEq
 
 /-- Built-in Multi-Token Prediction (`blk.40` MTP) speculative verification head

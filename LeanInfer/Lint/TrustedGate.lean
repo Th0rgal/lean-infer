@@ -156,7 +156,8 @@ def checkCoreLayering (relPath content : String) : List String :=
     let clean := stripLeanCommentsAndStrings content
     clean.splitOn "\n" |>.filterMap fun raw =>
       let words := (raw.splitOn " " |>.flatMap (·.splitOn "\t")).filter (!·.isEmpty)
-      match words with
+      let words' := words.dropWhile (fun w => w == "public" || w == "private" || w == "meta")
+      match words' with
       | "import" :: modName :: _ =>
         if modName == "Lean" || modName.startsWith "Lean." ||
            modName.startsWith "LeanInfer.Proofs" || modName == "LeanInferProofs" ||
@@ -175,6 +176,7 @@ private def isNativeTcbArtifact (relPath : String) : Bool :=
   relPath.endsWith ".cc" || relPath.endsWith ".cpp" || relPath.endsWith ".hpp" ||
   relPath.endsWith ".S" || relPath.endsWith ".s" ||
   relPath.endsWith ".ll" || relPath.endsWith ".bc" ||
+  relPath.endsWith ".o" || relPath.endsWith ".elf" || relPath.endsWith ".skel" ||
   relPath.endsWith ".a" || relPath.endsWith ".so"
 
 private partial def collectFilesRec (root : System.FilePath) (relPrefix : String) : IO (List String) := do

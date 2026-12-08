@@ -15,14 +15,14 @@ open LeanInfer.Spec
 open LeanNative.Backend.TargetIR
 open LeanNative.Backend.LLVMAst
 
-/-- Decidable check corresponding 1-to-1 to `AllowedCDSPInstr m allowedExterns ins`. -/
-def isAllowedCDSPInstr (m : LLVMModule) (allowedExterns : List LLVMExtern) : LLVMInstr → Bool
+/-- Decidable check corresponding 1-to-1 to `AllowedCDSPInstr m ins`. -/
+def isAllowedCDSPInstr (m : LLVMModule) : LLVMInstr → Bool
   | .alloca .. => false
   | .call _ retTy callee args _ =>
     let argTys := args.map Prod.fst
     let internalOk := m.fns.any fun fn =>
       fn.name == callee && fn.retTy == retTy && fn.params.map (·.ty) == argTys
-    let externOk := allowedExterns.any fun ext =>
+    let externOk := m.externs.any fun ext =>
       ext.name == callee && ext.retTy == retTy && ext.paramTys == argTys
     internalOk || externOk
   | _ => true
@@ -44,7 +44,7 @@ def isFreestandingHexagonModule
   m.externs.all (fun ext => allowedExterns.contains ext) &&
   m.fns.all fun fn =>
     fn.blocks.all fun blk =>
-      blk.body.all (isAllowedCDSPInstr m allowedExterns)
+      blk.body.all (isAllowedCDSPInstr m)
 
 private def i32Op (n : Nat) : Operand :=
   .constInt .i32 (BitVec.ofNat 32 n)
@@ -126,7 +126,17 @@ def lowerFusedLayerModule
      expertBytes > arena.dmaPongB.byteLen ||
      arena.totalBytes > target.sramBytes ||
      arena.totalBytes > i32Max ||
-     maxExpertOff > i32Max then
+     maxExpertOff > i32Max ||
+     arena.activationResidual.endOffset > arena.totalBytes ||
+     arena.dmaPingA.endOffset > arena.totalBytes ||
+     arena.dmaPongB.endOffset > arena.totalBytes ||
+     arena.deltaNetState.endOffset > arena.totalBytes ||
+     arena.qsaScratchAndRouter.endOffset > arena.totalBytes ||
+     arena.prologueLoadSlice != arena.dmaPingA ||
+     !(arena.pingPongSteps.all fun s =>
+       (s.computeReadSlice == arena.dmaPingA || s.computeReadSlice == arena.dmaPongB) &&
+       (s.dmaWriteSlice == arena.dmaPingA || s.dmaWriteSlice == arena.dmaPongB) &&
+       s.computeReadSlice != s.dmaWriteSlice) then
     none
   else
     let gepVtcm (off : Nat) (dst : String) : LLVMInstr :=

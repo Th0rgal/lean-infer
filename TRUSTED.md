@@ -17,10 +17,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_abi.h`, 108 lines, fnv1a64=0xa838635fd3f44abd
 
-- **Does:** Declares the 6 closed CDSP leaf micro-kernel C prototypes (`linfer_hvx_rmsnorm_fwht`,
-  `linfer_hmx_gemm_qtile`, `linfer_hvx_moe_router_swiglu`, `linfer_hmx_deltanet_chunk`,
-  `linfer_hvx_qsa_block4_flash`, `linfer_vtcm_dma_pingpong`) corresponding 1-to-1 to
-  `LeanInfer/Hexagon/ABI.lean` (`cdspLeafExterns`).
+- **Does:** Declares the 8 closed CDSP leaf micro-kernel C prototypes (`linfer_hvx_rmsnorm_fwht`,
+  `linfer_hmx_gemm_qtile`, `linfer_hvx_moe_route_topk`, `linfer_hvx_swiglu_fwht`,
+  `linfer_hvx_hc_weighted_accum`, `linfer_hmx_deltanet_chunk`, `linfer_hvx_qsa_block4_flash`,
+  `linfer_vtcm_dma_transfer`) corresponding 1-to-1 to `LeanInfer/Hexagon/ABI.lean` (`cdspLeafExterns`).
 - **Trusted:** Each leaf C prototype matches the exact pointer/32-bit integer calling convention emitted
   by `LeanInfer.Hexagon.Lower` into `hexagon-unknown-none-elf` `LLVMModule`s.
 - **Not tested:** On-device QuRT user-DMA cycle timing and HMX crouton execution (delivered and verified

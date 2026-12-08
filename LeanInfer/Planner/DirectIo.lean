@@ -45,7 +45,7 @@ def planEngramPageRead
     none
   else if hook.rowPackedBytes % hook.slotAlignBytes != 0 then
     none
-  else if hook.rowsPerPage * hook.rowPackedBytes > hook.pageBytes then
+  else if hook.rowsPerPage * (hook.rowPackedBytes + hook.scaleBytesPerRow) + hook.headerBytes > hook.pageBytes then
     none
   else if headIdx ≥ hook.numHashHeads || rowIdx ≥ hook.numRows then
     none
