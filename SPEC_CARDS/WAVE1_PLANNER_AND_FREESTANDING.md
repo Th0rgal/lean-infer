@@ -20,7 +20,7 @@
 | Requirement | Lean Declaration | Guarantee |
 | :--- | :--- | :--- |
 | **8 MiB VTCM bounds, 128B HVX guard bands, prologue load & wait-barrier DMA ping-pong** | `SramArenaSound` (`LeanInfer/Spec.lean`) | All 5 regions fit inside `target.sramBytes` and `< 2^31`, are 128B-aligned and separated by `>= 128 B` guard bands; prologue loads slot 0 into `dmaPingA` on channel 0; every step `k` waits on channel `k % 2` before reading `computeReadSlice`, prefetches `k + 1` iff `k + 1 < N`, and writes DMA strictly separated from compute, residual, DeltaNet state, and QSA scratch. |
-| **1-to-1 tensor packing, pairwise bank non-overlap, `< 2^31` signed-`i32` safety & `rpcmem` conservation** | `VaBankPlanSound` (`LeanInfer/Spec.lean`) | `List.Forall₂` tensor↔binding match, `Nodup` bank IDs, exact `pinnedBytes` (`<= maxPinnedRpcmemBytes`) and `totalBytes` sums, 4096B bank alignment, `< 2^31` 32-bit bank ceiling, and `List.Pairwise` non-overlapping bindings per bank. |
+| **1-to-1 tensor packing, pairwise bank non-overlap, `< 2^31` signed-`i32` safety & `rpcmem` conservation** | `VaBankPlanSound` (`LeanInfer/Spec.lean`) | Exact `plan.bindings.map ... = tensors.map ...` 1-to-1 tensor↔binding match, `Nodup` bank IDs, exact `pinnedBytes` (`<= maxPinnedRpcmemBytes`) and `totalBytes` sums, 4096B bank alignment, `< 2^31` 32-bit bank ceiling, and `List.Pairwise` non-overlapping bindings per bank. |
 | **3-leg 4096B `O_DIRECT` alignment, exact `rowIdx` slot math & whole-file adequacy** | `DirectIoReadSound` (`LeanInfer/Spec.lean`) | `bufferAlign`, `pageOffset`, and `byteLen` (`= 4096`) are nonzero multiples of 4096 B; `pageOffset`, `inPageSlot`, `slotByteOff` (`slotAlignBytes`-aligned), and `slotByteLen` match `rowIdx` arithmetic identically; `fileTotalBytes` covers all `ceil(numRows / rowsPerPage)` pages. |
 | **Zero-`alloca`, zero-global, duplicate-free freestanding CDSP `LLVMModule`** | `FreestandingCDSPModuleSound` (`LeanInfer/Spec.lean`) | Exact `hexagon-unknown-none-elf` triple & 32-bit data layout, `globals = []`, `Nodup` allowlisted externs, zero `.alloca`, and every `.call` matches an internal `m.fns` function or an exact signature-verified `cdspLeafExterns` entry. |
 
@@ -29,8 +29,11 @@
 - **Proved (`kernel-checked`, `0 sorryAx`, `0 native_decide`, audited by `#verify_lean_infer_axioms`)**:
   - `planSramArena_sound` & `qwen4HexagonVtcm_sound` (`LeanInfer/Proofs/SramProofs.lean`)
   - `planVaBanks_sound` (`LeanInfer/Proofs/VaBankProofs.lean`)
-  - `planEngramPageRead_sound` (`LeanInfer/Proofs/DirectIoProofs.lean`)
+  - `planEngramPageRead_sound` & `qwen4EngramSample_nonvacuous` (`LeanInfer/Proofs/DirectIoProofs.lean`)
   - `isFreestandingHexagonModule_iff_sound` & `lowerFusedLayerModule_sound` (`LeanInfer/Proofs/HexagonFreestandingProofs.lean`)
+- **Tested (`linfer self-test`, `linfer-cpu-test`, `linfer-hexagon-emit | clang -target hexagon-unknown-none-elf`)**:
+  - 56 CPU differential self-tests in `LeanInfer/Cpu/TileRef.lean` (`fwhtNormalized?` involution, `(1+w)` RMSNorm, 4-tile `HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile pack/unpack/Hadamard-GEMM, and `HQ_PAGE` 4096B CRC32 Engram flash-page extraction)
+  - Freestanding Hexagon VLIW packet assembly codegen (`linfer_cdsp_fused_layer_step`)
 - **Counterexample / Mutant-Refuted (`LeanInfer/Proofs/Mutants.lean`)**:
   - `overlappingPingPongMutant_not_sound` & `missingGuardBandMutant_not_sound`
   - `aliasedBankBindingsMutant_not_sound`, `forgedPinnedBytesMutant_not_sound` & `signedI32OverflowBankMutant_not_sound`
