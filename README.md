@@ -2,7 +2,7 @@
 
 Formally verified bare-metal LLM inference compiler and runtime in Lean 4 (`v4.36.0`), built on [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) and [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
 
-`lean-infer` separates **declarative model plugins** (`LeanInfer/Models/*`, e.g., `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`) from **opt-in hardware backend targets** (`LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`), statically proving on-chip SRAM/VTCM ping-pong DMA disjointness, 32-bit CDSP `<= 3.5 GiB` FastRPC VA bank bounds, zero-straddle 4 KB UFS `O_DIRECT` flash-page lookups, and zero-allocation freestanding CDSP `LLVMAst` codegen (`0 sorryAx`, `0 native_decide`, zero Rust, line-locked minimal C TCB in [`TRUSTED.md`](TRUSTED.md)).
+`lean-infer` separates **declarative model plugins** (`LeanInfer/Models/*`, e.g., `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`) from **opt-in hardware backend targets** (`LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`), statically proving on-chip SRAM/VTCM ping-pong DMA disjointness, 32-bit CDSP `< 2 GiB` (`1920 MiB`, signed-`i32`-safe) FastRPC VA bank bounds, zero-straddle 4 KB UFS `O_DIRECT` flash-page lookups, and zero-allocation freestanding CDSP `LLVMAst` codegen (`0 sorryAx`, `0 native_decide`, zero Rust, line + FNV-1a-64 content-locked minimal C TCB in [`TRUSTED.md`](TRUSTED.md)).
 
 ## Modular Lake Targets
 

@@ -43,7 +43,15 @@ theorem planEngramPageRead_sound (hook : EngramHookSpec) (fileTotalBytes bufferA
       simpa using h_alignH
     have h_rowmod : hook.rowPackedBytes % hook.slotAlignBytes = 0 := by
       simpa using h_rowmodH
-    have h_fit : hook.rowsPerPage * hook.rowPackedBytes ≤ hook.pageBytes := by omega
+    have h_meta_fit :
+        hook.rowsPerPage * (hook.rowPackedBytes + hook.scaleBytesPerRow) + hook.headerBytes
+          ≤ hook.pageBytes := by
+      omega
+    have h_payload_le_page : hook.rowsPerPage * hook.rowPackedBytes ≤ hook.pageBytes := by
+      have hmul : hook.rowsPerPage * hook.rowPackedBytes ≤
+          hook.rowsPerPage * (hook.rowPackedBytes + hook.scaleBytesPerRow) :=
+        Nat.mul_le_mul_left _ (Nat.le_add_right _ _)
+      omega
     have h_total : (hook.numRows + hook.rowsPerPage - 1) / hook.rowsPerPage * hook.pageBytes
         ≤ fileTotalBytes := by omega
     have hb_false : (decide (headIdx ≥ hook.numHashHeads) || decide (rowIdx ≥ hook.numRows)) = false := by
@@ -68,8 +76,9 @@ theorem planEngramPageRead_sound (hook : EngramHookSpec) (fileTotalBytes bufferA
         (Nat.dvd_iff_mod_eq_zero).mpr h_rowmod
       exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hdvd (Nat.dvd_mul_left _ _))
     have h_mod_lt : rowIdx % hook.rowsPerPage < hook.rowsPerPage := Nat.mod_lt _ h_rpp_pos
-    have h_slotfit : rowIdx % hook.rowsPerPage * hook.rowPackedBytes + hook.rowPackedBytes
-        ≤ ufsDirectPageAlign := by
+    have h_slot_payload :
+        rowIdx % hook.rowsPerPage * hook.rowPackedBytes + hook.rowPackedBytes
+          ≤ hook.rowsPerPage * hook.rowPackedBytes := by
       have h1 : (rowIdx % hook.rowsPerPage + 1) ≤ hook.rowsPerPage := by omega
       have h2 : (rowIdx % hook.rowsPerPage + 1) * hook.rowPackedBytes
           ≤ hook.rowsPerPage * hook.rowPackedBytes :=
@@ -83,16 +92,13 @@ theorem planEngramPageRead_sound (hook : EngramHookSpec) (fileTotalBytes bufferA
           = rowIdx / hook.rowsPerPage * ufsDirectPageAlign := by rw [h_page]
       rw [heq]
       exact Nat.mul_mod_left _ _
-    refine ⟨h_page, h_rpp_pos, h_rpb_pos, h_sa_pos, h_head, h_row, h_ba_pos, h_align,
-      h_pagealign, h_page, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · show (rowIdx % hook.rowsPerPage * hook.rowPackedBytes) % hook.slotAlignBytes = 0
-      exact h_slotmod
-    · show rowIdx % hook.rowsPerPage * hook.rowPackedBytes + hook.rowPackedBytes ≤ hook.pageBytes
-      omega
-    · show (hook.numRows + hook.rowsPerPage - 1) / hook.rowsPerPage * hook.pageBytes ≤ fileTotalBytes
-      exact h_total
-    · show rowIdx / hook.rowsPerPage * hook.pageBytes + hook.pageBytes ≤ fileTotalBytes
-      exact h_pageH
+    refine ⟨h_page, h_rpp_pos, h_rpb_pos, h_sa_pos, h_meta_fit, h_head, h_row, h_ba_pos, h_align,
+      h_pagealign, h_page, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+    · exact h_slotmod
+    · exact h_slot_payload
+    · exact Nat.le_trans h_slot_payload h_payload_le_page
+    · exact h_total
+    · exact h_pageH
   · simp at h
 
 theorem qwen4EngramSample_nonvacuous :

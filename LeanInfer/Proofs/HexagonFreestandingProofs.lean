@@ -1,5 +1,6 @@
 import LeanInfer.Spec
 import LeanInfer.Hexagon.Lower
+import LeanInfer.Hexagon.EmitCli
 
 namespace LeanInfer.Proofs
 
@@ -20,8 +21,8 @@ private theorem contains_eq_false_iff_not_mem {α : Type} [DecidableEq α] (l : 
   rw [← Bool.not_eq_true, contains_eq_true_iff_mem]
 
 private theorem isAllowedCDSPInstr_iff
-    (m : LLVMModule) (allowed : List LLVMExtern) (ins : LLVMInstr) :
-    isAllowedCDSPInstr m allowed ins = true ↔ AllowedCDSPInstr m allowed ins := by
+    (m : LLVMModule) (ins : LLVMInstr) :
+    isAllowedCDSPInstr m ins = true ↔ AllowedCDSPInstr m ins := by
   cases ins with
   | alloca _ _ _ =>
     simp [isAllowedCDSPInstr, AllowedCDSPInstr]
@@ -62,28 +63,31 @@ theorem isFreestandingHexagonModule_iff_sound
     exact (nodup_of_bool_checker _ rfl (fun _ _ => rfl) _).mpr hNoDup
 
 private theorem allowed_call_rmsnorm_fwht
-    (m : LLVMModule) (args : List (LLVMType × Operand))
+    (m : LLVMModule)
+    (hExt : cdspLeafExterns[0]! ∈ m.externs)
+    (args : List (LLVMType × Operand))
     (hArgs : args.map Prod.fst = [.ptr 0, .ptr 0, .ptr 0, .ptr 0, .int .i32, .int .i32, .int .i32, .int .i32]) :
-    AllowedCDSPInstr m cdspLeafExterns (.call none .void "linfer_hvx_rmsnorm_fwht" args .ccc) := by
+    AllowedCDSPInstr m (.call none .void "linfer_hvx_rmsnorm_fwht" args .ccc) := by
   right
-  refine ⟨cdspLeafExterns[0]!, ?_, rfl, rfl, hArgs.symm⟩
-  decide
+  exact ⟨cdspLeafExterns[0]!, hExt, rfl, rfl, hArgs.symm⟩
 
 private theorem allowed_call_hmx_gemm_qtile
-    (m : LLVMModule) (args : List (LLVMType × Operand))
+    (m : LLVMModule)
+    (hExt : cdspLeafExterns[1]! ∈ m.externs)
+    (args : List (LLVMType × Operand))
     (hArgs : args.map Prod.fst = [.ptr 0, .ptr 0, .ptr 0, .int .i32, .int .i32, .int .i32, .int .i32, .int .i32, .int .i32]) :
-    AllowedCDSPInstr m cdspLeafExterns (.call none .void "linfer_hmx_gemm_qtile" args .ccc) := by
+    AllowedCDSPInstr m (.call none .void "linfer_hmx_gemm_qtile" args .ccc) := by
   right
-  refine ⟨cdspLeafExterns[1]!, ?_, rfl, rfl, hArgs.symm⟩
-  decide
+  exact ⟨cdspLeafExterns[1]!, hExt, rfl, rfl, hArgs.symm⟩
 
 private theorem allowed_call_vtcm_dma_transfer
-    (m : LLVMModule) (args : List (LLVMType × Operand))
+    (m : LLVMModule)
+    (hExt : cdspLeafExterns[7]! ∈ m.externs)
+    (args : List (LLVMType × Operand))
     (hArgs : args.map Prod.fst = [.ptr 0, .ptr 0, .int .i32, .int .i32, .int .i32, .int .i32, .int .i32]) :
-    AllowedCDSPInstr m cdspLeafExterns (.call none .void "linfer_vtcm_dma_transfer" args .ccc) := by
+    AllowedCDSPInstr m (.call none .void "linfer_vtcm_dma_transfer" args .ccc) := by
   right
-  refine ⟨cdspLeafExterns[7]!, ?_, rfl, rfl, hArgs.symm⟩
-  decide
+  exact ⟨cdspLeafExterns[7]!, hExt, rfl, rfl, hArgs.symm⟩
 
 private theorem mem_pair_of_eq {α : Type} {x a b : α} {l : List α}
     (hEq : l = [a, b]) (hMem : x ∈ l) : x = a ∨ x = b := by
@@ -114,6 +118,9 @@ theorem lowerFusedLayerModule_sound
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hExt
         rcases hExt with rfl | rfl | rfl <;> decide
       · intro fn hFn blk hBlk ins hIns
+        have hE0 : cdspLeafExterns[0]! ∈ [cdspLeafExterns[0]!, cdspLeafExterns[1]!, cdspLeafExterns[7]!] := by simp
+        have hE1 : cdspLeafExterns[1]! ∈ [cdspLeafExterns[0]!, cdspLeafExterns[1]!, cdspLeafExterns[7]!] := by simp
+        have hE7 : cdspLeafExterns[7]! ∈ [cdspLeafExterns[0]!, cdspLeafExterns[1]!, cdspLeafExterns[7]!] := by simp
         simp only [List.mem_singleton] at hFn
         subst hFn
         simp only [List.mem_singleton] at hBlk
@@ -128,25 +135,45 @@ theorem lowerFusedLayerModule_sound
           · trivial
           · trivial
           · trivial
-          · exact allowed_call_rmsnorm_fwht _ _ rfl
-          · exact allowed_call_vtcm_dma_transfer _ _ rfl
+          · exact allowed_call_rmsnorm_fwht _ hE0 _ rfl
+          · exact allowed_call_vtcm_dma_transfer _ hE7 _ rfl
         · rw [List.mem_flatMap] at hStep
           rcases hStep with ⟨⟨stepIdx, activeSlot, waitCh, prefetchSlot?, prefetchChannel?,
             computeReadSlice, dmaWriteSlice⟩, _, hStepIns⟩
           cases prefetchSlot? with
           | none =>
             rcases mem_pair_of_eq (a := _) (b := _) rfl hStepIns with rfl | rfl
-            · exact allowed_call_vtcm_dma_transfer _ _ rfl
-            · exact allowed_call_hmx_gemm_qtile _ _ rfl
+            · exact allowed_call_vtcm_dma_transfer _ hE7 _ rfl
+            · exact allowed_call_hmx_gemm_qtile _ hE1 _ rfl
           | some nextSlot =>
             cases prefetchChannel? with
             | none =>
               rcases mem_pair_of_eq (a := _) (b := _) rfl hStepIns with rfl | rfl
-              · exact allowed_call_vtcm_dma_transfer _ _ rfl
-              · exact allowed_call_hmx_gemm_qtile _ _ rfl
+              · exact allowed_call_vtcm_dma_transfer _ hE7 _ rfl
+              · exact allowed_call_hmx_gemm_qtile _ hE1 _ rfl
             | some nextCh =>
               rcases mem_pair_of_eq (a := _) (b := _) rfl hStepIns with rfl | rfl
-              · exact allowed_call_vtcm_dma_transfer _ _ rfl
-              · exact allowed_call_hmx_gemm_qtile _ _ rfl
+              · exact allowed_call_vtcm_dma_transfer _ hE7 _ rfl
+              · exact allowed_call_hmx_gemm_qtile _ hE1 _ rfl
+
+/-- Kernel-checked non-vacuity witness: canonical Qwen4 Hexagon VTCM arena lowers cleanly
+    to a freestanding `hexagon-unknown-none-elf` `LLVMModule` satisfying `FreestandingCDSPModuleSound`. -/
+theorem qwen4HexagonLower_nonvacuous :
+    ∃ arena m,
+      planQwen4HexagonVtcm TargetProfile.sm8750HexagonV79 = some arena ∧
+      lowerFusedLayerModule TargetProfile.sm8750HexagonV79 arena (.decodeTree 4) 2048 4 512 1277952 = some m ∧
+      FreestandingCDSPModuleSound TargetProfile.sm8750HexagonV79 cdspLeafExterns m := by
+  cases hArena : planQwen4HexagonVtcm TargetProfile.sm8750HexagonV79 with
+  | none =>
+    exfalso
+    simp [planQwen4HexagonVtcm, planSramArena, alignUp, TargetProfile.sm8750HexagonV79] at hArena
+  | some arena =>
+    cases hLow : lowerFusedLayerModule TargetProfile.sm8750HexagonV79 arena (.decodeTree 4) 2048 4 512 1277952 with
+    | none =>
+      exfalso
+      revert arena hArena hLow
+      decide
+    | some m =>
+      exact ⟨arena, m, rfl, hLow, lowerFusedLayerModule_sound _ _ _ _ _ _ _ _ hLow⟩
 
 end LeanInfer.Proofs

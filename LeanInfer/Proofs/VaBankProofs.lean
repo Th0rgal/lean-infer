@@ -1,17 +1,14 @@
 import LeanInfer.Spec
+import LeanInfer.Models.Qwen4
 
 /-!
-# `LeanInfer.Proofs.VaBankProofs` — soundness of the compile-time VA bank partitioner
+# `LeanInfer.Proofs.VaBankProofs` — soundness & non-vacuity of the compile-time VA bank partitioner
 
-Main result: `planVaBanks_sound`, i.e. every plan returned by `planVaBanks` satisfies
-`LeanInfer.Spec.VaBankPlanSound`.
-
-`packTensorsAux` / `finalizeBank` are `private` in `LeanInfer.Planner.VaBanks`, so they cannot be
-named here.  We therefore restate the packing loop as `packStep` / `packModel` (a verbatim copy of
-the body, with the recursive call abstracted as `rec`), prove the loop invariant on the model, and
-transfer it to the real planner: after unfolding `planVaBanks`, the private function appears in the
-goal and is unified against `packModel_unique`, whose equational premises are discharged by `rfl`
-(kernel-checked definitional unfolding of the private function on `[]` / `t :: rest`).
+Main results:
+- `planVaBanks_sound`: every plan returned by `planVaBanks` satisfies `VaBankPlanSound` (including
+  4096 B `hostFileOffset` alignment and pairwise `BanksDisjointInFile`).
+- `planVaBanks_sample_nonvacuous`: existential non-vacuity witness on a realistic multi-bank Qwen4
+  weight descriptor sample (`> 1.92 GiB` triggering multi-bank split).
 -/
 
 namespace LeanInfer.Proofs
@@ -21,8 +18,6 @@ open LeanInfer.Planner
 open LeanInfer.Spec
 
 namespace VaBank
-
-/-! ## Model of the private packing loop -/
 
 /-- Verbatim copy of the private `finalizeBank`. -/
 def finalizeModel
@@ -44,14 +39,11 @@ def finalizeModel
        totalBytes     := total
        residency      := .pagedOdirectRing }, pinnedSoFar)
 
-/-- Result type of the packing loop. -/
 abbrev PackRes := Option (List VaBank × List TensorBankBinding × Nat)
 
-/-- Type of the packing loop with the tensor list already fixed. -/
 abbrev PackRec :=
   Nat → Nat → Nat → Nat → Nat → Nat → List TensorBankBinding → List VaBank → PackRes
 
-/-- The `[]` branch of the private `packTensorsAux`. -/
 def packNil (pageAlign effBankCap maxPinned : Nat)
     (curBankId curFirstLayer curLastLayer curOff hostOff pinnedSoFar : Nat)
     (accBindings : List TensorBankBinding) (accBanks : List VaBank) : PackRes :=
@@ -65,7 +57,6 @@ def packNil (pageAlign effBankCap maxPinned : Nat)
     else
       some ((lastBank :: accBanks).reverse, accBindings.reverse, pinnedFinal)
 
-/-- The `t :: rest` branch of the private `packTensorsAux`, recursive call abstracted as `rec`. -/
 def packStep (tileAlign pageAlign effBankCap maxPinned : Nat) (rec : PackRec)
     (curBankId curFirstLayer curLastLayer curOff hostOff pinnedSoFar : Nat)
     (accBindings : List TensorBankBinding) (accBanks : List VaBank)
@@ -118,7 +109,6 @@ def packStep (tileAlign pageAlign effBankCap maxPinned : Nat) (rec : PackRec)
         rec nextBankId t.layerIdx t.layerIdx t.byteLen nextHostOff pinnedNext
           (bind :: accBindings) (closedBank :: accBanks)
 
-/-- Public model of the private `packTensorsAux`. -/
 def packModel (tileAlign pageAlign effBankCap maxPinned : Nat) :
     List WeightTensorDesc → PackRec
   | [] => packNil pageAlign effBankCap maxPinned
@@ -126,7 +116,6 @@ def packModel (tileAlign pageAlign effBankCap maxPinned : Nat) :
     packStep tileAlign pageAlign effBankCap maxPinned (packModel tileAlign pageAlign effBankCap maxPinned rest)
       curBankId curFirstLayer curLastLayer curOff hostOff pinnedSoFar accBindings accBanks t
 
-/-- Any function obeying the `packTensorsAux` equations coincides with `packModel`. -/
 theorem packModel_unique (tileAlign pageAlign effBankCap maxPinned : Nat)
     (f : Nat → Nat → Nat → Nat → Nat → Nat → List TensorBankBinding → List VaBank →
       List WeightTensorDesc → PackRes)
@@ -149,8 +138,6 @@ theorem packModel_unique (tileAlign pageAlign effBankCap maxPinned : Nat)
     rw [hfun]
     rfl
 
-/-- Transfer form of `packModel_unique`: the hypothesis `h` comes first so that `f` is fixed
-    by unification before the equational premises are discharged. -/
 theorem packModel_of_eq (tileAlign pageAlign effBankCap maxPinned : Nat)
     (f : Nat → Nat → Nat → Nat → Nat → Nat → List TensorBankBinding → List VaBank →
       List WeightTensorDesc → PackRes)
@@ -165,8 +152,6 @@ theorem packModel_of_eq (tileAlign pageAlign effBankCap maxPinned : Nat)
     packModel tileAlign pageAlign effBankCap maxPinned l a b c d e g bs ks = some r := by
   rw [← packModel_unique tileAlign pageAlign effBankCap maxPinned f hnil hcons]
   exact h
-
-/-! ## Arithmetic on `alignUp` -/
 
 theorem alignUp_of_pos {x a : Nat} (ha : 0 < a) : alignUp x a = ((x + a - 1) / a) * a := by
   unfold alignUp
@@ -186,7 +171,9 @@ theorem le_alignUp {x a : Nat} (ha : 0 < a) : x ≤ alignUp x a := by
 theorem alignUp_pos {x a : Nat} (ha : 0 < a) (hx : 0 < x) : 0 < alignUp x a :=
   Nat.lt_of_lt_of_le hx (le_alignUp ha)
 
-/-! ## Byte accounting -/
+private theorem add_mod_zero {a b m : Nat} (ha : a % m = 0) (hb : b % m = 0) :
+    (a + b) % m = 0 := by
+  rw [Nat.add_mod, ha, hb]; simp
 
 theorem sumPinned_append_single (l : List VaBank) (b : VaBank) :
     sumPinnedBankBytes (l ++ [b]) = sumPinnedBankBytes l +
@@ -198,29 +185,30 @@ theorem sumPinned_append_single (l : List VaBank) (b : VaBank) :
   obtain ⟨_, _, _, _, _, r⟩ := b
   cases r <;> simp
 
-/-- Specification of `finalizeModel`. -/
 theorem finalizeModel_spec (pageAlign maxPinned bankId firstLayer lastLayer rawUsed hostOff pinned : Nat)
     (banks : List VaBank) (hp : pinned = sumPinnedBankBytes banks.reverse) (hle : pinned ≤ maxPinned) :
     let r := finalizeModel pageAlign maxPinned bankId firstLayer lastLayer rawUsed hostOff pinned
-    r.1.bankId = bankId ∧ r.1.totalBytes = alignUp rawUsed pageAlign ∧
+    r.1.bankId = bankId ∧ r.1.hostFileOffset = hostOff ∧ r.1.totalBytes = alignUp rawUsed pageAlign ∧
     r.2 = sumPinnedBankBytes (r.1 :: banks).reverse ∧ r.2 ≤ maxPinned := by
   simp only [finalizeModel]
   split
-  · refine ⟨rfl, rfl, ?_, by assumption⟩
+  · refine ⟨rfl, rfl, rfl, ?_, by assumption⟩
     rw [List.reverse_cons, sumPinned_append_single, ← hp]
-  · refine ⟨rfl, rfl, ?_, hle⟩
+  · refine ⟨rfl, rfl, rfl, ?_, hle⟩
     rw [List.reverse_cons, sumPinned_append_single, ← hp]
     simp
 
-/-! ## Loop invariant -/
-
-/-- Loop invariant of the packing loop. -/
+/-- Loop invariant of the packing loop (including `hostFileOffset` alignment and file disjointness). -/
 def Inv (tileAlign pageAlign effBankCap maxPinned : Nat)
-    (curBankId curOff pinnedSoFar : Nat)
+    (curBankId curOff hostOff pinnedSoFar : Nat)
     (accBindings : List TensorBankBinding) (accBanks : List VaBank) : Prop :=
   0 < tileAlign ∧ 0 < pageAlign ∧
+  hostOff % pageAlign = 0 ∧
   (∀ bk ∈ accBanks, bk.bankId < curBankId ∧ 0 < bk.totalBytes ∧
-     bk.totalBytes % pageAlign = 0 ∧ bk.totalBytes ≤ effBankCap) ∧
+     bk.hostFileOffset % pageAlign = 0 ∧
+     bk.totalBytes % pageAlign = 0 ∧ bk.totalBytes ≤ effBankCap ∧
+     bk.hostFileOffset + bk.totalBytes ≤ hostOff) ∧
+  accBanks.Pairwise BanksDisjointInFile ∧
   (accBanks.map (·.bankId)).Nodup ∧
   pinnedSoFar = sumPinnedBankBytes accBanks.reverse ∧
   pinnedSoFar ≤ maxPinned ∧
@@ -233,13 +221,25 @@ def Inv (tileAlign pageAlign effBankCap maxPinned : Nat)
 def Post (tileAlign pageAlign effBankCap maxPinned : Nat)
     (banks : List VaBank) (bindings : List TensorBankBinding) (pinned : Nat) : Prop :=
   (banks.map (·.bankId)).Nodup ∧
+  banks.Pairwise BanksDisjointInFile ∧
   pinned = sumPinnedBankBytes banks ∧
   pinned ≤ maxPinned ∧
-  (∀ bank ∈ banks, 0 < bank.totalBytes ∧ bank.totalBytes % pageAlign = 0 ∧
-     bank.totalBytes ≤ effBankCap) ∧
+  (∀ bank ∈ banks, 0 < bank.totalBytes ∧ bank.hostFileOffset % pageAlign = 0 ∧
+     bank.totalBytes % pageAlign = 0 ∧ bank.totalBytes ≤ effBankCap) ∧
   bindings.Pairwise BindingsDisjointInBank ∧
   (∀ bind ∈ bindings, 0 < bind.byteLen ∧ bind.offset % tileAlign = 0 ∧
      ∃ bank ∈ banks, bank.bankId = bind.bankId ∧ bind.offset + bind.byteLen ≤ bank.totalBytes)
+
+theorem banksDisjointInFile_symm {a b : VaBank}
+    (h : BanksDisjointInFile a b) : BanksDisjointInFile b a := by
+  rcases h with h1 | h1
+  · exact Or.inr h1
+  · exact Or.inl h1
+
+theorem pairwise_reverse_banks {l : List VaBank}
+    (h : l.Pairwise BanksDisjointInFile) : l.reverse.Pairwise BanksDisjointInFile := by
+  rw [List.pairwise_reverse]
+  exact h.imp banksDisjointInFile_symm
 
 theorem bindingsDisjointInBank_symm {a b : TensorBankBinding}
     (h : BindingsDisjointInBank a b) : BindingsDisjointInBank b a := by
@@ -253,36 +253,37 @@ theorem pairwise_reverse_disjoint {l : List TensorBankBinding}
   rw [List.pairwise_reverse]
   exact h.imp bindingsDisjointInBank_symm
 
-/-- Finishing from an invariant state where every binding lives in a closed bank. -/
-theorem post_of_closed {tileAlign pageAlign effBankCap maxPinned bid off pinned : Nat}
+theorem post_of_closed {tileAlign pageAlign effBankCap maxPinned bid off host pinned : Nat}
     {binds : List TensorBankBinding} {banks : List VaBank}
-    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid off pinned binds banks)
+    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid off host pinned binds banks)
     (hclosed : ∀ b ∈ binds,
       ∃ bk ∈ banks, bk.bankId = b.bankId ∧ b.offset + b.byteLen ≤ bk.totalBytes) :
     Post tileAlign pageAlign effBankCap maxPinned banks.reverse binds.reverse pinned := by
-  obtain ⟨_, _, hbk, hnd, hp, hle, hb, hpw⟩ := hinv
-  refine ⟨?_, hp, hle, ?_, pairwise_reverse_disjoint hpw, ?_⟩
+  obtain ⟨_, _, _, hbk, hbpw, hnd, hp, hle, hb, hpw⟩ := hinv
+  refine ⟨?_, pairwise_reverse_banks hbpw, hp, hle, ?_, pairwise_reverse_disjoint hpw, ?_⟩
   · rw [List.map_reverse]; exact (List.reverse_perm _).nodup_iff.mpr hnd
   · intro bank hm
-    obtain ⟨_, h2, h3, h4⟩ := hbk bank (List.mem_reverse.mp hm)
-    exact ⟨h2, h3, h4⟩
+    obtain ⟨_, h2, h3, h4, h5, _⟩ := hbk bank (List.mem_reverse.mp hm)
+    exact ⟨h2, h3, h4, h5⟩
   · intro bind hm
     have hm' := List.mem_reverse.mp hm
     obtain ⟨h1, h2, _⟩ := hb bind hm'
     obtain ⟨bk, hbkm, hid, hfit⟩ := hclosed bind hm'
     exact ⟨h1, h2, bk, List.mem_reverse.mpr hbkm, hid, hfit⟩
 
-/-- Closing the current bank preserves the invariant (with all bindings closed). -/
-theorem inv_close {tileAlign pageAlign effBankCap maxPinned bid off pinned : Nat}
+theorem inv_close {tileAlign pageAlign effBankCap maxPinned bid off host pinned : Nat}
     {binds : List TensorBankBinding} {banks : List VaBank} {bk : VaBank} {pinned' : Nat}
-    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid off pinned binds banks)
+    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid off host pinned binds banks)
     (hoff : 0 < off)
-    (hid : bk.bankId = bid) (htot : bk.totalBytes = alignUp off pageAlign)
+    (hid : bk.bankId = bid) (hhost : bk.hostFileOffset = host)
+    (htot : bk.totalBytes = alignUp off pageAlign)
     (hp' : pinned' = sumPinnedBankBytes (bk :: banks).reverse) (hle' : pinned' ≤ maxPinned)
     (hcap : bk.totalBytes ≤ effBankCap) :
-    Inv tileAlign pageAlign effBankCap maxPinned (bid + 1) 0 pinned' binds (bk :: banks) ∧
+    Inv tileAlign pageAlign effBankCap maxPinned (bid + 1) 0 (host + bk.totalBytes) pinned' binds (bk :: banks) ∧
     ∀ b ∈ binds, ∃ k ∈ bk :: banks, k.bankId = b.bankId ∧ b.offset + b.byteLen ≤ k.totalBytes := by
-  obtain ⟨ht, hpa, hbk, hnd, _, _, hb, hpw⟩ := hinv
+  obtain ⟨ht, hpa, hhostMod, hbk, hbpw, hnd, _, _, hb, hpw⟩ := hinv
+  have hbkMod : bk.totalBytes % pageAlign = 0 := by
+    rw [htot]; exact alignUp_mod hpa
   have hclosed : ∀ b ∈ binds,
       ∃ k ∈ bk :: banks, k.bankId = b.bankId ∧ b.offset + b.byteLen ≤ k.totalBytes := by
     intro b hm
@@ -291,14 +292,19 @@ theorem inv_close {tileAlign pageAlign effBankCap maxPinned bid off pinned : Nat
     · refine ⟨bk, List.mem_cons_self .., by rw [hid, h3a], ?_⟩
       rw [htot]; exact Nat.le_trans h3b (le_alignUp hpa)
     · exact ⟨k, List.mem_cons_of_mem _ hk, hkid, hkfit⟩
-  refine ⟨⟨ht, hpa, ?_, ?_, hp', hle', ?_, hpw⟩, hclosed⟩
+  refine ⟨⟨ht, hpa, add_mod_zero hhostMod hbkMod, ?_, ?_, ?_, hp', hle', ?_, hpw⟩, hclosed⟩
   · intro k hk
     rcases List.mem_cons.mp hk with rfl | hk
-    · refine ⟨by omega, ?_, ?_, hcap⟩
+    · refine ⟨by omega, ?_, ?_, hbkMod, hcap, ?_⟩
       · rw [htot]; exact alignUp_pos hpa hoff
-      · rw [htot]; exact alignUp_mod hpa
-    · obtain ⟨h1, h2, h3, h4⟩ := hbk k hk
-      exact ⟨by omega, h2, h3, h4⟩
+      · rw [hhost]; exact hhostMod
+      · rw [hhost]; exact Nat.le_refl _
+    · obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hbk k hk
+      exact ⟨by omega, h2, h3, h4, h5, by omega⟩
+  · refine List.Pairwise.cons ?_ hbpw
+    intro k hk
+    obtain ⟨_, _, _, _, _, h6⟩ := hbk k hk
+    exact Or.inr (by rw [hhost]; exact h6)
   · rw [List.map_cons, List.nodup_cons]
     refine ⟨?_, hnd⟩
     intro hm
@@ -309,27 +315,25 @@ theorem inv_close {tileAlign pageAlign effBankCap maxPinned bid off pinned : Nat
     obtain ⟨h1, h2, _⟩ := hb b hm
     exact ⟨h1, h2, Or.inr (hclosed b hm)⟩
 
-/-- Every binding id is at most the current bank id. -/
-theorem inv_bankId_le {tileAlign pageAlign effBankCap maxPinned bid off pinned : Nat}
+theorem inv_bankId_le {tileAlign pageAlign effBankCap maxPinned bid off host pinned : Nat}
     {binds : List TensorBankBinding} {banks : List VaBank}
-    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid off pinned binds banks) :
+    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid off host pinned binds banks) :
     ∀ b ∈ binds, b.bankId ≤ bid := by
-  obtain ⟨_, _, hbk, _, _, _, hb, _⟩ := hinv
+  obtain ⟨_, _, _, hbk, _, _, _, _, hb, _⟩ := hinv
   intro b hm
   obtain ⟨_, _, h3⟩ := hb b hm
   rcases h3 with ⟨h3a, _⟩ | ⟨k, hk, hkid, _⟩
   · omega
   · have := (hbk k hk).1; omega
 
-/-- Opening a fresh binding `[0, len)` in a bank strictly newer than all bindings. -/
-theorem inv_fresh {tileAlign pageAlign effBankCap maxPinned bid pinned : Nat}
+theorem inv_fresh {tileAlign pageAlign effBankCap maxPinned bid host pinned : Nat}
     {binds : List TensorBankBinding} {banks : List VaBank} (nb : TensorBankBinding)
-    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid 0 pinned binds banks)
+    (hinv : Inv tileAlign pageAlign effBankCap maxPinned bid 0 host pinned binds banks)
     (hfresh : ∀ b ∈ binds, b.bankId < bid)
     (hnb : nb.bankId = bid) (hoff : nb.offset = 0) (hlen : 0 < nb.byteLen) :
-    Inv tileAlign pageAlign effBankCap maxPinned bid nb.byteLen pinned (nb :: binds) banks := by
-  obtain ⟨ht, hpa, hbk, hnd, hp, hle, hb, hpw⟩ := hinv
-  refine ⟨ht, hpa, hbk, hnd, hp, hle, ?_, ?_⟩
+    Inv tileAlign pageAlign effBankCap maxPinned bid nb.byteLen host pinned (nb :: binds) banks := by
+  obtain ⟨ht, hpa, hhostMod, hbk, hbpw, hnd, hp, hle, hb, hpw⟩ := hinv
+  refine ⟨ht, hpa, hhostMod, hbk, hbpw, hnd, hp, hle, ?_, ?_⟩
   · intro b hm
     rcases List.mem_cons.mp hm with rfl | hm
     · exact ⟨hlen, by rw [hoff]; exact Nat.zero_mod _, Or.inl ⟨hnb, by omega⟩⟩
@@ -343,12 +347,11 @@ theorem inv_fresh {tileAlign pageAlign effBankCap maxPinned bid pinned : Nat}
     have := hfresh b hm
     omega
 
-/-- Main loop invariant theorem for the packing model. -/
 theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
     ∀ (l : List WeightTensorDesc) (bid fl ll off host pinned : Nat)
       (binds : List TensorBankBinding) (banks : List VaBank)
       (rBanks : List VaBank) (rBinds : List TensorBankBinding) (rPinned : Nat),
-    Inv tileAlign pageAlign effBankCap maxPinned bid off pinned binds banks →
+    Inv tileAlign pageAlign effBankCap maxPinned bid off host pinned binds banks →
     packModel tileAlign pageAlign effBankCap maxPinned l bid fl ll off host pinned binds banks =
       some (rBanks, rBinds, rPinned) →
     Post tileAlign pageAlign effBankCap maxPinned rBanks rBinds rPinned ∧
@@ -361,14 +364,13 @@ theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
     intro bid fl ll off host pinned binds banks rBanks rBinds rPinned hinv h
     simp only [packModel, packNil] at h
     split at h
-    · -- `curOff = 0`: nothing open
-      simp only [Option.some.injEq, Prod.mk.injEq] at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl, rfl⟩ := h
       have hoff : off = 0 := by simpa using (by assumption : (off == 0) = true)
       subst hoff
       refine ⟨post_of_closed hinv ?_, by simp⟩
       intro b hm
-      obtain ⟨_, _, _, _, _, _, hb, _⟩ := hinv
+      obtain ⟨_, _, _, _, _, _, _, _, hb, _⟩ := hinv
       obtain ⟨h1, _, h3⟩ := hb b hm
       rcases h3 with ⟨_, h3⟩ | h3
       · omega
@@ -376,21 +378,21 @@ theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
     · have hoff : 0 < off := by
         have : ¬ off = 0 := by simpa using (by assumption : ¬ (off == 0) = true)
         omega
-      obtain ⟨hid, htot, hp', hle'⟩ :=
-        finalizeModel_spec pageAlign maxPinned bid fl ll off host pinned banks hinv.2.2.2.2.1
-          hinv.2.2.2.2.2.1
-      revert h hid htot hp' hle'
+      obtain ⟨hid, hhost, htot, hp', hle'⟩ :=
+        finalizeModel_spec pageAlign maxPinned bid fl ll off host pinned banks
+          hinv.2.2.2.2.2.2.1 hinv.2.2.2.2.2.2.2.1
+      revert h hid hhost htot hp' hle'
       generalize finalizeModel pageAlign maxPinned bid fl ll off host pinned = r
       obtain ⟨bk, p'⟩ := r
-      intro h hid htot hp' hle'
-      simp only at h hid htot hp' hle'
+      intro h hid hhost htot hp' hle'
+      simp only at h hid hhost htot hp' hle'
       split at h
       · exact absurd h (by simp)
       · rename_i hcap
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl, rfl⟩ := h
         obtain ⟨hinv', hclosed⟩ :=
-          inv_close hinv hoff hid htot hp' hle' (Nat.le_of_not_gt hcap)
+          inv_close hinv hoff hid hhost htot hp' hle' (Nat.le_of_not_gt hcap)
         exact ⟨post_of_closed hinv' hclosed, by simp⟩
   | cons t rest ih =>
     intro bid fl ll off host pinned binds banks rBanks rBinds rPinned hinv h
@@ -412,12 +414,11 @@ theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
         intro nb h1 h2 h3
         simp [h1, h2, h3]
       split at h
-      · -- `curOff = 0`: start the current bank
-        have hoff : off = 0 := by simpa using (by assumption : (off == 0) = true)
+      · have hoff : off = 0 := by simpa using (by assumption : (off == 0) = true)
         subst hoff
         have hfresh : ∀ b ∈ binds, b.bankId < bid := by
           intro b hm
-          obtain ⟨_, _, hbk, _, _, _, hb, _⟩ := hinv
+          obtain ⟨_, _, _, hbk, _, _, _, _, hb, _⟩ := hinv
           obtain ⟨h1, _, h3⟩ := hb b hm
           rcases h3 with ⟨_, h3⟩ | ⟨k, hk, hkid, _⟩
           · omega
@@ -429,14 +430,13 @@ theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
           have : ¬ off = 0 := by simpa using (by assumption : ¬ (off == 0) = true)
           omega
         split at h
-        · -- extend the current bank
-          obtain ⟨_, _, hbk, hnd, hp, hle, hb, hpw⟩ := hinv
+        · obtain ⟨_, _, hhostMod, hbk, hbpw, hnd, hp, hle, hb, hpw⟩ := hinv
           have hge : off ≤ alignUp off tileAlign := le_alignUp ht
           have hinv' : Inv tileAlign pageAlign effBankCap maxPinned bid
-              (alignUp off tileAlign + t.byteLen) pinned
+              (alignUp off tileAlign + t.byteLen) host pinned
               ({ tensorName := t.name, layerIdx := t.layerIdx, bankId := bid,
                  offset := alignUp off tileAlign, byteLen := t.byteLen } :: binds) banks := by
-            refine ⟨ht, hpa, hbk, hnd, hp, hle, ?_, ?_⟩
+            refine ⟨ht, hpa, hhostMod, hbk, hbpw, hnd, hp, hle, ?_, ?_⟩
             · intro b hm
               rcases List.mem_cons.mp hm with rfl | hm
               · exact ⟨hlen, alignUp_mod ht, Or.inl ⟨rfl, Nat.le_refl _⟩⟩
@@ -455,20 +455,19 @@ theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
                 omega
           obtain ⟨hpost, hmap⟩ := ih _ _ _ _ _ _ _ _ _ _ _ hinv' h
           exact ⟨hpost, hmap.trans (hproj _ rfl rfl rfl)⟩
-        · -- close the current bank and open a new one
-          obtain ⟨hid, htot, hp', hle'⟩ :=
-            finalizeModel_spec pageAlign maxPinned bid fl ll off host pinned banks hinv.2.2.2.2.1
-              hinv.2.2.2.2.2.1
-          revert h hid htot hp' hle'
+        · obtain ⟨hid, hhost, htot, hp', hle'⟩ :=
+            finalizeModel_spec pageAlign maxPinned bid fl ll off host pinned banks
+              hinv.2.2.2.2.2.2.1 hinv.2.2.2.2.2.2.2.1
+          revert h hid hhost htot hp' hle'
           generalize finalizeModel pageAlign maxPinned bid fl ll off host pinned = r
           obtain ⟨bk, p'⟩ := r
-          intro h hid htot hp' hle'
-          simp only at h hid htot hp' hle'
+          intro h hid hhost htot hp' hle'
+          simp only at h hid hhost htot hp' hle'
           split at h
           · exact absurd h (by simp)
           · rename_i hcap
             obtain ⟨hinvc, _⟩ :=
-              inv_close hinv hoff hid htot hp' hle' (Nat.le_of_not_gt hcap)
+              inv_close hinv hoff hid hhost htot hp' hle' (Nat.le_of_not_gt hcap)
             have hfresh : ∀ b ∈ binds, b.bankId < bid + 1 := by
               intro b hm
               have := inv_bankId_le hinv b hm
@@ -477,7 +476,6 @@ theorem packModel_post (tileAlign pageAlign effBankCap maxPinned : Nat) :
             obtain ⟨hpost, hmap⟩ := ih _ _ _ _ _ _ _ _ _ _ _ hinv' h
             exact ⟨hpost, hmap.trans (hproj _ rfl rfl rfl)⟩
 
-/-- `packModel` result specialised to the initial state used by `planVaBanks`. -/
 theorem packModel_post_init (tileAlign pageAlign effBankCap maxPinned : Nat)
     (ht : 0 < tileAlign) (hpa : 0 < pageAlign) (l : List WeightTensorDesc)
     (rBanks : List VaBank) (rBinds : List TensorBankBinding) (rPinned : Nat)
@@ -486,8 +484,8 @@ theorem packModel_post_init (tileAlign pageAlign effBankCap maxPinned : Nat)
     Post tileAlign pageAlign effBankCap maxPinned rBanks rBinds rPinned ∧
     rBinds.map (fun b => (b.tensorName, b.layerIdx, b.byteLen)) =
       l.map (fun d => (d.name, d.layerIdx, d.byteLen)) := by
-  have hinv : Inv tileAlign pageAlign effBankCap maxPinned 0 0 0 [] [] := by
-    refine ⟨ht, hpa, ?_, ?_, ?_, Nat.zero_le _, ?_, List.Pairwise.nil⟩
+  have hinv : Inv tileAlign pageAlign effBankCap maxPinned 0 0 0 0 [] [] := by
+    refine ⟨ht, hpa, Nat.zero_mod _, ?_, List.Pairwise.nil, ?_, ?_, Nat.zero_le _, ?_, List.Pairwise.nil⟩
     · intro bk hm; simp at hm
     · simp
     · rfl
@@ -534,14 +532,34 @@ theorem planVaBanks_sound (target : TargetProfile) (tensors : List WeightTensorD
       · rename_i banks bindings pinnedRaw hpack
         simp only [Option.some.injEq] at h
         subst h
-        -- Transfer from the private `packTensorsAux` to the public `packModel`.
         have hmodel := packModel_of_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hpack
           (by intros; rfl) (by intros; rfl)
-        obtain ⟨⟨hnd, hp, hle, hbk, hpw, hb⟩, hmap⟩ :=
+        obtain ⟨⟨hnd, hbpw, hp, hle, hbk, hpw, hb⟩, hmap⟩ :=
           packModel_post_init _ _ _ _ ht hpa tensors banks bindings pinnedRaw hmodel
-        refine ⟨ht, hpa, hmap, hnd, rfl, rfl, hp ▸ hle, ?_, hpw, hb⟩
+        refine ⟨ht, hpa, hmap, hnd, hbpw, rfl, rfl, hp ▸ hle, ?_, hpw, hb⟩
         intro bank hm
-        obtain ⟨h1, h2, h3⟩ := hbk bank hm
-        exact ⟨h1, h2, Nat.le_trans h3 hcapWin, fun hbits => Nat.le_trans h3 (hcap32 hbits)⟩
+        obtain ⟨h1, h2, h3, h4⟩ := hbk bank hm
+        exact ⟨h1, h2, h3, Nat.le_trans h4 hcapWin, fun hbits => Nat.le_trans h4 (hcap32 hbits)⟩
+
+def sampleMultiBankTensors : List WeightTensorDesc :=
+  [ { name := "blk.0.routed_exps", layerIdx := 0, byteLen := 1073741824 }
+  , { name := "blk.1.routed_exps", layerIdx := 1, byteLen := 1073741824 } ]
+
+/-- Kernel-checked existential non-vacuity witness: a 2 GiB two-layer tensor workload splits cleanly
+    into 2 disjoint `< 2^31` VA banks on `sm8750HexagonV79` and satisfies `VaBankPlanSound`. -/
+theorem planVaBanks_sample_nonvacuous :
+    ∃ plan,
+      planVaBanks TargetProfile.sm8750HexagonV79 sampleMultiBankTensors = some plan ∧
+      VaBankPlanSound TargetProfile.sm8750HexagonV79 sampleMultiBankTensors plan ∧
+      plan.banks.length = 2 := by
+  cases h : planVaBanks TargetProfile.sm8750HexagonV79 sampleMultiBankTensors with
+  | none =>
+    exfalso
+    revert h
+    decide
+  | some plan =>
+    refine ⟨plan, rfl, planVaBanks_sound _ _ _ h, ?_⟩
+    revert plan h
+    decide
 
 end LeanInfer.Proofs

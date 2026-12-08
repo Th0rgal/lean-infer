@@ -5,7 +5,7 @@ namespace LeanInfer.Hexagon
 open LeanNative.Backend.TargetIR
 open LeanNative.Backend.LLVMAst
 
-/-- Closed 8-micro-kernel CDSP leaf ABI registry (`c/linfer_abi.h` / `c/hexagon_v79_kernels.c`).
+/-- Closed 8-micro-kernel CDSP leaf ABI registry (`c/linfer_abi.h`; C micro-kernels implemented in Waves 2–4).
     Covers Waves 1–5 operations (non-destructive `(1+w)` RMSNorm + FWHT, 4-tile super-tile HMX GEMM
     with K/N accumulation, split MoE top-K router / SwiGLU+FWHT / 4-stream Hyper-Connection & weighted
     residual accumulate, VTCM-pinned Gated DeltaNet with `conv1d` & MTP tree state branching,

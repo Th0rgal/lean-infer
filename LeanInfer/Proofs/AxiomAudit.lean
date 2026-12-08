@@ -24,19 +24,25 @@ def wave1PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.planSramArena_sound
   , ``LeanInfer.Proofs.qwen4HexagonVtcm_sound
   , ``LeanInfer.Proofs.planVaBanks_sound
+  , ``LeanInfer.Proofs.planVaBanks_sample_nonvacuous
   , ``LeanInfer.Proofs.planEngramPageRead_sound
   , ``LeanInfer.Proofs.qwen4EngramSample_nonvacuous
   , ``LeanInfer.Proofs.isFreestandingHexagonModule_iff_sound
   , ``LeanInfer.Proofs.lowerFusedLayerModule_sound
+  , ``LeanInfer.Proofs.qwen4HexagonLower_nonvacuous
   , ``LeanInfer.Proofs.overlappingPingPongMutant_not_sound
   , ``LeanInfer.Proofs.missingGuardBandMutant_not_sound
+  , ``LeanInfer.Proofs.wrongPrefetchChannelMutant_not_sound
   , ``LeanInfer.Proofs.aliasedBankBindingsMutant_not_sound
   , ``LeanInfer.Proofs.forgedPinnedBytesMutant_not_sound
   , ``LeanInfer.Proofs.signedI32OverflowBankMutant_not_sound
+  , ``LeanInfer.Proofs.forgedHostOffsetMutant_not_sound
   , ``LeanInfer.Proofs.wrongSlotDirectIoMutant_not_sound
   , ``LeanInfer.Proofs.unalignedBufferDirectIoMutant_not_sound
+  , ``LeanInfer.Proofs.clobberingMetadataDirectIoMutant_not_sound
   , ``LeanInfer.Proofs.allocaInHexagonMutant_rejected
   , ``LeanInfer.Proofs.unlistedExternHexagonMutant_rejected
+  , ``LeanInfer.Proofs.undeclaredExternHexagonMutant_rejected
   ]
 
 def allowedPureKernelPrinciples : List Name :=

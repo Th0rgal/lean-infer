@@ -50,6 +50,13 @@ private theorem buildPingPongSteps_go_length (pingA pongB : SramSlice) :
   | idx, rem + 1 => by
     simp [buildPingPongSteps.go, buildPingPongSteps_go_length pingA pongB (idx + 1) rem]
 
+private theorem buildPingPongSteps_go_stepIdx (pingA pongB : SramSlice) :
+    ∀ (idx rem : Nat),
+      (buildPingPongSteps.go pingA pongB idx rem).map (·.stepIdx) = List.range' idx rem
+  | _, 0 => rfl
+  | idx, rem + 1 => by
+    simp [buildPingPongSteps.go, List.range', buildPingPongSteps_go_stepIdx pingA pongB (idx + 1) rem]
+
 private theorem buildPingPongSteps_go_mem (pingA pongB : SramSlice) (total : Nat) :
     ∀ (idx rem : Nat), idx + rem = total →
       ∀ step ∈ buildPingPongSteps.go pingA pongB idx rem,
@@ -58,7 +65,8 @@ private theorem buildPingPongSteps_go_mem (pingA pongB : SramSlice) (total : Nat
         step.waitDmaChannel = step.stepIdx % 2 ∧
         step.computeReadSlice = (if step.stepIdx % 2 == 0 then pingA else pongB) ∧
         step.dmaWriteSlice = (if step.stepIdx % 2 == 0 then pongB else pingA) ∧
-        step.prefetchSlot? = (if step.stepIdx + 1 < total then some (step.stepIdx + 1) else none)
+        step.prefetchSlot? = (if step.stepIdx + 1 < total then some (step.stepIdx + 1) else none) ∧
+        step.prefetchChannel? = (if step.stepIdx + 1 < total then some ((step.stepIdx + 1) % 2) else none)
   | _, 0, _, _, hmem => by
     simp [buildPingPongSteps.go] at hmem
   | idx, rem + 1, htot, step, hmem => by
@@ -67,12 +75,17 @@ private theorem buildPingPongSteps_go_mem (pingA pongB : SramSlice) (total : Nat
     | inl heq =>
       subst heq
       dsimp only
-      refine ⟨by omega, rfl, rfl, rfl, rfl, ?_⟩
-      by_cases hrem : rem > 0
-      · have hlt : idx + 1 < total := by omega
-        simp [hrem, hlt]
-      · have hge : ¬(idx + 1 < total) := by omega
-        simp [hrem, hge]
+      refine ⟨by omega, rfl, rfl, rfl, rfl, ?_, ?_⟩
+      · by_cases hrem : rem > 0
+        · have hlt : idx + 1 < total := by omega
+          simp [hrem, hlt]
+        · have hge : ¬(idx + 1 < total) := by omega
+          simp [hrem, hge]
+      · by_cases hrem : rem > 0
+        · have hlt : idx + 1 < total := by omega
+          simp [hrem, hlt]
+        · have hge : ¬(idx + 1 < total) := by omega
+          simp [hrem, hge]
     | inr htail =>
       exact buildPingPongSteps_go_mem pingA pongB total (idx + 1) rem (by omega) step htail
 
@@ -148,11 +161,16 @@ theorem planSramArena_sound
         Or.inl (by dsimp [sPongB, sScratch, SramSlice.endOffset]; omega)
       have hSepStateScratch : SlicesSeparatedBy sState sScratch guard :=
         Or.inl (by dsimp [sState, sScratch, SramSlice.endOffset]; omega)
+      have hRange : (buildPingPongSteps sPingA sPongB numActiveExperts).map (·.stepIdx) =
+          List.range numActiveExperts := by
+        rw [List.range_eq_range']
+        exact buildPingPongSteps_go_stepIdx sPingA sPongB 0 numActiveExperts
       refine ⟨hFitsSram, hFitsI32, hExpPos,
         Nat.le_trans (Nat.le_max_right _ _) (alignUp_ge _ _),
         Nat.le_trans (Nat.le_max_left _ _) (alignUp_ge _ _),
         rfl, rfl,
         buildPingPongSteps_go_length sPingA sPongB 0 numActiveExperts,
+        hRange,
         ⟨hAlignPos, alignUp_pos _ _ hActPos, hOff0Mod, hActMod,
           by dsimp [sAct, SramSlice.endOffset]; omega⟩,
         ⟨hAlignPos, alignUp_pos _ _ hDmaPos, hOff1Mod, hDmaMod,
@@ -169,8 +187,8 @@ theorem planSramArena_sound
       intro step hmem
       have hstep := buildPingPongSteps_go_mem sPingA sPongB numActiveExperts 0 numActiveExperts
         (Nat.zero_add numActiveExperts) step hmem
-      rcases hstep with ⟨hIdxLt, hSlotEq, hWaitEq, hComputeEq, hDmaEq, hPrefetchEq⟩
-      refine ⟨hIdxLt, hSlotEq, hWaitEq, hComputeEq, hDmaEq, hPrefetchEq, ?_, ?_, ?_, ?_⟩
+      rcases hstep with ⟨hIdxLt, hSlotEq, hWaitEq, hComputeEq, hDmaEq, hPrefetchEq, hPrefetchChEq⟩
+      refine ⟨hIdxLt, hSlotEq, hWaitEq, hComputeEq, hDmaEq, hPrefetchEq, hPrefetchChEq, ?_, ?_, ?_, ?_⟩
       · rw [hDmaEq, hComputeEq]
         by_cases hev : (step.stepIdx % 2 == 0) = true
         · simp only [hev, ↓reduceIte]

@@ -72,14 +72,16 @@ def buildQwen4Layers : Nat → Nat → List LayerBlock
       hasEngram        := (idx == 1) } :: buildQwen4Layers (idx + 1) rem
 
 def qwen4Engram20B : EngramHookSpec := {
-  anchorLayer    := 1
-  numHashHeads   := 16
-  numRows        := 160003584
-  embedDim       := 128
-  rowPackedBytes := 64
-  slotAlignBytes := 64
-  rowsPerPage    := 60
-  pageBytes      := 4096
+  anchorLayer      := 1
+  numHashHeads     := 16
+  numRows          := 160003584
+  embedDim         := 128
+  rowPackedBytes   := 64
+  slotAlignBytes   := 64
+  rowsPerPage      := 60
+  scaleBytesPerRow := 4
+  headerBytes      := 16
+  pageBytes        := 4096
 }
 
 def qwen4MtpHead : MtpHeadSpec := {

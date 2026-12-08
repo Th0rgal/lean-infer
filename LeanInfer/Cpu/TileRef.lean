@@ -2,26 +2,28 @@ import LeanInfer.IR.BlockGraph
 import LeanInfer.Cpu.RefEval
 
 /-!
-# CPU reference for Hexagon HMX 4-tile super-tiles
+# CPU reference for Hexagon HMX 4-tile super-tiles (`64 x 64` = `4 x 32x32`)
 
-Pure-Lean executable oracle for the clean-slate tiled weight formats:
+Pure-Lean executable oracle and Wave 2 `.linfer` binary byte-layout reference for the clean-slate
+tiled weight formats:
 
-* `HQ4`     — 4-bit signed grid `[-8, 7]`, per-group-32 scale, nibble-packed.
-* `HQ3_HAD` — 3-bit signed grid `[-4, 3]`, per-group-32 scale, 3 bit-planes per group,
-              Walsh-Hadamard rotation of the input dimension (block 32 or 128).
-* `HQ2_HAD` — 2-bit uniform mid-riser grid `{-1.5, -0.5, 0.5, 1.5}`, per-group-32 scale,
-              2 bit-planes per group, Walsh-Hadamard rotation.
-* `HQ_PAGE` — 4096 B Engram flash page: `60` rows x `128`-dim 4-bit `64 B` payload slots,
-              `60 x 2` FP16 group-64 scales, 16 B header with CRC32.
+* `HQ4`     — 4-bit signed grid `[-8, 7]`, per-group-64 FP16 scale, nibble-packed (`2176 B` / super-tile).
+* `HQ3_HAD` — 3-bit signed grid `[-4, 3]`, per-group-64 FP16 scale, 3 bit-planes per group,
+              Walsh-Hadamard rotation of the input dimension (`1664 B` / super-tile).
+* `HQ2_HAD` — 2-bit uniform mid-riser grid `{-1.5, -0.5, 0.5, 1.5}`, per-group-64 FP16 scale,
+              2 bit-planes per group, Walsh-Hadamard rotation (`1152 B` / super-tile).
+* `HQ_PAGE` — 4096 B Engram flash page: `60` rows x `128`-dim 4-bit `64 B` payload slots (`[0, 3840)`),
+              `60 x 2` FP16 group-64 scales (`[3840, 4080)`), 16 B header + CRC32 (`[4080, 4096)`).
 
-Super-tile geometry: `128` rows x `32` cols (`4` stacked `32x32` HMX tiles). Each row of a
-super-tile is exactly one 32-weight quantization group, so a super-tile holds `128` groups:
-`2048 B` (`HQ4`), `1536 B` (`HQ3_HAD`), `1024 B` (`HQ2_HAD`) of packed codes — always a multiple
-of 128 bytes. Matrices `[rows, cols]` with `rows % 128 = 0` and `cols % 32 = 0` are stored as a
-row-major grid of super-tiles.
-
-Hadamard GEMM: with `H` the block-diagonal normalized Walsh-Hadamard matrix (`H = Hᵀ`, `H H = I`),
-`y = W x = (W H) (H x)`; we quantize `W H` and rotate activations online.
+Super-tile geometry (`BlockGraph.lean` canonical Wave 2 `.linfer` layout):
+- `64` rows x `64` cols (`2 x 2` grid of `32x32` HMX tiles = `4096` weights).
+- Each row of a super-tile is one contiguous 64-weight K-group (`64` groups per super-tile).
+- Within each `superTileBytes` (`2176 / 1664 / 1152 B`) record on disk / in VTCM:
+  * `[0, superTilePlaneBytes)`: `64` packed groups (`2048 / 1536 / 1024 B`, 128-byte aligned),
+  * `[superTilePlaneBytes, superTileBytes)`: `64` little-endian IEEE-754 binary16 scales (`128 B`,
+    one exact 1024-bit HVX vector).
+- Every `Qwen4-35B-A3B` 2D projection dimension (`64, 128, 256, 512, 2048, 4096, 8192, 12288, 248320`)
+  is an exact multiple of `64` (`0%` padding waste).
 -/
 
 namespace LeanInfer.Cpu
@@ -69,43 +71,64 @@ def fwhtBlocks? (xs : Array Float) (block : Nat) : Option (Array Float) :=
 
 /-! ## IEEE-754 binary16 scale codec -/
 
-/-- Round-to-nearest encode of a finite `Float` to IEEE binary16 bits (saturates at `±65504`). -/
+/-- Round-to-nearest encode of a finite `Float` to IEEE binary16 bits (saturates finite overflow at `±65504`,
+    preserves NaN as `0x7E00`). -/
 def fp16Bits (x : Float) : UInt16 :=
-  let sign : UInt16 := if x < 0.0 then 0x8000 else 0
-  let a := Float.abs x
-  if a == 0.0 || a != a then
-    sign
-  else if a >= 65504.0 then
-    sign ||| 0x7BFF
+  if x != x then
+    0x7E00
   else
-    let (_, e) := a.frExp          -- a = m * 2^e, m ∈ [0.5, 1)
-    let ex := e - 1                -- a = 1.f * 2^ex
-    if ex < -14 then
-      -- subnormal: a = mant * 2^-24 (mant = 1024 rolls over into the smallest normal)
-      let mant := (Float.scaleB a 24).round
-      sign ||| mant.toUInt16
+    let sign : UInt16 := if x < 0.0 then 0x8000 else 0
+    let a := Float.abs x
+    if a == 0.0 then
+      sign
+    else if a >= 65504.0 then
+      sign ||| 0x7BFF
     else
-      let frac := (Float.scaleB a (-ex) - 1.0) * 1024.0
-      let mant := frac.round.toUInt64.toNat
-      let (ex', mant') := if mant ≥ 1024 then (ex + 1, 0) else (ex, mant)
-      if ex' > 15 then
-        sign ||| 0x7BFF
+      let (_, e) := a.frExp          -- a = m * 2^e, m ∈ [0.5, 1)
+      let ex := e - 1                -- a = 1.f * 2^ex
+      if ex < -14 then
+        let mant := (Float.scaleB a 24).round
+        sign ||| mant.toUInt16
       else
-        let biased := (ex' + 15).toNat
-        sign ||| (UInt16.ofNat biased <<< 10) ||| UInt16.ofNat mant'
+        let frac := (Float.scaleB a (-ex) - 1.0) * 1024.0
+        let mant := frac.round.toUInt64.toNat
+        let (ex', mant') := if mant ≥ 1024 then (ex + 1, 0) else (ex, mant)
+        if ex' > 15 then
+          sign ||| 0x7BFF
+        else
+          let biased := (ex' + 15).toNat
+          sign ||| (UInt16.ofNat biased <<< 10) ||| UInt16.ofNat mant'
 
-/-- Decode IEEE binary16 bits (finite values only; inf/NaN exponents decode as `±65536 * 1.f`). -/
+/-- Full IEEE-754 binary16 decode (including subnormals, `±Inf`, and `NaN`). -/
 def fp16ToFloat (h : UInt16) : Float :=
   let sign := if h &&& 0x8000 != 0 then -1.0 else 1.0
   let ex := ((h >>> 10) &&& 0x1F).toNat
-  let mant := Float.ofNat (h &&& 0x3FF).toNat
+  let mantBits := (h &&& 0x3FF).toNat
+  let mant := Float.ofNat mantBits
   if ex == 0 then
     sign * Float.scaleB mant (-24)
+  else if ex == 31 then
+    if mantBits == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0
   else
     sign * Float.scaleB (1.0 + mant / 1024.0) ((ex : Int) - 15)
 
-/-- Round a scale through binary16. -/
+/-- Round a scale through IEEE binary16. -/
 def fp16Round (x : Float) : Float := fp16ToFloat (fp16Bits x)
+
+/-! ## Little-endian byte helpers -/
+
+def putU16LE (b : ByteArray) (off : Nat) (v : UInt16) : ByteArray :=
+  (b.set! off v.toUInt8).set! (off + 1) (v >>> 8).toUInt8
+
+def getU16LE (b : ByteArray) (off : Nat) : UInt16 :=
+  (b.get! off).toUInt16 ||| ((b.get! (off + 1)).toUInt16 <<< 8)
+
+def putU32LE (b : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
+  let b := putU16LE b off v.toUInt16
+  putU16LE b (off + 2) (v >>> 16).toUInt16
+
+def getU32LE (b : ByteArray) (off : Nat) : UInt32 :=
+  (getU16LE b off).toUInt32 ||| ((getU16LE b (off + 2)).toUInt32 <<< 16)
 
 /-! ## Generic uniform-grid group quantizer -/
 
@@ -139,11 +162,10 @@ def sse (g : QuantGrid) (vs : Array Float) (s : Float) (codes : Array Nat) : Flo
     acc := acc + d * d
   return acc
 
-/-- MSE-optimal (grid-searched + least-squares refined) signed group scale.
-    `roundScale` models the storage precision of the scale (e.g. `fp16Round`); codes are always
-    computed against the *stored* scale so dequantization is exactly reproducible. -/
+/-- MSE-optimal (grid-searched + least-squares refined) signed group scale, rounded via `roundScale`
+    (default `fp16Round`) before code assignment so packed FP16 scales reproduce exact dequantization. -/
 def quantizeGroup (g : QuantGrid) (vs : Array Float)
-    (roundScale : Float → Float := id) : Float × Array Nat :=
+    (roundScale : Float → Float := fp16Round) : Float × Array Nat :=
   let amax := vs.foldl (fun m v => max m (Float.abs v)) 0.0
   if amax == 0.0 then
     (0.0, g.codesFor vs 0.0)
@@ -163,7 +185,6 @@ def quantizeGroup (g : QuantGrid) (vs : Array Float)
         let err := g.sse vs s codes
         if err < bestErr then
           best := (s, codes); bestErr := err
-        -- Least-squares refinement of the scale for the chosen code assignment.
         let mut num := 0.0
         let mut den := 0.0
         for i in [0:vs.size] do
@@ -180,7 +201,13 @@ def quantizeGroup (g : QuantGrid) (vs : Array Float)
 
 end QuantGrid
 
-/-! ## Super-tile formats -/
+/-! ## `64 x 64` 4-tile HMX super-tile formats (`BlockGraph.lean` canonical layout) -/
+
+def superTileRows : Nat := 64
+def superTileCols : Nat := 64
+def superTileGroupSize : Nat := 64
+def superTileGroups : Nat := 64
+def superTileScaleBytes : Nat := 128  -- 64 x 2 B IEEE binary16 scales
 
 /-- Reference HMX super-tile weight formats. -/
 inductive TileFmt where
@@ -210,11 +237,14 @@ def rotated : TileFmt → Bool
   | .hq4 => false
   | _ => true
 
-/-- Packed bytes of one 32-weight group. -/
-def groupBytes (f : TileFmt) : Nat := 4 * f.bits
+/-- Packed code bytes of one 64-weight group (`32 / 24 / 16 B`). -/
+def groupBytes (f : TileFmt) : Nat := 8 * f.bits
 
-/-- Packed code bytes of one `128 x 32` super-tile (`128` groups). -/
-def superTilePlaneBytes (f : TileFmt) : Nat := 128 * f.groupBytes
+/-- Packed code bytes of one `64 x 64` super-tile (`64` groups = `2048 / 1536 / 1024 B`). -/
+def superTilePlaneBytes (f : TileFmt) : Nat := superTileGroups * f.groupBytes
+
+/-- Complete on-disk byte size of one `64 x 64` super-tile (`planes + 128 B` inline FP16 scales = `2176 / 1664 / 1152 B`). -/
+def superTileTotalBytes (f : TileFmt) : Nat := f.superTilePlaneBytes + superTileScaleBytes
 
 def toQuantFormat : TileFmt → QuantFormat
   | .hq4 => .hq4Tile
@@ -223,62 +253,76 @@ def toQuantFormat : TileFmt → QuantFormat
 
 end TileFmt
 
-/-- Pack 32 codes: nibbles (`HQ4`, low nibble = even index) or `bits` LSB-first bit-planes of
-    four bytes each (`HQ3_HAD`, `HQ2_HAD`; plane `p` byte `b` bit `j` = bit `p` of code `8b + j`). -/
-def packGroup (fmt : TileFmt) (codes : Array Nat) : Array UInt8 :=
+/-- Pack 64 codes: nibbles (`HQ4`, low nibble = even index, 32 B) or `bits` LSB-first bit-planes
+    of 8 bytes each (`HQ3_HAD` = 24 B, `HQ2_HAD` = 16 B; plane `p` byte `b` bit `j` = bit `p` of code `8b + j`). -/
+def packGroup64 (fmt : TileFmt) (codes : Array Nat) : Array UInt8 :=
   match fmt with
   | .hq4 =>
-    Array.ofFn (n := 16) fun i =>
+    Array.ofFn (n := 32) fun i =>
       UInt8.ofNat ((codes[2 * i.val]! % 16) + 16 * (codes[2 * i.val + 1]! % 16))
   | _ =>
     Array.ofFn (n := fmt.groupBytes) fun idx =>
-      let p := idx.val / 4
-      let b := idx.val % 4
+      let p := idx.val / 8
+      let b := idx.val % 8
       UInt8.ofNat <| (List.range 8).foldl
         (fun acc j => acc + (((codes[8 * b + j]! >>> p) % 2) <<< j)) 0
 
-/-- Inverse of `packGroup` reading `fmt.groupBytes` bytes at `base`. -/
-def unpackGroup (fmt : TileFmt) (bytes : ByteArray) (base : Nat) : Array Nat :=
+/-- Inverse of `packGroup64` reading `fmt.groupBytes` bytes at `base`. -/
+def unpackGroup64 (fmt : TileFmt) (bytes : ByteArray) (base : Nat) : Array Nat :=
   match fmt with
   | .hq4 =>
-    Array.ofFn (n := 32) fun i =>
+    Array.ofFn (n := 64) fun i =>
       let byte := (bytes.get! (base + i.val / 2)).toNat
       if i.val % 2 == 0 then byte % 16 else byte / 16
   | _ =>
-    Array.ofFn (n := 32) fun i =>
+    Array.ofFn (n := 64) fun i =>
       let b := i.val / 8
       let j := i.val % 8
       (List.range fmt.bits).foldl
-        (fun acc p => acc + ((((bytes.get! (base + 4 * p + b)).toNat >>> j) % 2) <<< p)) 0
+        (fun acc p => acc + ((((bytes.get! (base + 8 * p + b)).toNat >>> j) % 2) <<< p)) 0
 
-/-- Packed `[rows, cols]` matrix as a row-major grid of `128 x 32` super-tiles.
-    `scales[r * (cols / 32) + cg]` is the (signed) scale of row `r`, column group `cg`. -/
+/-- Self-contained on-disk / VTCM packed `[rows, cols]` matrix as a row-major grid of `64 x 64` super-tiles.
+    `bytes` stores BOTH bit-planes AND inline little-endian IEEE-754 binary16 scales (`128 B` per super-tile),
+    matching `QuantFormat.tiledBytes` (`BlockGraph.lean`) byte-for-byte with zero out-of-band arrays. -/
 structure PackedTile where
   fmt      : TileFmt
   rows     : Nat
   cols     : Nat
   hadBlock : Nat
-  planes   : ByteArray
-  scales   : Array Float
+  bytes    : ByteArray
 
 namespace PackedTile
 
-def colGroups (t : PackedTile) : Nat := t.cols / 32
+def colSuperTiles (t : PackedTile) : Nat := t.cols / superTileCols
 
-def numSuperTiles (t : PackedTile) : Nat := (t.rows / 128) * t.colGroups
+def numSuperTiles (t : PackedTile) : Nat := (t.rows / superTileRows) * t.colSuperTiles
 
-/-- Byte offset of group (`r`, `cg`): super-tile `(r / 128, cg)` then row `r % 128` inside it. -/
-def groupOffset (fmt : TileFmt) (cols r cg : Nat) : Nat :=
-  ((r / 128) * (cols / 32) + cg) * fmt.superTilePlaneBytes + (r % 128) * fmt.groupBytes
+/-- Base byte offset of super-tile `(r / 64, cg)` in `bytes`. -/
+def superTileBase (fmt : TileFmt) (cols r cg : Nat) : Nat :=
+  ((r / superTileRows) * (cols / superTileCols) + cg) * fmt.superTileTotalBytes
+
+/-- Byte offset of packed codes for 64-weight group `(r, cg)`. -/
+def groupPlaneOffset (fmt : TileFmt) (cols r cg : Nat) : Nat :=
+  superTileBase fmt cols r cg + (r % superTileRows) * fmt.groupBytes
+
+/-- Byte offset of the 2-byte inline IEEE binary16 scale for group `(r, cg)`. -/
+def groupScaleOffset (fmt : TileFmt) (cols r cg : Nat) : Nat :=
+  superTileBase fmt cols r cg + fmt.superTilePlaneBytes + (r % superTileRows) * 2
 
 def codesAt (t : PackedTile) (r cg : Nat) : Array Nat :=
-  unpackGroup t.fmt t.planes (groupOffset t.fmt t.cols r cg)
+  unpackGroup64 t.fmt t.bytes (groupPlaneOffset t.fmt t.cols r cg)
+
+def scaleBitsAt (t : PackedTile) (r cg : Nat) : UInt16 :=
+  getU16LE t.bytes (groupScaleOffset t.fmt t.cols r cg)
+
+def scaleAt (t : PackedTile) (r cg : Nat) : Float :=
+  fp16ToFloat (t.scaleBitsAt r cg)
 
 /-- All codes in row-major `[rows, cols]` order. -/
 def unpackCodes (t : PackedTile) : Array Nat := Id.run do
   let mut out : Array Nat := Array.mkEmpty (t.rows * t.cols)
   for r in [0:t.rows] do
-    for cg in [0:t.colGroups] do
+    for cg in [0:t.colSuperTiles] do
       out := out ++ t.codesAt r cg
   return out
 
@@ -287,8 +331,8 @@ def dequantize (t : PackedTile) : Array Float := Id.run do
   let g := t.fmt.grid
   let mut out : Array Float := Array.mkEmpty (t.rows * t.cols)
   for r in [0:t.rows] do
-    for cg in [0:t.colGroups] do
-      let s := t.scales[r * t.colGroups + cg]!
+    for cg in [0:t.colSuperTiles] do
+      let s := t.scaleAt r cg
       out := out ++ (t.codesAt r cg).map (fun u => s * g.level u)
   return out
 
@@ -298,48 +342,49 @@ def dequantizeOriginal? (t : PackedTile) : Option (Array Float) :=
 
 end PackedTile
 
-/-- Valid super-tiled shape: non-empty, `rows % 128 = 0`, `cols % 32 = 0`. -/
+/-- Valid super-tiled shape: non-empty, `rows % 64 = 0`, `cols % 64 = 0`. -/
 def superTileShapeOk (rows cols : Nat) : Bool :=
-  rows > 0 && cols > 0 && rows % 128 == 0 && cols % 32 == 0
+  rows > 0 && cols > 0 && rows % superTileRows == 0 && cols % superTileCols == 0
 
-/-- Quantize + pack a row-major `[rows, cols]` matrix. Rotated formats first apply block-diagonal
-    normalized FWHT (`hadBlock ∈ {32, 128, ...}` dividing `cols`) along the input dimension. -/
+/-- Quantize + pack a row-major `[rows, cols]` matrix into self-contained `64 x 64` super-tile bytes
+    with inline FP16 scales (`128 B` per super-tile). -/
 def quantizeTile? (fmt : TileFmt) (w : Array Float) (rows cols : Nat)
-    (hadBlock : Nat := 32) : Option PackedTile := do
+    (hadBlock : Nat := 64) : Option PackedTile := do
   if !superTileShapeOk rows cols || w.size != rows * cols then none
   if fmt.rotated && (cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock) then none
   let wr ← if fmt.rotated then fwhtBlocks? w hadBlock else some w
   let g := fmt.grid
-  let colGroups := cols / 32
-  let total := (rows / 128) * colGroups * fmt.superTilePlaneBytes
-  let (planes, scales) := Id.run do
-    let mut planes := ByteArray.mk (Array.replicate total (0 : UInt8))
-    let mut scales : Array Float := Array.replicate (rows * colGroups) 0.0
+  let colGroups := cols / superTileCols
+  let totalBytes := (rows / superTileRows) * colGroups * fmt.superTileTotalBytes
+  let bytes := Id.run do
+    let mut buf := ByteArray.mk (Array.replicate totalBytes (0 : UInt8))
     for r in [0:rows] do
       for cg in [0:colGroups] do
-        let start := r * cols + cg * 32
-        let (s, codes) := g.quantizeGroup (wr.extract start (start + 32))
-        scales := scales.set! (r * colGroups + cg) s
-        let base := PackedTile.groupOffset fmt cols r cg
-        let bytes := packGroup fmt codes
-        for i in [0:bytes.size] do
-          planes := planes.set! (base + i) bytes[i]!
-    return (planes, scales)
-  return { fmt, rows, cols, hadBlock, planes, scales }
+        let start := r * cols + cg * superTileGroupSize
+        let (s, codes) := g.quantizeGroup (wr.extract start (start + superTileGroupSize)) fp16Round
+        let planeOff := PackedTile.groupPlaneOffset fmt cols r cg
+        let pBytes := packGroup64 fmt codes
+        for i in [0:pBytes.size] do
+          buf := buf.set! (planeOff + i) pBytes[i]!
+        let scaleOff := PackedTile.groupScaleOffset fmt cols r cg
+        buf := putU16LE buf scaleOff (fp16Bits s)
+    return buf
+  return { fmt, rows, cols, hadBlock, bytes }
 
-/-- Hadamard-rotated fused-dequant GEMV `y = (Wq H) (H x)` straight from packed bit-planes. -/
+/-- Hadamard-rotated fused-dequant GEMV `y = (Wq H) (H x)` straight from packed `64 x 64` super-tile bytes. -/
 def hadGemm? (t : PackedTile) (x : Array Float) : Option (Array Float) := do
   if x.size != t.cols then none
   let xr ← if t.fmt.rotated then fwhtBlocks? x t.hadBlock else some x
   let g := t.fmt.grid
   return Array.ofFn (n := t.rows) fun r => Id.run do
     let mut acc := 0.0
-    for cg in [0:t.colGroups] do
+    for cg in [0:t.colSuperTiles] do
       let codes := t.codesAt r.val cg
+      let s := t.scaleAt r.val cg
       let mut part := 0.0
-      for j in [0:32] do
-        part := part + g.level codes[j]! * xr[cg * 32 + j]!
-      acc := acc + t.scales[r.val * t.colGroups + cg]! * part
+      for j in [0:superTileGroupSize] do
+        part := part + g.level codes[j]! * xr[cg * superTileGroupSize + j]!
+      acc := acc + s * part
     return acc
 
 /-- Float reference GEMV `y = W x`. -/
@@ -372,19 +417,6 @@ def crc32 (bytes : ByteArray) (lo hi : Nat) : UInt32 := Id.run do
       c := if c &&& 1 != 0 then (c >>> 1) ^^^ 0xEDB88320 else c >>> 1
   return c ^^^ 0xFFFFFFFF
 
-def setU16 (b : ByteArray) (off : Nat) (v : UInt16) : ByteArray :=
-  (b.set! off v.toUInt8).set! (off + 1) (v >>> 8).toUInt8
-
-def setU32 (b : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
-  let b := setU16 b off v.toUInt16
-  setU16 b (off + 2) (v >>> 16).toUInt16
-
-def getU16 (b : ByteArray) (off : Nat) : UInt16 :=
-  (b.get! off).toUInt16 ||| ((b.get! (off + 1)).toUInt16 <<< 8)
-
-def getU32 (b : ByteArray) (off : Nat) : UInt32 :=
-  (getU16 b off).toUInt32 ||| ((getU16 b (off + 2)).toUInt32 <<< 16)
-
 /-- Build one page from `≤ 60` rows of `128` floats (unused slots/scales are zero). -/
 def build? (pageIdx : Nat) (rows : Array (Array Float)) : Option ByteArray :=
   if rows.size > rowsPerPage || rows.any (·.size != embedDim) then
@@ -395,37 +427,43 @@ def build? (pageIdx : Nat) (rows : Array (Array Float)) : Option ByteArray :=
       let row := rows[k]!
       for gi in [0:groupsPerRow] do
         let (s, codes) := grid.quantizeGroup (row.extract (gi * groupSize) (gi * groupSize + groupSize)) fp16Round
-        p := setU16 p (scaleOff + (k * groupsPerRow + gi) * 2) (fp16Bits s)
+        p := putU16LE p (scaleOff + (k * groupsPerRow + gi) * 2) (fp16Bits s)
         for i in [0:groupSize / 2] do
           let byte := UInt8.ofNat (codes[2 * i]! + 16 * codes[2 * i + 1]!)
           p := p.set! (k * slotBytes + gi * (groupSize / 2) + i) byte
-    p := setU32 p headerOff magic
-    p := setU32 p (headerOff + 4) (UInt32.ofNat pageIdx)
-    p := setU16 p (headerOff + 8) (UInt16.ofNat rows.size)
-    p := setU16 p (headerOff + 10) (UInt16.ofNat embedDim)
-    p := setU32 p crcOff (crc32 p 0 crcOff)
+    p := putU32LE p headerOff magic
+    p := putU32LE p (headerOff + 4) (UInt32.ofNat pageIdx)
+    p := putU16LE p (headerOff + 8) (UInt16.ofNat rows.size)
+    p := putU16LE p (headerOff + 10) (UInt16.ofNat embedDim)
+    p := putU32LE p crcOff (crc32 p 0 crcOff)
     return p
 
-/-- Size, magic, geometry and CRC32 check. -/
-def verify (p : ByteArray) : Bool :=
+def pageIndex (p : ByteArray) : Nat := (getU32LE p (headerOff + 4)).toNat
+
+def rowCount (p : ByteArray) : Nat := (getU16LE p (headerOff + 8)).toNat
+
+/-- Size, magic, optional `expectedPageIdx`, geometry, and CRC32 check. -/
+def verify (p : ByteArray) (expectedPageIdx? : Option Nat := none) : Bool :=
   p.size == pageBytes &&
-  getU32 p headerOff == magic &&
-  (getU16 p (headerOff + 8)).toNat ≤ rowsPerPage &&
-  (getU16 p (headerOff + 10)).toNat == embedDim &&
-  getU32 p crcOff == crc32 p 0 crcOff
+  getU32LE p headerOff == magic &&
+  (match expectedPageIdx? with | none => true | some exp => pageIndex p == exp) &&
+  rowCount p ≤ rowsPerPage &&
+  (getU16LE p (headerOff + 10)).toNat == embedDim &&
+  getU32LE p crcOff == crc32 p 0 crcOff
 
-def rowCount (p : ByteArray) : Nat := (getU16 p (headerOff + 8)).toNat
-
-/-- Raw `64 B` payload slot `k` (fails closed on bad page or `k ≥ rowCount`). -/
-def slot? (p : ByteArray) (k : Nat) : Option ByteArray :=
-  if verify p && k < rowCount p then some (p.extract (k * slotBytes) (k * slotBytes + slotBytes)) else none
+/-- Raw `64 B` payload slot `k` (fails closed on bad page, pageIdx mismatch, or `k ≥ rowCount`). -/
+def slot? (p : ByteArray) (k : Nat) (expectedPageIdx? : Option Nat := none) : Option ByteArray :=
+  if verify p expectedPageIdx? && k < rowCount p then
+    some (p.extract (k * slotBytes) (k * slotBytes + slotBytes))
+  else
+    none
 
 /-- Dequantized 128-dim row `k`. -/
-def extractRow? (p : ByteArray) (k : Nat) : Option (Array Float) := do
-  let s ← slot? p k
+def extractRow? (p : ByteArray) (k : Nat) (expectedPageIdx? : Option Nat := none) : Option (Array Float) := do
+  let s ← slot? p k expectedPageIdx?
   return Array.ofFn (n := embedDim) fun i =>
     let gi := i.val / groupSize
-    let scale := fp16ToFloat (getU16 p (scaleOff + (k * groupsPerRow + gi) * 2))
+    let scale := fp16ToFloat (getU16LE p (scaleOff + (k * groupsPerRow + gi) * 2))
     let byte := (s.get! (i.val / 2)).toNat
     let u := if i.val % 2 == 0 then byte % 16 else byte / 16
     scale * grid.level u
@@ -434,7 +472,6 @@ end HqPage
 
 /-! ## Differential self-tests -/
 
-/-- Deterministic LCG uniform in `(0, 1)`. -/
 def lcgStep (s : UInt64) : UInt64 := s * 6364136223846793005 + 1442695040888963407
 
 def uniform01 (s : UInt64) : Float :=
@@ -460,7 +497,7 @@ private def check (name : String) (ok : Bool) (detail : String := "") : IO Bool 
 
 def testFwht : IO Bool := do
   let mut ok := true
-  for n in [32, 128, 2048] do
+  for n in [32, 64, 128, 512, 2048] do
     let x := gaussians (UInt64.ofNat n) n
     let r := (fwhtNormalized? x).bind fwhtNormalized?
     let err := match r with | some y => maxAbsDiff y x | none => 1.0 / 0.0
@@ -501,43 +538,52 @@ def testFp16 : IO Bool := do
     [(1.0, 0x3C00), (-2.0, 0xC000), (0.5, 0x3800), (65504.0, 0x7BFF),
      (6.103515625e-5, 0x0400), (5.960464477539063e-8, 0x0001), (0.0, 0x0000)]
   let ok := cases.all fun (v, h) => fp16Bits v == h && fp16ToFloat h == v
+  let infPos := fp16ToFloat 0x7C00 == (1.0 / 0.0)
+  let infNeg := fp16ToFloat 0xFC00 == (-1.0 / 0.0)
+  let nanVal := fp16ToFloat 0x7E00
+  let nanOk := nanVal != nanVal && fp16Bits (0.0 / 0.0) == 0x7E00
   let relOk := (gaussians 99 256).all fun v =>
     Float.abs (fp16Round v - v) ≤ Float.abs v * 4.9e-4 + 6.0e-8
-  check "fp16 scale codec" (ok && relOk)
+  check "fp16 scale codec (incl. IEEE Inf/NaN)" (ok && infPos && infNeg && nanOk && relOk)
 
-/-- Super-tile roundtrip / invariance / accuracy for one format and shape. -/
+/-- Super-tile roundtrip / exact `BlockGraph.tiledBytes` byte-size / invariance / accuracy. -/
 def testSuperTile (fmt : TileFmt) (rows cols hadBlock : Nat) (cosThr : Float) (seed : UInt64) :
     IO Bool := do
   let tag := s!"{fmt.name} [{rows}x{cols}] had{hadBlock}"
-  -- HQ4 is unrotated: plain Gaussian rows. Rotated formats get outlier-laden rows (rotation spreads them).
   let w := gaussians seed (rows * cols) (if fmt.rotated then 61 else 0)
   let x := gaussians (seed + 1) cols
   match quantizeTile? fmt w rows cols hadBlock with
   | none => check s!"{tag} quantize" false
   | some t =>
     let mut ok := true
-    let nST := (rows / 128) * (cols / 32)
-    ok := (← check s!"{tag} packed bytes" (t.planes.size == nST * fmt.superTilePlaneBytes &&
-      t.planes.size % 128 == 0 &&
-      fmt.superTilePlaneBytes + 128 == fmt.toQuantFormat.superTileBytes)
-      s!"{t.planes.size} B / {nST} super-tiles") && ok
-    -- pack -> unpack -> repack byte-exact roundtrip, and codes match a direct re-quantization
+    let nST := (rows / 64) * (cols / 64)
+    let numGroups := rows * (cols / 64)
+    let scaleBytes := numGroups * 2
+    let expectedTotal := fmt.toQuantFormat.tiledBytes rows cols
+    ok := (← check s!"{tag} exact BlockGraph.tiledBytes & inline FP16 scales"
+      (t.bytes.size == expectedTotal &&
+       t.bytes.size == nST * fmt.superTileTotalBytes &&
+       fmt.superTileTotalBytes == fmt.toQuantFormat.superTileBytes &&
+       scaleBytes == nST * superTileScaleBytes &&
+       t.bytes.size % 128 == 0)
+      s!"{t.bytes.size} B ({nST} super-tiles, {scaleBytes} B inline FP16 scales)") && ok
     let codes := t.unpackCodes
     let wr := (if fmt.rotated then fwhtBlocks? w hadBlock else some w).getD #[]
     let mut direct : Array Nat := #[]
-    let mut repacked := ByteArray.mk (Array.replicate t.planes.size (0 : UInt8))
+    let mut repacked := ByteArray.mk (Array.replicate t.bytes.size (0 : UInt8))
     for r in [0:rows] do
-      for cg in [0:cols / 32] do
-        let s := t.scales[r * (cols / 32) + cg]!
-        let start := r * cols + cg * 32
-        direct := direct ++ fmt.grid.codesFor (wr.extract start (start + 32)) s
-        let bytes := packGroup fmt (codes.extract start (start + 32))
-        let base := PackedTile.groupOffset fmt cols r cg
-        for i in [0:bytes.size] do
-          repacked := repacked.set! (base + i) bytes[i]!
-    ok := (← check s!"{tag} pack->unpack->pack roundtrip"
-      (repacked.data == t.planes.data && codes == direct)) && ok
-    -- Hadamard inner-product invariance on every row
+      for cg in [0:cols / 64] do
+        let s := t.scaleAt r cg
+        let sb := t.scaleBitsAt r cg
+        let start := r * cols + cg * 64
+        direct := direct ++ fmt.grid.codesFor (wr.extract start (start + 64)) s
+        let pBytes := packGroup64 fmt (codes.extract start (start + 64))
+        let planeOff := PackedTile.groupPlaneOffset fmt cols r cg
+        for i in [0:pBytes.size] do
+          repacked := repacked.set! (planeOff + i) pBytes[i]!
+        repacked := putU16LE repacked (PackedTile.groupScaleOffset fmt cols r cg) sb
+    ok := (← check s!"{tag} full bytes+scales roundtrip"
+      (repacked.data == t.bytes.data && codes == direct)) && ok
     let xr := (if fmt.rotated then fwhtBlocks? x hadBlock else some x).getD #[]
     let mut ipErr := 0.0
     for r in [0:rows] do
@@ -545,7 +591,6 @@ def testSuperTile (fmt : TileFmt) (rows cols hadBlock : Nat) (cosThr : Float) (s
       let d := Float.abs (dotRef (wr.extract (r * cols) (r * cols + cols)) xr - dotRef row x)
       if d > ipErr then ipErr := d
     ok := (← check s!"{tag} |<Hw,Hx>-<w,x>|" (ipErr < 1.0e-5) s!"max={ipErr}") && ok
-    -- weight-space and GEMM-output accuracy
     let wCos := match t.dequantizeOriginal? with | some wd => cosineSim wd w | none => 0.0
     let yRef := gemvRef w rows cols x
     let yCos := match hadGemm? t x with | some y => cosineSim y yRef | none => 0.0
@@ -558,11 +603,11 @@ def testSuperTile (fmt : TileFmt) (rows cols hadBlock : Nat) (cosThr : Float) (s
     return ok
 
 def testShapeRejection : IO Bool := do
-  let bad := [(64, 32), (128, 48), (0, 32), (128, 0)]
+  let bad := [(128, 32), (64, 32), (64, 96), (0, 64), (64, 0)]
   let ok1 := bad.all fun (r, c) => (quantizeTile? .hq4 (Array.replicate (r * c) 1.0) r c).isNone
-  let ok2 := (quantizeTile? .hq4 (Array.replicate 100 1.0) 128 32).isNone
-  let ok3 := (quantizeTile? .hq3Had (Array.replicate (128 * 32) 1.0) 128 32 (hadBlock := 128)).isNone
-  check "super-tile shape rejection" (ok1 && ok2 && ok3)
+  let ok2 := (quantizeTile? .hq4 (Array.replicate 100 1.0) 64 64).isNone
+  let ok3 := (quantizeTile? .hq3Had (Array.replicate (64 * 64) 1.0) 64 64 (hadBlock := 128)).isNone
+  check "super-tile 64x64 shape rejection" (ok1 && ok2 && ok3)
 
 def testPage : IO Bool := do
   let rows : Array (Array Float) := Array.ofFn (n := HqPage.rowsPerPage) fun k =>
@@ -571,17 +616,16 @@ def testPage : IO Bool := do
   | none => check "HQ_PAGE build" false
   | some p =>
     let mut ok := true
-    ok := (← check "HQ_PAGE 4096 B, header, CRC32"
-      (p.size == 4096 && HqPage.verify p && HqPage.rowCount p == 60 &&
-       HqPage.getU32 p (HqPage.headerOff + 4) == 17 &&
+    ok := (← check "HQ_PAGE 4096 B, header, pageIdx, CRC32"
+      (p.size == 4096 && HqPage.verify p (some 17) && !HqPage.verify p (some 18) &&
+       HqPage.rowCount p == 60 && HqPage.pageIndex p == 17 &&
        HqPage.scaleOff + 240 == HqPage.headerOff && HqPage.crcOff + 4 == 4096)) && ok
     ok := (← check "HQ_PAGE crc32 known vector"
       (HqPage.crc32 "123456789".toUTF8 0 9 == 0xCBF43926)) && ok
-    -- slot extraction must reproduce exactly the stored quantization
     let mut minCos := 1.0
     let mut exact := true
     for k in [0:60] do
-      match HqPage.extractRow? p k with
+      match HqPage.extractRow? p k (some 17) with
       | none => exact := false
       | some y =>
         let c := cosineSim y rows[k]!
@@ -594,25 +638,26 @@ def testPage : IO Bool := do
     ok := (← check "HQ_PAGE 60-slot extraction exact" exact) && ok
     ok := (← check "HQ_PAGE per-row cosine ≥ 0.99" (minCos >= 0.99) s!"min cos={minCos}") && ok
     let corrupt := p.set! 1234 ((p.get! 1234) ^^^ 0x10)
-    ok := (← check "HQ_PAGE rejects corruption / OOB slot"
+    ok := (← check "HQ_PAGE rejects corruption / wrong pageIdx / OOB slot"
       (!HqPage.verify corrupt && (HqPage.extractRow? corrupt 0).isNone &&
+       (HqPage.extractRow? p 0 (some 99)).isNone &&
        (HqPage.extractRow? p 60).isNone &&
        (HqPage.build? 0 (rows.push rows[0]!)).isNone)) && ok
     return ok
 
-/-- Run all CPU tile reference self-tests. -/
+/-- Run all CPU tile reference self-tests (including Qwen4 `.fullVector` `hadBlock = 512` & `2048`). -/
 def runCpuTileSelfTests : IO Bool := do
   let mut ok := true
   ok := (← testFwht) && ok
   ok := (← testRmsNorm) && ok
   ok := (← testFp16) && ok
   ok := (← testShapeRejection) && ok
-  ok := (← testSuperTile .hq4 128 32 32 0.995 11) && ok
-  ok := (← testSuperTile .hq3Had 128 32 32 0.985 12) && ok
-  ok := (← testSuperTile .hq2Had 128 32 32 0.93 13) && ok
-  ok := (← testSuperTile .hq4 256 64 32 0.995 21) && ok
-  ok := (← testSuperTile .hq3Had 256 128 128 0.985 22) && ok
-  ok := (← testSuperTile .hq2Had 256 128 128 0.93 23) && ok
+  ok := (← testSuperTile .hq4 64 64 64 0.992 11) && ok
+  ok := (← testSuperTile .hq3Had 64 64 64 0.980 12) && ok
+  ok := (← testSuperTile .hq2Had 64 64 64 0.930 13) && ok
+  ok := (← testSuperTile .hq4 128 128 64 0.992 21) && ok
+  ok := (← testSuperTile .hq3Had 128 512 512 0.980 22) && ok
+  ok := (← testSuperTile .hq2Had 64 2048 2048 0.930 23) && ok
   ok := (← testPage) && ok
   return ok
 
