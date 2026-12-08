@@ -12,13 +12,13 @@ private def runPlanCmd : IO UInt32 := do
   | some sram, some va =>
     let engramOk :=
       match qwen4_35b_a3b.engram? with
-      | some hook => (planEngramPageRead hook 1344 (16 * 1024 * 1024 * 1024) 4096 42).isSome
+      | some hook => (planEngramPageRead hook qwen4EngramFileBytes 4096 0 42).isSome
       | none => false
     IO.println s!"[linfer plan] model={qwen4_35b_a3b.name} target={target.name}"
-    IO.println s!"  layers={qwen4_35b_a3b.numLayers} hidden={qwen4_35b_a3b.hiddenDim}"
-    IO.println s!"  vtcm_total_bytes={sram.totalBytes}/{target.sramBytes} ping_pong_steps={sram.pingPongSteps.length}"
+    IO.println s!"  layers={qwen4_35b_a3b.numLayers} vocab={qwen4_35b_a3b.vocabSize} hidden={qwen4_35b_a3b.hiddenDim} hc_streams={qwen4_35b_a3b.residualStreams}"
+    IO.println s!"  vtcm_total_bytes={sram.totalBytes}/{target.sramBytes} guard_bytes={sram.guardBytes} ping_pong_steps={sram.pingPongSteps.length}"
     IO.println s!"  va_banks={va.banks.length} total_weight_bytes={va.totalBytes} pinned_rpcmem_bytes={va.pinnedBytes}"
-    IO.println s!"  engram_4k_probe_ok={engramOk}"
+    IO.println s!"  engram_file_bytes={qwen4EngramFileBytes} engram_4k_probe_ok={engramOk}"
     return if engramOk then 0 else 1
   | _, _ =>
     IO.eprintln "[linfer plan] static planner failed closed"
@@ -26,10 +26,14 @@ private def runPlanCmd : IO UInt32 := do
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["hash-tcb", relPath] =>
+    let txt ← IO.FS.readFile relPath
+    IO.println s!"`{relPath}`, {countFileLines txt} lines, fnv1a64={ppHex64 (fnv1a64 txt)}"
+    return 0
   | ["lint"] =>
     let errs ← runLintGates "."
     if errs.isEmpty then
-      IO.println "[linfer lint] PASS (TRUSTED.md line-locked, 0 forbidden axioms, Core layering clean)"
+      IO.println "[linfer lint] PASS (TRUSTED.md line+FNV1a64 locked, 0 forbidden axioms/FFI, Core layering clean)"
       return 0
     else
       for e in errs do
@@ -50,5 +54,5 @@ def main (args : List String) : IO UInt32 := do
       IO.println "[linfer self-test] PASS"
     return rc
   | _ =>
-    IO.println "Usage: linfer <lint | plan | self-test>"
+    IO.println "Usage: linfer <lint | plan | self-test | hash-tcb <path>>"
     return 0

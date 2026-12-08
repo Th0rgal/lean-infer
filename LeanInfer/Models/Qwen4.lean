@@ -6,24 +6,36 @@ namespace LeanInfer.Models
 open LeanInfer.IR
 open LeanInfer.Planner
 
-/-- Declarative architecture plugin for `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`:
-    - 40 decoder layers repeating `10 x [3x Gated DeltaNet -> 1x Qwen Sparse Attention (QSA)]`
-    - Hidden dimension `d = 2048` (power-of-two, enabling fast `< 3 us` 11-stage HVX Walsh-Hadamard rotation)
-    - 256 routed experts (`topK = 8`) + 1 shared expert per MoE block
-    - 20.5B Engram n-gram lookup anchored at decoder layer 2 (`3` rows per `4096`-byte UFS flash page)
-    - Built-in `blk.40` Multi-Token Prediction (MTP) speculative draft-tree head (`M <= 8`). -/
+/-- Exact architecture specification for `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`
+    verified directly against `Qwen/Qwen4-35B-A3B/config.json` and Shard 1/2 GGUF tensor tables:
+    - `vocabSize = 248320`, `hiddenDim = 2048`
+    - 4-stream Hyper-Connections (`residualStreams = 4`, `hcLowRank = 256`, stream width `8192`)
+    - `(1 + w)` offset RMSNorm (`rms_norm_eps = 1e-6`)
+    - 40 backbone layers (`10 x [3x Gated DeltaNet -> 1x Qwen Sparse Attention]`) + `blk.40` MTP layer:
+      * 30 Gated DeltaNet layers: `32` V heads, `16` QK heads, `headDim = 128`, `convKernel = 4`,
+        `attn_qkv_gate [2048, 12288]`, `ssm_out [4096, 2048]`, `ssm_beta_alpha [2048, 64]`, `ssm_conv1d [4, 8192]`.
+      * 10 QSA layers (+ `blk.40`): `16` Q heads, `2` KV heads, `headDim = 256`, `ropeDim = 64`
+        (`partial_rotary_factor = 0.25`), sigmoid output gate (`attn_q [2048, 8192]`, `attn_k/v [2048, 512]`,
+        `attn_output [4096, 2048]`), and MQA block-4 indexer (`4` Q heads, `1` K head, `d = 128`, `budget = 2048`).
+    - MoE per layer: `256` routed experts (`topK = 8`, `expertIntermDim = 512`) + `1` gated shared expert
+      (`sharedIntermDim = 512`, scalar sigmoid gate `ffn_gate_inp_shexp [2048]`).
+    - Engram 20.48B (`per_layer_token_embd.weight [128, 160003584]` + `blk.1.ple_*`):
+      `16` prime-modulo bigram/trigram heads (`ngram_size = 3`, `heads_per_ngram = 8`) anchored at `blk.1`,
+      packed at `60` rows (`64 B` 64B-aligned slot) + `240 B` FP16 scales + `16 B` CRC per `4096 B` UFS page. -/
 def qwen4SeqMixForLayer (layerIdx : Nat) : SequenceMixOp :=
   if layerIdx % 4 == 3 then
-    -- Layers 3, 7, 11, ..., 39 (10 layers): Qwen Sparse Attention (block-4, up to 512 active blocks = 2,048 tokens)
     .qwenSparseAttn
-      (numQHeads     := 16)
-      (numKvHeads    := 4)
-      (headDim       := 128)
-      (blockTokens   := 4)
-      (maxActiveBlks := 512)
-      (projQuant     := .hq4Tile)
+      (numQHeads      := 16)
+      (numKvHeads     := 2)
+      (headDim        := 256)
+      (ropeDim        := 64)
+      (hasOutputGate  := true)
+      (indexerHeads   := 4)
+      (indexerHeadDim := 128)
+      (blockTokens    := 4)
+      (maxActiveBlks  := 512)
+      (projQuant      := .hq4Tile)
   else
-    -- 30 layers: Gated DeltaNet (32 V heads, 16 QK heads, headDim = 128 -> 1 MiB FP16 recurrent state)
     .gatedDeltaNet
       (numValHeads := 32)
       (numQkHeads  := 16)
@@ -31,89 +43,165 @@ def qwen4SeqMixForLayer (layerIdx : Nat) : SequenceMixOp :=
       (convKernel  := 4)
       (projQuant   := .hq4Tile)
 
-/-- Outer sensitivity layers (`0..3` and `36..39`) receive `hq3Had` (3-bit Hadamard bit-planes),
-    while interior layers (`4..35`) use `hq2Had` (2-bit Hadamard bit-planes) for clean-slate Pareto accuracy/bandwidth. -/
 def qwen4ChanMixForLayer (layerIdx : Nat) : ChannelMixOp :=
   let routedFmt : QuantFormat :=
     if layerIdx < 4 || layerIdx ≥ 36 then .hq3Had else .hq2Had
   .fusedMoeSwiGlu
     (hiddenDim       := 2048)
     (expertIntermDim := 512)
-    (sharedIntermDim := 1024)
+    (sharedIntermDim := 512)
     (numRoutedExps   := 256)
     (topK            := 8)
-    (useFwhtRotation := true)
+    (hasSharedGate   := true)
+    (inFwht          := .fullVector)
+    (downFwht        := .fullVector)
     (routedQuant     := routedFmt)
     (sharedQuant     := .hq4Tile)
 
 def buildQwen4Layers : Nat → Nat → List LayerBlock
   | _, 0 => []
   | idx, rem + 1 =>
-    { layerIdx    := idx
-      hiddenDim   := 2048
-      rmsEpsMicro := 1
-      seqMix      := qwen4SeqMixForLayer idx
-      chanMix     := qwen4ChanMixForLayer idx
-      hasEngram   := (idx == 2) } :: buildQwen4Layers (idx + 1) rem
+    { layerIdx         := idx
+      hiddenDim        := 2048
+      residualStreams  := 4
+      hcLowRank        := 256
+      offsetOneRmsNorm := true
+      rmsEpsMicro      := 1
+      seqMix           := qwen4SeqMixForLayer idx
+      chanMix          := qwen4ChanMixForLayer idx
+      hasEngram        := (idx == 1) } :: buildQwen4Layers (idx + 1) rem
 
 def qwen4Engram20B : EngramHookSpec := {
-  anchorLayer := 2
-  numRows     := 10000000
-  embedDim    := 2048
-  rowsPerPage := 3
-  pageBytes   := 4096
+  anchorLayer    := 1
+  numHashHeads   := 16
+  numRows        := 160003584
+  embedDim       := 128
+  rowPackedBytes := 64
+  slotAlignBytes := 64
+  rowsPerPage    := 60
+  pageBytes      := 4096
 }
 
 def qwen4MtpHead : MtpHeadSpec := {
   mtpLayerIdx  := 40
   maxDraftTree := 6
+  ehProjInDim  := 4096
+  ehProjQuant  := .hq4Tile
   seqMix       := qwen4SeqMixForLayer 39
   chanMix      := qwen4ChanMixForLayer 39
 }
 
-/-- Complete declarative `Qwen4-35B-A3B + 20B Engram + blk.40 MTP` specification. -/
+/-- Complete ground-truth `Qwen4-35B-A3B + 20B Engram + blk.40 MTP` specification. -/
 def qwen4_35b_a3b : ModelArchSpec := {
-  name        := "qwen4-35b-a3b-engram20b-mtp"
-  vocabSize   := 151936
-  hiddenDim   := 2048
-  maxContext  := 1048576
-  embedQuant  := .hq4Tile
-  lmHeadQuant := .hq4Tile
-  layers      := buildQwen4Layers 0 40
-  engram?     := some qwen4Engram20B
-  mtp?        := some qwen4MtpHead
+  name             := "qwen4-35b-a3b-engram20b-mtp"
+  vocabSize        := 248320
+  hiddenDim        := 2048
+  residualStreams  := 4
+  hcLowRank        := 256
+  offsetOneRmsNorm := true
+  maxContext       := 1048576
+  embedQuant       := .hq4Tile
+  lmHeadQuant      := .hq4Tile
+  layers           := buildQwen4Layers 0 40
+  engram?          := some qwen4Engram20B
+  mtp?             := some qwen4MtpHead
 }
 
-/-- Synthesize concrete per-layer weight tensor descriptors for `Qwen4-35B-A3B`
-    so `planVaBanks` statically schedules the exact 32-bit CDSP `rpcmem` banks. -/
-def qwen4WeightDescriptors : List WeightTensorDesc :=
-  let layerTensors (l : LayerBlock) : List WeightTensorDesc :=
-    let seqBytes :=
-      match l.seqMix with
-      | .gatedDeltaNet nv nqk hd _ fmt =>
-        fmt.rawBytes (l.hiddenDim * (nv * hd * 2 + nqk * hd * 2))
-      | .qwenSparseAttn nq nkv hd _ _ fmt =>
-        fmt.rawBytes (l.hiddenDim * ((nq + 2 * nkv) * hd + l.hiddenDim))
-      | .denseCausalAttn nq nkv hd fmt =>
-        fmt.rawBytes (l.hiddenDim * ((nq + 2 * nkv) * hd + l.hiddenDim))
-    let (routedBytes, sharedBytes) :=
-      match l.chanMix with
-      | .fusedMoeSwiGlu h ei si nExp _ _ rFmt sFmt =>
-        (rFmt.rawBytes (nExp * 3 * h * ei), sFmt.rawBytes (3 * h * si))
-      | .denseSwiGlu h i fmt =>
-        (fmt.rawBytes (3 * h * i), 0)
-    let base := [
-      { name := s!"blk.{l.layerIdx}.seq_proj",    layerIdx := l.layerIdx, byteLen := seqBytes },
-      { name := s!"blk.{l.layerIdx}.routed_exps", layerIdx := l.layerIdx, byteLen := routedBytes }
-    ]
-    if sharedBytes > 0 then
-      base ++ [{ name := s!"blk.{l.layerIdx}.shared_exp", layerIdx := l.layerIdx, byteLen := sharedBytes }]
-    else
-      base
-  let headAndEmbed : List WeightTensorDesc := [
-    { name := "token_embd.weight", layerIdx := 0,  byteLen := QuantFormat.hq4Tile.rawBytes (151936 * 2048) },
-    { name := "output.weight",     layerIdx := 40, byteLen := QuantFormat.hq4Tile.rawBytes (151936 * 2048) }
+private def seqMixWeightBytes (h : Nat) : SequenceMixOp → Nat
+  | .gatedDeltaNet nv nqk hd convK fmt =>
+    let qkvGateCols := 2 * nqk * hd + 2 * nv * hd  -- 12288 (Q + K + V + Z_gate)
+    let outRows     := nv * hd                     -- 4096
+    let convCols    := 2 * nqk * hd + nv * hd      -- 8192
+    fmt.tiledBytes h qkvGateCols +
+    fmt.tiledBytes outRows h +
+    QuantFormat.hq8Tile.tiledBytes h (2 * nv) +
+    QuantFormat.f32.tiledBytes convK convCols
+  | .qwenSparseAttn nq nkv hd _ hasGate idxH idxD _ _ fmt =>
+    let qCols := (if hasGate then 2 else 1) * nq * hd  -- 8192 (Q + sigmoid gate)
+    let kvCols := nkv * hd                             -- 512
+    let outRows := nq * hd                             -- 4096
+    fmt.tiledBytes h qCols +
+    2 * fmt.tiledBytes h kvCols +
+    fmt.tiledBytes outRows h +
+    QuantFormat.bf16.tiledBytes h (idxH * idxD) +
+    QuantFormat.bf16.tiledBytes h idxD
+  | .denseCausalAttn nq nkv hd fmt =>
+    fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nkv * hd) + fmt.tiledBytes (nq * hd) h
+
+private def hcBridgeBytes (h streams lowRank : Nat) : Nat :=
+  if streams ≤ 1 || lowRank == 0 then 0
+  else
+    let streamWidth := streams * h  -- 8192
+    -- 2 x (hc_down_inject [8192, 260] in hq8 + hc_up [256, 8192] in hq4 + hc_norm [8192] in f32)
+    2 * (QuantFormat.hq8Tile.tiledBytes streamWidth (lowRank + streams) +
+         QuantFormat.hq4Tile.tiledBytes lowRank streamWidth +
+         QuantFormat.f32.tiledBytes 1 streamWidth)
+
+private def layerWeightDescriptors (l : LayerBlock) : List WeightTensorDesc :=
+  let seqBytes := seqMixWeightBytes l.hiddenDim l.seqMix + hcBridgeBytes l.hiddenDim l.residualStreams l.hcLowRank
+  let pleProjBytes :=
+    if l.hasEngram then
+      -- blk.1.ple_key [2048, 8192] + ple_value [2048, 2048] + ple_conv1d [4, 8192] + norms
+      QuantFormat.hq8Tile.tiledBytes l.hiddenDim (4 * l.hiddenDim) +
+      QuantFormat.hq8Tile.tiledBytes l.hiddenDim l.hiddenDim +
+      QuantFormat.f32.tiledBytes 4 (4 * l.hiddenDim)
+    else 0
+  let (routerAndSharedBytes, routedBytes) :=
+    match l.chanMix with
+    | .fusedMoeSwiGlu h ei si nExp _ _ _ _ rFmt sFmt =>
+      let router := QuantFormat.f32.tiledBytes h (nExp + 1)
+      let shared := 3 * sFmt.tiledBytes h si
+      let oneExpert := 3 * rFmt.tiledBytes h ei
+      (router + shared, nExp * oneExpert)
+    | .denseSwiGlu h i fmt =>
+      (3 * fmt.tiledBytes h i, 0)
+  let base : List WeightTensorDesc := [
+    { name := s!"blk.{l.layerIdx}.seq_and_hc",        layerIdx := l.layerIdx, byteLen := seqBytes + pleProjBytes },
+    { name := s!"blk.{l.layerIdx}.router_and_shared", layerIdx := l.layerIdx, byteLen := routerAndSharedBytes }
   ]
-  headAndEmbed.head! :: (qwen4_35b_a3b.layers.flatMap layerTensors) ++ [headAndEmbed.getLast!]
+  if routedBytes > 0 then
+    base ++ [{ name := s!"blk.{l.layerIdx}.routed_exps", layerIdx := l.layerIdx, byteLen := routedBytes }]
+  else
+    base
+
+/-- Complete weight tensor descriptors for `Qwen4-35B-A3B` including `token_embd`, all 40 backbone
+    layers (`blk.0..39`), `blk.40` MTP (`eh_proj` + QSA + 256-expert MoE), and `output.weight`. -/
+def qwen4WeightDescriptors : List WeightTensorDesc :=
+  let m := qwen4_35b_a3b
+  let tokEmbd : WeightTensorDesc := {
+    name     := "token_embd.weight"
+    layerIdx := 0
+    byteLen  := m.embedQuant.tiledBytes m.hiddenDim m.vocabSize
+  }
+  let backbone := m.layers.flatMap layerWeightDescriptors
+  let mtpTensors : List WeightTensorDesc :=
+    match m.mtp? with
+    | none => []
+    | some mtp =>
+      let mtpLayer : LayerBlock := {
+        layerIdx         := mtp.mtpLayerIdx
+        hiddenDim        := m.hiddenDim
+        residualStreams  := m.residualStreams
+        hcLowRank        := m.hcLowRank
+        offsetOneRmsNorm := m.offsetOneRmsNorm
+        seqMix           := mtp.seqMix
+        chanMix          := mtp.chanMix
+      }
+      let ehBytes := mtp.ehProjQuant.tiledBytes mtp.ehProjInDim m.hiddenDim +
+                     hcBridgeBytes m.hiddenDim m.residualStreams m.hcLowRank
+      { name := s!"blk.{mtp.mtpLayerIdx}.nextn_eh_proj", layerIdx := mtp.mtpLayerIdx, byteLen := ehBytes } ::
+        layerWeightDescriptors mtpLayer
+  let outHead : WeightTensorDesc := {
+    name     := "output.weight"
+    layerIdx := 40
+    byteLen  := m.lmHeadQuant.tiledBytes m.hiddenDim m.vocabSize +
+                hcBridgeBytes m.hiddenDim m.residualStreams m.hcLowRank
+  }
+  (tokEmbd :: backbone) ++ mtpTensors ++ [outHead]
+
+/-- Required file size in bytes for the 4096B-paged `HQ_PAGE` 20.48B Engram shard (`~10.17 GiB`). -/
+def qwen4EngramFileBytes : Nat :=
+  let pages := (qwen4Engram20B.numRows + qwen4Engram20B.rowsPerPage - 1) / qwen4Engram20B.rowsPerPage
+  pages * qwen4Engram20B.pageBytes
 
 end LeanInfer.Models

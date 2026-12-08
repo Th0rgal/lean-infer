@@ -4,50 +4,72 @@ namespace LeanInfer.Planner
 
 open LeanInfer.IR
 
-/-- Validated 4 KB flash-page-aligned `O_DIRECT` UFS `pread` request for external n-gram memory (Engram).
-    Because `rowsPerPage` rows are packed entirely inside one `pageBytes` container (4096 B),
-    no lookup ever straddles two flash pages (`byteLen = pageBytes`). -/
+/-- Canonical Linux / UFS 4.0 `O_DIRECT` logical block & flash page alignment (4096 B). -/
+def ufsDirectPageAlign : Nat := 4096
+
+/-- Validated 4 KB flash-page-aligned `O_DIRECT` UFS `pread` request for 1 hash-head lookup
+    in an `HQ_PAGE` external n-gram table (Engram 20B).
+    Carries the destination user-buffer alignment (`bufferAlign`) alongside file page offset,
+    transfer length, and intra-page aligned slot coordinates. -/
 structure DirectIoReadReq where
-  rowIdx        : Nat
-  pageOffset    : Nat
-  byteLen       : Nat
-  inPageSlot    : Nat
-  slotByteOff   : Nat
-  slotByteLen   : Nat
+  headIdx     : Nat
+  rowIdx      : Nat
+  bufferAlign : Nat
+  pageOffset  : Nat
+  byteLen     : Nat
+  inPageSlot  : Nat
+  slotByteOff : Nat
+  slotByteLen : Nat
   deriving Repr, DecidableEq, Inhabited, BEq
 
-/-- Compute a single-page `O_DIRECT` read descriptor for `rowIdx` in an `HQ_PAGE` Engram shard.
-    Fails closed (`none`) if page geometry is invalid, `pageBytes` is not a nonzero multiple of
-    `osDirectAlign` (4096 B), `rowsPerPage * rowBytes > pageBytes`, or `rowIdx` is out of bounds. -/
+/-- Compute a single-page 4096B `O_DIRECT` read descriptor for `(headIdx, rowIdx)` in an `HQ_PAGE`
+    Engram shard. Fails closed (`none`) unless:
+    1. `hook.pageBytes = 4096` (exact UFS flash page),
+    2. `bufferAlign` is a nonzero multiple of `4096` (Linux `O_DIRECT` user-buffer requirement),
+    3. `hook.rowPackedBytes` is a nonzero multiple of `hook.slotAlignBytes`,
+    4. `hook.rowsPerPage * hook.rowPackedBytes ≤ hook.pageBytes`,
+    5. `fileTotalBytes` covers all `ceil(numRows / rowsPerPage)` pages (no silent EOF truncation),
+    6. `headIdx < hook.numHashHeads` and `rowIdx < hook.numRows`. -/
 def planEngramPageRead
     (hook : EngramHookSpec)
-    (rowPackedBytes : Nat)
     (fileTotalBytes : Nat)
-    (osDirectAlign : Nat := 4096)
-    (rowIdx : Nat) : Option DirectIoReadReq :=
-  if osDirectAlign == 0 || hook.pageBytes == 0 || hook.rowsPerPage == 0 || rowPackedBytes == 0 then
+    (bufferAlign : Nat)
+    (headIdx rowIdx : Nat) : Option DirectIoReadReq :=
+  if hook.pageBytes != ufsDirectPageAlign ||
+     hook.rowsPerPage == 0 ||
+     hook.rowPackedBytes == 0 ||
+     hook.slotAlignBytes == 0 ||
+     bufferAlign == 0 then
     none
-  else if hook.pageBytes % osDirectAlign != 0 then
+  else if bufferAlign % ufsDirectPageAlign != 0 then
     none
-  else if hook.rowsPerPage * rowPackedBytes > hook.pageBytes then
+  else if hook.rowPackedBytes % hook.slotAlignBytes != 0 then
     none
-  else if rowIdx ≥ hook.numRows then
+  else if hook.rowsPerPage * hook.rowPackedBytes > hook.pageBytes then
+    none
+  else if headIdx ≥ hook.numHashHeads || rowIdx ≥ hook.numRows then
     none
   else
-    let pageIdx     := rowIdx / hook.rowsPerPage
-    let inPageSlot  := rowIdx % hook.rowsPerPage
-    let pageOffset  := pageIdx * hook.pageBytes
-    let slotByteOff := inPageSlot * rowPackedBytes
-    if pageOffset + hook.pageBytes ≤ fileTotalBytes then
-      some {
-        rowIdx      := rowIdx
-        pageOffset  := pageOffset
-        byteLen     := hook.pageBytes
-        inPageSlot  := inPageSlot
-        slotByteOff := slotByteOff
-        slotByteLen := rowPackedBytes
-      }
-    else
+    let totalPagesReq := (hook.numRows + hook.rowsPerPage - 1) / hook.rowsPerPage
+    if totalPagesReq * hook.pageBytes > fileTotalBytes then
       none
+    else
+      let pageIdx     := rowIdx / hook.rowsPerPage
+      let inPageSlot  := rowIdx % hook.rowsPerPage
+      let pageOffset  := pageIdx * hook.pageBytes
+      let slotByteOff := inPageSlot * hook.rowPackedBytes
+      if pageOffset + hook.pageBytes ≤ fileTotalBytes then
+        some {
+          headIdx     := headIdx
+          rowIdx      := rowIdx
+          bufferAlign := bufferAlign
+          pageOffset  := pageOffset
+          byteLen     := hook.pageBytes
+          inPageSlot  := inPageSlot
+          slotByteOff := slotByteOff
+          slotByteLen := hook.rowPackedBytes
+        }
+      else
+        none
 
 end LeanInfer.Planner

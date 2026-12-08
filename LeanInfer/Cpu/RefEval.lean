@@ -6,8 +6,7 @@ namespace LeanInfer.Cpu
 open LeanInfer.IR
 open LeanInfer.Targets
 
-/-- Reference Walsh-Hadamard butterfly step over fixed-point / float vectors for differential validation
-    against HVX `linfer_hvx_rmsnorm_fwht`. -/
+/-- Reference Walsh-Hadamard butterfly stage over float vectors. -/
 def fwhtStage (xs : Array Float) (stride : Nat) : Array Float :=
   if stride == 0 || xs.size < 2 * stride then
     xs
@@ -26,13 +25,13 @@ def fwhtStage (xs : Array Float) (stride : Nat) : Array Float :=
         base := base + 2 * stride
       return out
 
-/-- Normalized orthogonal Fast Walsh-Hadamard Transform (`H^2 = I` up to IEEE-754 rounding)
-    on power-of-two vector lengths. -/
-def fwhtNormalized (xs : Array Float) : Array Float :=
+/-- Fail-closed normalized orthogonal Fast Walsh-Hadamard Transform (`H^2 = I` up to IEEE-754 rounding).
+    Returns `none` if `xs.size` is not a power of two (`0` silent pass-through). -/
+def fwhtNormalized? (xs : Array Float) : Option (Array Float) :=
   if !ModelArchSpec.isPowerOfTwo xs.size then
-    xs
+    none
   else
-    Id.run do
+    some <| Id.run do
       let mut cur := xs
       let mut stride := 1
       while stride < cur.size do
@@ -41,14 +40,19 @@ def fwhtNormalized (xs : Array Float) : Array Float :=
       let scale := 1.0 / Float.sqrt (Float.ofNat cur.size)
       return cur.map (fun v => v * scale)
 
-/-- Reference RMSNorm (`x / sqrt(mean(x^2) + eps) * w`). -/
-def rmsNormRef (xs weights : Array Float) (eps : Float := 1.0e-6) : Array Float :=
+/-- Fail-closed reference RMSNorm supporting both standard `x * invRms * w` and Qwen4's
+    offset `x * invRms * (1 + w)` (`offsetOne = true`). Returns `none` on empty or mismatched dimensions. -/
+def rmsNormRef?
+    (xs weights : Array Float)
+    (eps : Float := 1.0e-6)
+    (offsetOne : Bool := true) : Option (Array Float) :=
   if xs.isEmpty || xs.size != weights.size then
-    xs
+    none
   else
     let sumSq := xs.foldl (fun acc v => acc + v * v) 0.0
     let invRms := 1.0 / Float.sqrt (sumSq / Float.ofNat xs.size + eps)
-    Array.ofFn (n := xs.size) fun i =>
-      xs[i.val]! * invRms * weights[i.val]!
+    some <| Array.ofFn (n := xs.size) fun i =>
+      let w := if offsetOne then 1.0 + weights[i.val]! else weights[i.val]!
+      xs[i.val]! * invRms * w
 
 end LeanInfer.Cpu

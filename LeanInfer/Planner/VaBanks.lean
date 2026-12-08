@@ -7,8 +7,8 @@ open LeanInfer.Targets
 
 /-- Residency tier for a contiguous weight bank:
     - `pinnedRpcmem`: Pinned zero-copy ION/DMA-BUF `rpcmem` bank mapped into CDSP VA window.
-    - `pagedOdirectRing`: Cold bank streamed via double-buffered `O_DIRECT` ring when operating
-      under a constrained `maxPinnedRpcmemBytes` budget (e.g., 3.9 GiB multitasking mode on 16 GB Android). -/
+    - `pagedOdirectRing`: Cold bank streamed via 4096B-aligned `O_DIRECT` ring when total model
+      weights exceed `target.maxPinnedRpcmemBytes`. -/
 inductive BankResidency where
   | pinnedRpcmem
   | pagedOdirectRing
@@ -30,14 +30,27 @@ structure TensorBankBinding where
   byteLen    : Nat
   deriving Repr, DecidableEq, Inhabited, BEq
 
-/-- Contiguous weight bank bounded by `target.vaWindowBytes` (`<= 3.5 GiB` on 32-bit Hexagon CDSP). -/
+/-- Contiguous 4096B-aligned weight bank bounded by `target.vaWindowBytes`
+    (and `< 2^31` on 32-bit targets for signed `i32` GEP / `int32_t` safety). -/
 structure VaBank where
-  bankId     : Nat
-  firstLayer : Nat
-  lastLayer  : Nat
-  totalBytes : Nat
-  residency  : BankResidency
+  bankId          : Nat
+  firstLayer      : Nat
+  lastLayer       : Nat
+  hostFileOffset  : Nat
+  totalBytes      : Nat
+  residency       : BankResidency
   deriving Repr, DecidableEq, Inhabited, BEq
+
+/-- Sum of `totalBytes` across all banks in `banks`. -/
+def sumAllBankBytes (banks : List VaBank) : Nat :=
+  banks.foldl (fun acc b => acc + b.totalBytes) 0
+
+/-- Sum of `totalBytes` across `.pinnedRpcmem` banks in `banks`. -/
+def sumPinnedBankBytes (banks : List VaBank) : Nat :=
+  banks.foldl (fun acc b =>
+    match b.residency with
+    | .pinnedRpcmem     => acc + b.totalBytes
+    | .pagedOdirectRing => acc) 0
 
 /-- Complete compile-time weight bank schedule. -/
 structure VaBankPlan where
@@ -47,42 +60,65 @@ structure VaBankPlan where
   totalBytes  : Nat
   deriving Repr, DecidableEq, Inhabited, BEq
 
-/-- Assign residency tiers to finalized banks without exceeding `maxPinnedBytes`. -/
-def assignBankResidency (maxPinnedBytes : Nat) : List VaBank → Nat → List VaBank × Nat
-  | [], pinnedAcc => ([], pinnedAcc)
-  | b :: rest, pinnedAcc =>
-    if pinnedAcc + b.totalBytes ≤ maxPinnedBytes then
-      let b' := { b with residency := .pinnedRpcmem }
-      let (rest', finalPinned) := assignBankResidency maxPinnedBytes rest (pinnedAcc + b.totalBytes)
-      (b' :: rest', finalPinned)
-    else
-      let b' := { b with residency := .pagedOdirectRing }
-      let (rest', finalPinned) := assignBankResidency maxPinnedBytes rest pinnedAcc
-      (b' :: rest', finalPinned)
+private def finalizeBank
+    (pageAlign maxPinned bankId firstLayer lastLayer rawUsed hostOff pinnedSoFar : Nat) :
+    VaBank × Nat :=
+  let total := alignUp rawUsed pageAlign
+  if pinnedSoFar + total ≤ maxPinned then
+    ({ bankId         := bankId
+       firstLayer     := firstLayer
+       lastLayer      := lastLayer
+       hostFileOffset := hostOff
+       totalBytes     := total
+       residency      := .pinnedRpcmem }, pinnedSoFar + total)
+  else
+    ({ bankId         := bankId
+       firstLayer     := firstLayer
+       lastLayer      := lastLayer
+       hostFileOffset := hostOff
+       totalBytes     := total
+       residency      := .pagedOdirectRing }, pinnedSoFar)
 
 private def packTensorsAux
-    (align vaLimit : Nat)
-    (curBankId curFirstLayer curLastLayer curOff : Nat)
+    (tileAlign pageAlign effBankCap maxPinned : Nat)
+    (curBankId curFirstLayer curLastLayer curOff hostOff pinnedSoFar : Nat)
     (accBindings : List TensorBankBinding)
     (accBanks : List VaBank) :
-    List WeightTensorDesc → Option (List VaBank × List TensorBankBinding)
+    List WeightTensorDesc → Option (List VaBank × List TensorBankBinding × Nat)
   | [] =>
-    let finalBanks :=
-      if curOff == 0 then accBanks.reverse
-      else (accBanks.cons {
-        bankId     := curBankId
-        firstLayer := curFirstLayer
-        lastLayer  := curLastLayer
-        totalBytes := curOff
-        residency  := .pinnedRpcmem
-      }).reverse
-    some (finalBanks, accBindings.reverse)
-  | t :: rest =>
-    if t.byteLen == 0 || t.byteLen > vaLimit then
-      none
+    if curOff == 0 then
+      some (accBanks.reverse, accBindings.reverse, pinnedSoFar)
     else
-      let alignedOff := alignUp curOff align
-      if curOff > 0 && alignedOff + t.byteLen ≤ vaLimit then
+      let (lastBank, pinnedFinal) :=
+        finalizeBank pageAlign maxPinned curBankId curFirstLayer curLastLayer curOff hostOff pinnedSoFar
+      if lastBank.totalBytes > effBankCap then
+        none
+      else
+        some ((lastBank :: accBanks).reverse, accBindings.reverse, pinnedFinal)
+  | t :: rest =>
+    if t.byteLen == 0 || alignUp t.byteLen pageAlign > effBankCap then
+      none
+    else if curOff == 0 then
+      let bind : TensorBankBinding := {
+        tensorName := t.name
+        layerIdx   := t.layerIdx
+        bankId     := curBankId
+        offset     := 0
+        byteLen    := t.byteLen
+      }
+      packTensorsAux tileAlign pageAlign effBankCap maxPinned
+        curBankId t.layerIdx t.layerIdx t.byteLen hostOff pinnedSoFar
+        (bind :: accBindings) accBanks rest
+    else
+      let alignedOff := alignUp curOff tileAlign
+      let candEndAligned := alignUp (alignedOff + t.byteLen) pageAlign
+      -- Split early if keeping the current bank under the remaining `maxPinned` ceiling
+      -- lets us pin `curOff` in `rpcmem` instead of spilling the whole bank to `pagedOdirectRing`.
+      let curAligned := alignUp curOff pageAlign
+      let wouldSpillPinnedBudget :=
+        pinnedSoFar + curAligned ≤ maxPinned &&
+        pinnedSoFar + candEndAligned > maxPinned
+      if candEndAligned ≤ effBankCap && !wouldSpillPinnedBudget then
         let bind : TensorBankBinding := {
           tensorName := t.name
           layerIdx   := t.layerIdx
@@ -91,54 +127,55 @@ private def packTensorsAux
           byteLen    := t.byteLen
         }
         let nextLast := Nat.max curLastLayer t.layerIdx
-        packTensorsAux align vaLimit curBankId curFirstLayer nextLast (alignedOff + t.byteLen)
-          (bind :: accBindings) accBanks rest
-      else if curOff == 0 then
-        let bind : TensorBankBinding := {
-          tensorName := t.name
-          layerIdx   := t.layerIdx
-          bankId     := curBankId
-          offset     := 0
-          byteLen    := t.byteLen
-        }
-        packTensorsAux align vaLimit curBankId t.layerIdx t.layerIdx t.byteLen
+        packTensorsAux tileAlign pageAlign effBankCap maxPinned
+          curBankId curFirstLayer nextLast (alignedOff + t.byteLen) hostOff pinnedSoFar
           (bind :: accBindings) accBanks rest
       else
-        let closedBank : VaBank := {
-          bankId     := curBankId
-          firstLayer := curFirstLayer
-          lastLayer  := curLastLayer
-          totalBytes := curOff
-          residency  := .pinnedRpcmem
-        }
-        let nextBankId := curBankId + 1
-        let bind : TensorBankBinding := {
-          tensorName := t.name
-          layerIdx   := t.layerIdx
-          bankId     := nextBankId
-          offset     := 0
-          byteLen    := t.byteLen
-        }
-        packTensorsAux align vaLimit nextBankId t.layerIdx t.layerIdx t.byteLen
-          (bind :: accBindings) (closedBank :: accBanks) rest
+        let (closedBank, pinnedNext) :=
+          finalizeBank pageAlign maxPinned curBankId curFirstLayer curLastLayer curOff hostOff pinnedSoFar
+        if closedBank.totalBytes > effBankCap then
+          none
+        else
+          let nextBankId := curBankId + 1
+          let nextHostOff := hostOff + closedBank.totalBytes
+          let bind : TensorBankBinding := {
+            tensorName := t.name
+            layerIdx   := t.layerIdx
+            bankId     := nextBankId
+            offset     := 0
+            byteLen    := t.byteLen
+          }
+          packTensorsAux tileAlign pageAlign effBankCap maxPinned
+            nextBankId t.layerIdx t.layerIdx t.byteLen nextHostOff pinnedNext
+            (bind :: accBindings) (closedBank :: accBanks) rest
 
-/-- Partition model weight tensors into `<= target.vaWindowBytes` aligned banks and enforce
-    `pinnedBytes <= target.maxPinnedRpcmemBytes`. Fails closed (`none`) if any single tensor
-    exceeds `target.vaWindowBytes`, has zero size, or `target.tileAlignBytes = 0`. -/
+/-- Partition model weight tensors into `4096`-byte-aligned banks bounded by BOTH
+    `target.vaWindowBytes` and (on 32-bit targets) `2^31 - 4096` (signed `i32` safe),
+    maximizing `.pinnedRpcmem` utilization under `target.maxPinnedRpcmemBytes`. -/
 def planVaBanks (target : TargetProfile) (tensors : List WeightTensorDesc) : Option VaBankPlan :=
-  if target.tileAlignBytes == 0 || target.vaWindowBytes == 0 then
+  let tileAlign := target.tileAlignBytes
+  let pageAlign := target.directIoPageBytes
+  if tileAlign == 0 || pageAlign == 0 || pageAlign % tileAlign != 0 || target.vaWindowBytes == 0 then
     none
   else
-    match packTensorsAux target.tileAlignBytes target.vaWindowBytes 0 0 0 0 [] [] tensors with
-    | none => none
-    | some (rawBanks, bindings) =>
-      let (banks, pinnedBytes) := assignBankResidency target.maxPinnedRpcmemBytes rawBanks 0
-      let totalBytes := banks.foldl (fun acc b => acc + b.totalBytes) 0
-      some {
-        banks       := banks
-        bindings    := bindings
-        pinnedBytes := pinnedBytes
-        totalBytes  := totalBytes
-      }
+    let effCap :=
+      if target.pointerBits ≤ 32 then
+        Nat.min target.vaWindowBytes 2147479552  -- 2^31 - 4096 (< 2^31 signed i32 max)
+      else
+        target.vaWindowBytes
+    if effCap == 0 then
+      none
+    else
+      match packTensorsAux tileAlign pageAlign effCap target.maxPinnedRpcmemBytes 0 0 0 0 0 0 [] [] tensors with
+      | none => none
+      | some (banks, bindings, _) =>
+        let pinnedBytes := sumPinnedBankBytes banks
+        let totalBytes  := sumAllBankBytes banks
+        some {
+          banks       := banks
+          bindings    := bindings
+          pinnedBytes := pinnedBytes
+          totalBytes  := totalBytes
+        }
 
 end LeanInfer.Planner

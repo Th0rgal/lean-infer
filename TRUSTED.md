@@ -15,7 +15,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Leaf CDSP / Host C ABI Header
 
-`c/linfer_abi.h`, 70 lines
+`c/linfer_abi.h`, 108 lines, fnv1a64=0xa838635fd3f44abd
 
 - **Does:** Declares the 6 closed CDSP leaf micro-kernel C prototypes (`linfer_hvx_rmsnorm_fwht`,
   `linfer_hmx_gemm_qtile`, `linfer_hvx_moe_router_swiglu`, `linfer_hmx_deltanet_chunk`,

@@ -1,43 +1,40 @@
-# Spec Card — Wave 1: Static VTCM Arena, 32-Bit VA-Bank, 4K `O_DIRECT` & Freestanding CDSP Lowering
+# Spec Card — Wave 1: Static VTCM Arena, `< 2 GiB` VA-Bank, 4K `O_DIRECT` & Freestanding CDSP Lowering
 
 - **Repository**: `Th0rgal/lean-infer`
-- **Track**: Wave 1 (`main` bootstrap → Wave 1 certification PR)
+- **Track**: Wave 1 (Post-Early-Quorum Hardened Specification Freeze)
+- **Early Quorum Provenance**:
+  - `2f00a42d-fb15-4763-b6b3-fe864feba3f1` (`muse-code/muse-wonder-1.0`, 16 systems/memory/TCB findings `F1`–`F16` integrated)
+  - `df82df05-324e-4ade-b01c-ff237a95388f` (`antigravity / gemini-4-carbon`, 6 numerical/Qwen4/ABI findings integrated)
+  - Direct ground-truth GGUF Shard 1/2 & `Qwen/Qwen4-35B-A3B/config.json` verification
 - **Covered Files**:
-  - `LeanInfer/IR/BlockGraph.lean`
-  - `LeanInfer/Targets/TargetProfile.lean`
+  - `LeanInfer/IR/BlockGraph.lean` (4-tile 128B-aligned HMX super-tiles, `M=1..8` decode tree, `B=1..64` 4-stream HC prefill)
+  - `LeanInfer/Targets/TargetProfile.lean` (`sm8750-hexagon-v79`: 8 MiB VTCM, 128B HVX guard bands, `1920 MiB < 2^31` signed-`i32`-safe VA window)
   - `LeanInfer/Planner/{SramArena,VaBanks,DirectIo}.lean`
-  - `LeanInfer/Models/Qwen4.lean`
+  - `LeanInfer/Models/Qwen4.lean` (`vocab=248320`, 4-stream Hyper-Connections `4x2048`, `(1+w)` RMSNorm, QSA `16Q/2KV/d=256/rope=64` + block-4 indexer, GDN `32V/16QK/d=128/k=4`, `sharedIntermDim=512`, 16-head `160003584x128` Engram @ `blk.1`, `blk.40` MTP `eh_proj`)
   - `LeanInfer/Spec.lean`
-  - `LeanInfer/Hexagon/{ABI,Lower}.lean`
-  - `LeanInfer/Lint/TrustedGate.lean`
-  - `LeanInfer/Proofs/*`
+  - `LeanInfer/Hexagon/{ABI,Lower}.lean` + `c/linfer_abi.h` (8-micro-kernel CDSP ABI)
+  - `LeanInfer/Lint/TrustedGate.lean` (nested comment/string lexer, zero self-exemption, line + FNV-1a-64 TCB lock)
 
 ## 1. Plain-Lean Domain Requirements
 
 | Requirement | Lean Declaration | Guarantee |
 | :--- | :--- | :--- |
-| **Static 8 MiB VTCM bounds, 128B alignment & DMA ping-pong disjointness** | `SramArenaSound` (`LeanInfer/Spec.lean`) | All 5 SRAM regions fit inside `target.sramBytes` (`8 MiB` on Hexagon v79), are 128B-aligned and pairwise disjoint, and every async DMA write slice is strictly disjoint from concurrent HMX compute, residual activations, pinned 1 MiB DeltaNet state, and QSA scratch. |
-| **32-bit CDSP `<= 3.5 GiB` VA bank window & `rpcmem` ceiling** | `VaBankPlanSound` (`LeanInfer/Spec.lean`) | Every weight tensor is mapped to a 128B-aligned slice inside a bank of `totalBytes <= target.vaWindowBytes` (`3.5 GiB`), and total `.pinnedRpcmem` bytes never exceed `target.maxPinnedRpcmemBytes`. |
-| **Zero-straddle 4 KB UFS `O_DIRECT` flash page reads (Engram 20B)** | `DirectIoReadSound` (`LeanInfer/Spec.lean`) | Every n-gram read offset and length is a nonzero multiple of 4096 B, reads a single 4 KB flash page (`byteLen = hook.pageBytes`), contains the target n-gram slot in-bounds, and stays within `fileTotalBytes`. |
-| **Zero-`alloca`, zero-GC freestanding CDSP `LLVMModule` emission** | `FreestandingCDSPModuleSound` (`LeanInfer/Spec.lean`) | Emitted `LLVMModule` carries exact `hexagon-unknown-none-elf` triple & 32-bit data layout, contains zero `.alloca` instructions, and calls only internal functions or signature-verified `cdspLeafExterns`. |
+| **8 MiB VTCM bounds, 128B HVX guard bands, prologue load & wait-barrier DMA ping-pong** | `SramArenaSound` (`LeanInfer/Spec.lean`) | All 5 regions fit inside `target.sramBytes` and `< 2^31`, are 128B-aligned and separated by `>= 128 B` guard bands; prologue loads slot 0 into `dmaPingA` on channel 0; every step `k` waits on channel `k % 2` before reading `computeReadSlice`, prefetches `k + 1` iff `k + 1 < N`, and writes DMA strictly separated from compute, residual, DeltaNet state, and QSA scratch. |
+| **1-to-1 tensor packing, pairwise bank non-overlap, `< 2^31` signed-`i32` safety & `rpcmem` conservation** | `VaBankPlanSound` (`LeanInfer/Spec.lean`) | `List.Forall₂` tensor↔binding match, `Nodup` bank IDs, exact `pinnedBytes` (`<= maxPinnedRpcmemBytes`) and `totalBytes` sums, 4096B bank alignment, `< 2^31` 32-bit bank ceiling, and `List.Pairwise` non-overlapping bindings per bank. |
+| **3-leg 4096B `O_DIRECT` alignment, exact `rowIdx` slot math & whole-file adequacy** | `DirectIoReadSound` (`LeanInfer/Spec.lean`) | `bufferAlign`, `pageOffset`, and `byteLen` (`= 4096`) are nonzero multiples of 4096 B; `pageOffset`, `inPageSlot`, `slotByteOff` (`slotAlignBytes`-aligned), and `slotByteLen` match `rowIdx` arithmetic identically; `fileTotalBytes` covers all `ceil(numRows / rowsPerPage)` pages. |
+| **Zero-`alloca`, zero-global, duplicate-free freestanding CDSP `LLVMModule`** | `FreestandingCDSPModuleSound` (`LeanInfer/Spec.lean`) | Exact `hexagon-unknown-none-elf` triple & 32-bit data layout, `globals = []`, `Nodup` allowlisted externs, zero `.alloca`, and every `.call` matches an internal `m.fns` function or an exact signature-verified `cdspLeafExterns` entry. |
 
-## 2. Epistemic Partition (Wave 1 Target)
+## 2. Epistemic Partition (Wave 1 Gate)
 
 - **Proved (`kernel-checked`, `0 sorryAx`, `0 native_decide`, audited by `#verify_lean_infer_axioms`)**:
-  - `planSramArena_sound` & `qwen4HexagonVtcm_sound`
-  - `planVaBanks_sound`
-  - `planEngramPageRead_sound`
-  - `isFreestandingHexagonModule_sound` & `lowerFusedLayerModule_freestanding_and_roundtrip`
+  - `planSramArena_sound` & `qwen4HexagonVtcm_sound` (`LeanInfer/Proofs/SramProofs.lean`)
+  - `planVaBanks_sound` (`LeanInfer/Proofs/VaBankProofs.lean`)
+  - `planEngramPageRead_sound` (`LeanInfer/Proofs/DirectIoProofs.lean`)
+  - `isFreestandingHexagonModule_iff_sound` & `lowerFusedLayerModule_sound` (`LeanInfer/Proofs/HexagonFreestandingProofs.lean`)
 - **Counterexample / Mutant-Refuted (`LeanInfer/Proofs/Mutants.lean`)**:
-  - `overlappingPingPongMutant_not_sound` (DMA writes into active `computeReadSlice`)
-  - `vaWindowOverflowMutant_not_sound` (bank exceeds 3.5 GiB 32-bit CDSP VA limit)
-  - `straddling4kDirectIoMutant_not_sound` (unaligned `IQ4_NL`-style row straddling two 4 KB UFS pages)
-  - `allocaInHexagonMutant_rejected` (freestanding gate rejects stack `.alloca` and `malloc` externs)
-- **Unchecked (TCB — listed in [`TRUSTED.md`](../TRUSTED.md))**:
-  - Lean 4.36 kernel, `lean-sys`, `lean-native` `LLVMAst`, `c/linfer_abi.h` leaf C ABI header, `clang` / `hexagon-clang`, Linux/Android `O_DIRECT` + QuRT FastRPC drivers.
-- **Outside Scope (Wave 1)**:
-  - Offline `BF16 + Hessian -> HQ2_HAD / HQ_PAGE` weight compiler & 1-layer numerical parity (Wave 2).
-  - On-device persistent FastRPC `rpcmem` doorbell + fused MoE execution on Razr 60 Ultra (Wave 3).
-  - HMX chunked WY Gated DeltaNet & VTCM QSA FlashAttention kernels (Wave 4).
-  - In-CDSP `blk.40` MTP draft-tree speculative verification & `LeanSys.Http` server (Wave 5).
-  - `omarchnix` / SideSystem NixOS service & `Th0rgal/orb` Android cutover (Wave 6).
+  - `overlappingPingPongMutant_not_sound` & `missingGuardBandMutant_not_sound`
+  - `aliasedBankBindingsMutant_not_sound`, `forgedPinnedBytesMutant_not_sound` & `signedI32OverflowBankMutant_not_sound`
+  - `wrongSlotDirectIoMutant_not_sound` & `unalignedBufferDirectIoMutant_not_sound`
+  - `allocaInHexagonMutant_rejected` & `unlistedExternHexagonMutant_rejected`
+- **Unchecked (TCB — line + FNV-1a-64 locked in [`TRUSTED.md`](../TRUSTED.md))**:
+  - Lean 4.36 kernel, `lean-sys`, `lean-native` `LLVMAst`, `c/linfer_abi.h` 8-kernel C ABI header, `clang` / `hexagon-clang`, Linux `O_DIRECT` + QuRT FastRPC drivers.
