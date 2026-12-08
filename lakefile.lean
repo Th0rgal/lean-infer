@@ -1,0 +1,61 @@
+import Lake
+open Lake DSL
+
+package «lean-infer» where
+  version := v!"0.1.0"
+  leanOptions := #[
+    ⟨`autoImplicit, false⟩
+  ]
+
+require «lean-sys» from git
+  "https://github.com/Th0rgal/lean-sys.git" @ "077775ba387f1eeb2976cb8763b4633b8d5ce313"
+
+require «lean-native» from git
+  "https://github.com/Th0rgal/lean-native.git" @ "6a5159a4c3d9dae8f3fe15fe5afdb06c58863f23"
+
+/-- Clean inference compiler & host runtime core (IR, declarative model plugins,
+    static SRAM/DMA/VA-bank/O_DIRECT planner, specs, and TCB linter).
+    Links zero proof modules and zero vendor-specific accelerator bloat by default. -/
+@[default_target]
+lean_lib «LeanInfer» where
+  roots := #[`LeanInfer]
+  globs := #[
+    .one `LeanInfer,
+    .one `LeanInfer.Spec,
+    .submodules `LeanInfer.IR,
+    .submodules `LeanInfer.Targets,
+    .submodules `LeanInfer.Planner,
+    .submodules `LeanInfer.Models,
+    .submodules `LeanInfer.Lint,
+    .submodules `LeanInfer.Driver
+  ]
+
+/-- Opt-in Qualcomm Hexagon CDSP (v79 / v81) freestanding `LLVMAst` backend (`lake build LeanInferHexagon`). -/
+lean_lib «LeanInferHexagon» where
+  roots := #[`LeanInferHexagon]
+  globs := #[.one `LeanInferHexagon, .submodules `LeanInfer.Hexagon]
+
+/-- Opt-in ARM64 / host CPU executable reference backend & differential oracle (`lake build LeanInferCpu`). -/
+lean_lib «LeanInferCpu» where
+  roots := #[`LeanInferCpu]
+  globs := #[.one `LeanInferCpu, .submodules `LeanInfer.Cpu]
+
+/-- Opt-in Apple Metal 3.0 inference backend plugin hook (`lake build LeanInferMetal`). -/
+lean_lib «LeanInferMetal» where
+  roots := #[`LeanInferMetal]
+  globs := #[.one `LeanInferMetal, .submodules `LeanInfer.Metal]
+
+/-- Opt-in NVIDIA CUDA PTX 8.0 inference backend plugin hook (`lake build LeanInferCuda`). -/
+lean_lib «LeanInferCuda» where
+  roots := #[`LeanInferCuda]
+  globs := #[.one `LeanInferCuda, .submodules `LeanInfer.Cuda]
+
+/-- Opt-in formal soundness proofs, two-sided mutants, and `#verify_lean_infer_axioms` gate (`lake build LeanInferProofs`). -/
+lean_lib «LeanInferProofs» where
+  roots := #[`LeanInferProofs]
+  globs := #[.one `LeanInferProofs, .submodules `LeanInfer.Proofs]
+
+@[default_target]
+lean_exe «linfer» where
+  root := `LeanInfer.Driver.Main
+  supportInterpreter := false

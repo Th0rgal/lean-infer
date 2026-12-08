@@ -1,0 +1,20 @@
+# `lean-infer`
+
+Formally verified bare-metal LLM inference compiler and runtime in Lean 4 (`v4.36.0`), built on [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) and [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
+
+`lean-infer` separates **declarative model plugins** (`LeanInfer/Models/*`, e.g., `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`) from **opt-in hardware backend targets** (`LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`), statically proving on-chip SRAM/VTCM ping-pong DMA disjointness, 32-bit CDSP `<= 3.5 GiB` FastRPC VA bank bounds, zero-straddle 4 KB UFS `O_DIRECT` flash-page lookups, and zero-allocation freestanding CDSP `LLVMAst` codegen (`0 sorryAx`, `0 native_decide`, zero Rust, line-locked minimal C TCB in [`TRUSTED.md`](TRUSTED.md)).
+
+## Modular Lake Targets
+
+| Target | Default | Purpose |
+| :--- | :---: | :--- |
+| `LeanInfer` & `linfer` | **Yes** (`@[default_target]`) | Clean inference IR (`BlockGraph`), declarative model specs (`Qwen4`), static SRAM/VA-bank/`O_DIRECT` planner, plain Lean 4 contracts (`Spec.lean`), and `TRUSTED.md` linter (`0 import Lean`). |
+| `LeanInferHexagon` | Opt-in | Qualcomm Hexagon CDSP (`v79` / `v81`) freestanding `hexagon-unknown-none-elf` `LLVMAst` emitter and admission gate. |
+| `LeanInferCpu` | Opt-in | Executable ARM64 / host CPU reference kernels (RMSNorm, Walsh-Hadamard `FWHT`, quantized tile GEMM, DeltaNet, QSA) for differential validation. |
+| `LeanInferMetal` | Opt-in | Apple Silicon Metal 3.0 backend plugin profile. |
+| `LeanInferCuda` | Opt-in | NVIDIA CUDA PTX 8.0 backend plugin profile. |
+| `LeanInferProofs` | Opt-in | Pure-kernel soundness theorems (`0 sorryAx`), two-sided regression mutants, and `#verify_lean_infer_axioms`. |
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
