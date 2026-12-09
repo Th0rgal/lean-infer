@@ -110,11 +110,22 @@ private def buildImatrixLegacyFile
 
 /-- Build a GGUF importance-matrix file (`general.type`, `imatrix.chunk_count`,
     `imatrix.datasets`, and one `<name>.in_sum2` / `<name>.counts` F32 tensor pair per entry).
-    `withCounts = false` omits the `.counts` tensors to exercise the fail-closed path. -/
+    `withCounts = false` omits the `.counts` tensors to exercise the fail-closed path.
+
+    `flatDims = true` writes the **flat 1-D** shapes (`[cols * nmat]` / `[nmat]`) that current
+    `llama.cpp` emits, as observed on the real artifacts on `dgx-spark`; the default writes the
+    2-D `[cols, nmat]` / `[1, nmat]` shapes of the pinned `imatrix.cpp` checkout.
+    `realistic = true` additionally writes `imatrix.chunk_size` (u32) and `imatrix.stats_schema`
+    (array of 12 strings) plus the per-weight `.in_sum` / `.stats` filler tensors, i.e. the exact
+    5-KV / 4-tensors-per-weight shape of `qwen3asr.imatrix.*.gguf`.
+    `sumDimsOverride` / `cntDimsOverride` inject arbitrary dims for fail-closed coverage. -/
 private def buildImatrixGgufFile
     (entries : Array (String × Array (Array Float) × Array Float))
     (typeStr : String := "imatrix") (version : Nat := 3) (withCounts : Bool := true)
-    (sumType : Nat := 0) (kvType : Nat := 8) : ByteArray :=
+    (sumType : Nat := 0) (kvType : Nat := 8)
+    (flatDims : Bool := false) (realistic : Bool := false) (chunkCount : Nat := 3)
+    (sumDimsOverride : Option (Array Nat) := none)
+    (cntDimsOverride : Option (Array Nat) := none) : ByteArray :=
   Id.run do
     let mut kv : ByteArray := ByteArray.empty
     kv := pushStr kv "general.type"
@@ -122,44 +133,90 @@ private def buildImatrixGgufFile
     kv := pushStr kv typeStr
     kv := pushStr kv "imatrix.chunk_count"
     kv := pushU32 kv 4
-    kv := pushU32 kv 3
+    kv := pushU32 kv (UInt32.ofNat chunkCount)
     kv := pushStr kv "imatrix.datasets"
     kv := pushU32 kv 9
     kv := pushU32 kv 8
     kv := pushU64 kv 2
     kv := pushStr kv "dataset-a"
     kv := pushStr kv "dataset-b"
+    let mut kvCount := 3
+    if realistic then
+      kv := pushStr kv "imatrix.chunk_size"
+      kv := pushU32 kv 4
+      kv := pushU32 kv 4096
+      kv := pushStr kv "imatrix.stats_schema"
+      kv := pushU32 kv 9
+      kv := pushU32 kv 8
+      kv := pushU64 kv 12
+      for schema in ["sum_sq", "mean", "elements", "std_deviation", "skewness", "kurtosis",
+                     "gain", "h_norm", "l2_dist", "cossim", "pearson", "covariance"] do
+        kv := pushStr kv schema
+      kvCount := 5
+    -- real GGUF aligns every tensor payload to `general.alignment` (32 B by default)
+    let padTo32 := fun (b : ByteArray) => Id.run do
+      let mut padded := b
+      for _ in [0:(32 - b.size % 32) % 32] do
+        padded := padded.push 0
+      return padded
     let mut infos : ByteArray := ByteArray.empty
     let mut data : ByteArray := ByteArray.empty
+    let mut tensorCount := 0
     for (name, blocks, counts) in entries do
       let nmat := blocks.size
       let cols := if nmat == 0 then 0 else blocks[0]!.size
+      let sumDims := sumDimsOverride.getD (if flatDims then #[cols * nmat] else #[cols, nmat])
+      let cntDims := cntDimsOverride.getD (if flatDims then #[nmat] else #[1, nmat])
+      data := padTo32 data
       let sumOff := data.size
       infos := pushStr infos (name ++ ".in_sum2")
-      infos := pushU32 infos 2
-      infos := pushU64 infos (UInt64.ofNat cols)
-      infos := pushU64 infos (UInt64.ofNat nmat)
+      infos := pushU32 infos (UInt32.ofNat sumDims.size)
+      for d in sumDims do
+        infos := pushU64 infos (UInt64.ofNat d)
       infos := pushU32 infos (UInt32.ofNat sumType)
       infos := pushU64 infos (UInt64.ofNat sumOff)
       for blk in blocks do
         for v in blk do
           data := pushU32 data (f32Bits v)
+      tensorCount := tensorCount + 1
       if withCounts then
+        data := padTo32 data
         let cntOff := data.size
         infos := pushStr infos (name ++ ".counts")
-        infos := pushU32 infos 2
-        infos := pushU64 infos 1
-        infos := pushU64 infos (UInt64.ofNat nmat)
+        infos := pushU32 infos (UInt32.ofNat cntDims.size)
+        for d in cntDims do
+          infos := pushU64 infos (UInt64.ofNat d)
         infos := pushU32 infos 0
         infos := pushU64 infos (UInt64.ofNat cntOff)
         for c in counts do
           data := pushU32 data (f32Bits c)
-    let tensorCount := if withCounts then entries.size * 2 else entries.size
+        tensorCount := tensorCount + 1
+      if realistic then
+        data := padTo32 data
+        let inSumOff := data.size
+        infos := pushStr infos (name ++ ".in_sum")
+        infos := pushU32 infos 1
+        infos := pushU64 infos (UInt64.ofNat (cols * nmat))
+        infos := pushU32 infos 0
+        infos := pushU64 infos (UInt64.ofNat inSumOff)
+        for _ in [0:cols * nmat] do
+          data := pushU32 data (f32Bits 1.0)
+        tensorCount := tensorCount + 1
+        data := padTo32 data
+        let statsOff := data.size
+        infos := pushStr infos (name ++ ".stats")
+        infos := pushU32 infos 1
+        infos := pushU64 infos 12
+        infos := pushU32 infos 0
+        infos := pushU64 infos (UInt64.ofNat statsOff)
+        for _ in [0:12] do
+          data := pushU32 data (f32Bits 0.5)
+        tensorCount := tensorCount + 1
     let mut out : ByteArray := ByteArray.empty
     out := pushU32 out 0x46554747
     out := pushU32 out (UInt32.ofNat version)
     out := pushU64 out (UInt64.ofNat tensorCount)
-    out := pushU64 out 3
+    out := pushU64 out (UInt64.ofNat kvCount)
     out := out ++ kv ++ infos
     let pad := (32 - out.size % 32) % 32
     for _ in [0:pad] do
@@ -317,6 +374,57 @@ private def testImatrix : IO Bool := do
      | .ok es => match es[0]? with
        | some e => e.blocks.size == 1 && e.blocks[0]!.size == 64 && e.blocks[0]!.all (fun v => v == 1.0)
        | none => false)) && ok
+  -- Current `llama.cpp` layout, as read from the real artifacts on `dgx-spark`
+  -- (`qwen3asr.imatrix.audio+text-bilingual.gguf`): flat 1-D dims, 5 KVs including
+  -- `imatrix.stats_schema`, and four tensors per weight (`.in_sum2`, `.counts`, `.in_sum`, `.stats`).
+  let flat := buildImatrixGgufFile
+    #[("blk.0.attn_q", #[vals.map (fun v => v * 5.0)], #[5.0]),
+      ("blk.0.ffn_gate_exps",
+        #[vals.map (fun v => v * 2.0), vals2.map (fun v => v * 4.0)], #[2.0, 4.0])]
+    (flatDims := true) (realistic := true) (chunkCount := 38)
+  match parseImatrix flat with
+  | .error e => ok := (← check "gguf imatrix parses the flat 1-D current-llama.cpp layout" false e) && ok
+  | .ok entries =>
+    match entries.find? (fun e => e.name == "blk.0.attn_q"),
+          entries.find? (fun e => e.name == "blk.0.ffn_gate_exps") with
+    | some d, some m =>
+      ok := (← check "flat 1-D gguf imatrix normalizes in_sum2 by counts"
+        (entries.size == 2 && d.blocks.size == 1 && d.blocks[0]!.size == 64 && d.ncall == 38 &&
+         maxAbsDiff d.blocks[0]! vals < 1.0e-5)
+        s!"Δ∞={maxAbsDiff d.blocks[0]! vals}") && ok
+      ok := (← check "flat 1-D gguf imatrix splits merged MoE blocks and ignores .in_sum/.stats"
+        (m.blocks.size == 2 && maxAbsDiff m.blocks[0]! vals < 1.0e-5 &&
+         maxAbsDiff m.blocks[1]! vals2 < 1.0e-5)
+        s!"Δ∞₀={maxAbsDiff m.blocks[0]! vals} Δ∞₁={maxAbsDiff m.blocks[1]! vals2}") && ok
+    | _, _ => ok := (← check "flat 1-D gguf imatrix entries present" false) && ok
+  ok := (← check "gguf imatrix accepts mixed generations (2-D in_sum2 with flat counts)"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals.map (fun v => v * 5.0)], #[5.0])]
+          (cntDimsOverride := some #[1])) with
+     | .error _ => false
+     | .ok es => match es[0]? with
+       | some e => e.blocks.size == 1 && maxAbsDiff e.blocks[0]! vals < 1.0e-5
+       | none => false)) && ok
+  ok := (← check "gguf imatrix rejects nval that is not a multiple of nmat"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])]
+          (flatDims := true) (cntDimsOverride := some #[7])) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects 3-D in_sum2 dims"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])]
+          (sumDimsOverride := some #[2, 2, 2])) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects transposed counts dims"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])]
+          (cntDimsOverride := some #[2, 1])) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects an nmat mismatch between in_sum2 and counts"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])]
+          (sumDimsOverride := some #[64, 2]) (cntDimsOverride := some #[3])) with
+     | .error _ => true | .ok _ => false)) && ok
   return ok
 
 /-! ## Quantizer self-tests -/

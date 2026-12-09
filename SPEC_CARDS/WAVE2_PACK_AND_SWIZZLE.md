@@ -60,8 +60,29 @@
     on `64/64` rows, and the decoded-code input is asserted to span the signed grid (`codes in [0, 15]`)
   - Scope: this is exact **integer schedule parity on the CPU reference**, not the deferred one-layer
     `>= 0.9995` float cosine gate (no `hexagon-sim`, no real Qwen4 weights)
-  - `linfer-pack selftest` PASS (`51` checks: `safetensors` round trips and fail-closed rejections, legacy importance-matrix normalization by `ncall` plus all three trailer variants (with `n_calls`, dataset path only, absent) and trailing-byte / truncation / `ncall = 0` handling, GGUF importance-matrix normalization by `counts`, merged-MoE block splitting, GGUF rejection of truncation / missing `.counts` / non-`imatrix` `general.type` / unsupported version / non-F32 `in_sum2` / unknown metadata value type, rotated-Hessian closed form vs brute-force `R diag(h) R`, weighted-vs-unweighted equivalence for `HQ4`/`HQ8`/`HQ3_HAD`, layout planning + full `.linfer` emission re-validated by the frozen decoder, payload CRC-32s, dequantized `HQ4` cosine)
+  - `linfer-pack selftest` PASS (`59` checks: `safetensors` round trips and fail-closed rejections, legacy importance-matrix normalization by `ncall` plus all three trailer variants (with `n_calls`, dataset path only, absent) and trailing-byte / truncation / `ncall = 0` handling, GGUF importance-matrix normalization by `counts`, merged-MoE block splitting, GGUF rejection of truncation / missing `.counts` / non-`imatrix` `general.type` / unsupported version / non-F32 `in_sum2` / unknown metadata value type, rotated-Hessian closed form vs brute-force `R diag(h) R`, weighted-vs-unweighted equivalence for `HQ4`/`HQ8`/`HQ3_HAD`, layout planning + full `.linfer` emission re-validated by the frozen decoder, payload CRC-32s, dequantized `HQ4` cosine)
   - `linfer-pack pack` reports the detected importance-matrix layout (`gguf` / `legacy`) and entry count; legacy files written before the trailer existed still pack (backward-compatible exact consumption)
+  - **Real-artifact compatibility (fixes a reader bug found by reading real bytes)**: the pinned
+    `tools/imatrix/imatrix.cpp` writes 2-D `[cols, nmat]` / `[1, nmat]` tensors and 4 KVs, but the real
+    artifacts on `dgx-spark` were produced by a **newer** `llama.cpp` that writes **flat 1-D** shapes
+    (`[cols * nmat]` / `[nmat]`), a fifth KV `imatrix.stats_schema` (array of 12 strings) and two extra
+    per-weight tensors `.in_sum` / `.stats`. The reader previously required 2-D dims and would have
+    rejected every real file; it now accepts both generations (`imatrixDims?` in
+    `LeanInfer/Packer/Safetensors.lean`) and still rejects every other combination
+    (`nval` not a multiple of `nmat`, 3-D dims, transposed `counts`, `nmat` mismatch)
+  - Real bytes read (privileged read-only `head -c` on `dgx-spark`, `ops_read` grant
+    `7421a581-51bf-43c6-8b65-222380c8ef1d`): `qwen3asr.imatrix.text-bilingual.gguf` and
+    `qwen3asr.imatrix.audio+text-bilingual.gguf` headers decode as GGUF **v3**, `tensor_count = 784`,
+    `kv_count = 5`, `general.type` = string `"imatrix"`, `imatrix.datasets` = array-of-string
+    (`["corpus/calib_bilingual.txt"]`), `imatrix.chunk_count` = **u32 `38`**, `imatrix.chunk_size` =
+    **u32 `4096`**, `imatrix.stats_schema` = array-of-string with 12 entries (`sum_sq`, `mean`,
+    `elements`, `std_deviation`, `skewness`, `kurtosis`, `gain`, `h_norm`, `l2_dist`, `cossim`,
+    `pearson`, `covariance`); first weight `blk.0.attn_k.weight` carries four 1-D F32 tensors —
+    `in_sum2` dims `[2048]` offset `0`, `counts` dims `[1]` offset `8192`, `in_sum` dims `[2048]`
+    offset `8224`, `stats` dims `[12]`. Every one of these matches what the reader now accepts
+  - Synthetic coverage for the real shape: flat 1-D dims + 5 KVs + 4 tensors per weight parse, normalize
+    by `counts`, split merged-MoE blocks and ignore `.in_sum` / `.stats`; mixed generations
+    (2-D `in_sum2` with flat `counts`) are accepted; four new fail-closed rejections
   - End-to-end CLI evidence on a synthetic `BF16` artifact (`4` tensors, `1` bank, `36 864 B`, payload CRC-32s verified by `linfer-pack inspect`): `HQ4` `cos = 0.995854`, `HQ3_HAD` (`hadBlock = 128`) `cos = 0.984239`, `HQ8` `cos = 0.999984`, `HQ_PAGE` `cos = 0.995807`; `linfer-pack verify ... 0.9` PASS, `... 0.99` FAIL (floor enforced, exit `1`), unparseable floor fails closed
   - End-to-end CLI evidence with a GGUF importance matrix (`4` tensors, `1` bank, `36 864 B`): `pack` + `verify ... 0.9` PASS (`HQ4` `cos = 0.995832`, `HQ3_HAD` `cos = 0.984239`, `HQ8` `cos = 0.999984`, `HQ_PAGE` `cos = 0.995807`); a merged two-block (MoE) entry packs with `"expert": 1` and fails closed both without `expert` and with an out-of-range `expert`
 - **Implemented but not kernel-checked (packer pipeline — executed evidence only)**:
@@ -87,7 +108,13 @@
     *integer schedule* parity is now executable and passing — see section 2 — but the float one-layer
     cosine gate still needs `hexagon-sim` and real Qwen4 weights)
   - WikiText-2 perplexity `< 5.25` measurement
-  - Parsing a real `llama.cpp` `imatrix` artifact: both layouts are implemented exactly as `tools/imatrix/imatrix.cpp` writes and reads them (source read on `dgx-spark` at `/home/th0rgal/llama.cpp/tools/imatrix/imatrix.cpp`), and real GGUF artifacts exist at `/home/th0rgal/scribe-models/imatrix/*.gguf` (Qwen3-ASR, Voxtral), but no Qwen4 importance matrix is reachable and this build has parsed only synthetic legacy/GGUF files
+  - End-to-end parse of a real `llama.cpp` `imatrix` artifact: the **header, metadata and tensor-info
+    conventions are now verified against real bytes** (see section 2), and the reader accepts both
+    writer generations, but the artifact payload could not be transferred off `dgx-spark` (privileged
+    output rejects non-UTF-8, `od`/`strings`/`base64`/`llama-gguf` are outside the `ops_read` allowlist,
+    and `head -c` can only return the longest valid-UTF-8 prefix), so **decoded importance values from a
+    real file are still unverified** — only synthetic legacy/GGUF files have been parsed end to end.
+    No Qwen4 importance matrix is reachable either
   - Production calibration of the `HQ2_HAD` + `HQ_PAGE` quantizer on real weights (only synthetic artifacts have been packed)
   - Blocking inputs: no Qwen4 BF16 / Hessian / Engram source artifacts (checked `dgx-spark` read-only: GGUF/NVFP4 caches plus Qwen3-ASR and Voxtral imatrices; `/mnt/spark-vault` is root-only) and no `hexagon-sim` in the current environment (`qemu-hexagon` and `clang-18 --target=hexagon-unknown-none-elf` are available as a functional substitute only, never as a silent gate replacement)
 

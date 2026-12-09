@@ -28,10 +28,23 @@ Offline packer input plumbing for Wave 2 (`BF16 + Hessian → .linfer`):
   are already scaled as `(sum2 / count) × ncall`, so the per-column mean squared activation recovered
   here is `stored / ncall`. Exact consumption is enforced in every accepted variant, so a partial
   trailer or stray trailing bytes are rejected.
-* **GGUF** (current default) — a real GGUF container carrying `general.type = "imatrix"`,
-  `imatrix.datasets`, `imatrix.chunk_count` (u32) and `imatrix.chunk_size` (u32), with two F32
-  tensors per weight: `<name>.in_sum2` of dims `[cols, nmat]` and `<name>.counts` of dims
-  `[1, nmat]`. The importance vector of matrix `m` is `in_sum2[m, ·] / counts[m]`.
+* **GGUF** (current default) — a real GGUF container carrying `general.type = "imatrix"` (string),
+  `imatrix.datasets` (array of strings), `imatrix.chunk_count` (u32) and `imatrix.chunk_size` (u32),
+  with F32 tensors per weight: `<name>.in_sum2` and `<name>.counts`. The importance vector of matrix
+  `m` is `in_sum2[m, ·] / counts[m]`.
+
+  Two writer generations are accepted, because both are in the wild and the pinned
+  `tools/imatrix/imatrix.cpp` checkout is **not** what produced the real artifacts:
+  * pinned checkout — 2-D shapes `[cols, nmat]` / `[1, nmat]` (`ggml_new_tensor_2d`);
+  * current `llama.cpp` — flat 1-D shapes `[cols * nmat]` / `[nmat]`, plus a fifth metadata entry
+    `imatrix.stats_schema` (array of 12 strings) and two extra per-weight tensors `<name>.in_sum` and
+    `<name>.stats`, which this reader ignores. Both shapes were read directly from
+    `qwen3asr.imatrix.audio+text-bilingual.gguf` on `dgx-spark` (GGUF v3, 784 tensors, 5 KVs,
+    `chunk_count = 38`, `chunk_size = 4096`, first weight `blk.0.attn_k.weight` with
+    `in_sum2` dims `[2048]`, `counts` dims `[1]`, `in_sum` dims `[2048]`, `stats` dims `[12]`).
+
+  Both generations store the same row-major payload, so block `m` is values `[m * cols, (m + 1) * cols)`
+  in either case; every other dimension combination is rejected.
 
 `nmat > 1` occurs for merged 3-D (MoE) tensors, where one GGUF entry carries one block per expert;
 entries therefore expose `blocks : Array (Array Float)` and `PackPlanEntry.expert` selects a block.
@@ -567,6 +580,43 @@ def parseGgufHeader? (buf : ByteArray) : Except String GgufHeader :=
         else
           .ok { version := version, kvs := kvArr, tensors := tensors, dataStart := dataStart }
 
+/-- Resolve `(cols, nmat)` for one `<name>.in_sum2` / `<name>.counts` tensor pair.
+
+    Two `llama.cpp` writer generations are accepted, because both are in the wild:
+
+    * the pinned checkout (`tools/imatrix/imatrix.cpp`) writes `ggml_new_tensor_2d` shapes
+      `[cols, nmat]` and `[1, nmat]`;
+    * current `llama.cpp` — the producer of the real artifacts on `dgx-spark`
+      (`qwen3asr.imatrix.*.gguf`, `voxtral.imatrix.*.gguf`) — writes **flat 1-D** shapes
+      `[cols * nmat]` and `[nmat]`.
+
+    Both store the same row-major payload, so block `m` is always values `[m * cols, (m + 1) * cols)`.
+    Every other dimension combination is rejected. -/
+private def imatrixDims? (base : String) (sumDims cntDims : Array Nat) :
+    Except String (Nat × Nat) :=
+  (match cntDims with
+    | #[n] => .ok n
+    | #[1, n] => .ok n
+    | _ => .error s!"gguf imatrix: `{base}.counts` has dims {cntDims}, expected [nmat] or [1, nmat]")
+  >>= fun nmat =>
+  if nmat == 0 then
+    .error s!"gguf imatrix: `{base}.counts` has nmat = 0"
+  else
+    match sumDims with
+    | #[nval] =>
+      if nval == 0 then
+        .error s!"gguf imatrix: `{base}.in_sum2` has nval = 0"
+      else if nval % nmat != 0 then
+        .error s!"gguf imatrix: `{base}.in_sum2` has {nval} values, not a multiple of nmat = {nmat}"
+      else .ok (nval / nmat, nmat)
+    | #[cols, m] =>
+      if cols == 0 then
+        .error s!"gguf imatrix: `{base}.in_sum2` has cols = 0"
+      else if m != nmat then
+        .error s!"gguf imatrix: `{base}.in_sum2` has nmat = {m} but `{base}.counts` has {nmat}"
+      else .ok (cols, nmat)
+    | _ => .error s!"gguf imatrix: `{base}.in_sum2` has dims {sumDims}, expected [nval] or [cols, nmat]"
+
 /-- Parse a GGUF importance-matrix file (`--output-format gguf`, the `llama.cpp` default).
     Returns one entry per `<name>.in_sum2` tensor, with the importance vectors normalized by the
     matching `<name>.counts` block and split into one block per matrix (`nmat`). -/
@@ -613,16 +663,8 @@ def parseImatrixGguf (buf : ByteArray) : Except String (Array ImatrixEntry) :=
         .error s!"gguf imatrix: `{sumName}` has ggml type {sumT.ty}, expected F32 (0)"
       else if cntT.ty != ggufF32Type then
         .error s!"gguf imatrix: `{cntName}` has ggml type {cntT.ty}, expected F32 (0)"
-      else if sumT.dims.size != 2 || cntT.dims.size != 2 then
-        .error s!"gguf imatrix: `{base}` tensors must be 2-D (got {sumT.dims} and {cntT.dims})"
       else
-        let cols := sumT.dims[0]!
-        let nmat := sumT.dims[1]!
-        if cols == 0 || nmat == 0 then
-          .error s!"gguf imatrix: `{sumName}` has empty dims {sumT.dims}"
-        else if cntT.dims[0]! != 1 || cntT.dims[1]! != nmat then
-          .error s!"gguf imatrix: `{cntName}` has dims {cntT.dims}, expected [1, {nmat}]"
-        else
+        imatrixDims? base sumT.dims cntT.dims >>= fun (cols, nmat) =>
           let sumAt := hdr.dataStart + sumT.offset
           let cntAt := hdr.dataStart + cntT.offset
           if sumAt + cols * nmat * 4 > buf.size then
