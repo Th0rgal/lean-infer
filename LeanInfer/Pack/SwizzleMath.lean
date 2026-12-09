@@ -17,6 +17,12 @@ used by `LeanInfer.Spec` and `LeanInferProofs` (`0 import Lean`, `0 sorryAx`, `0
 
 namespace LeanInfer.Pack
 
+/-- Exact power of two as an `Int` (`pow2 0 = 1`, `pow2 (k + 1) = 2 * pow2 k`), matching the
+    unnormalized FWHT scale factor `2^k` without importing `Nat` casts into the contracts. -/
+def pow2 : Nat → Int
+  | 0     => 1
+  | k + 1 => 2 * pow2 k
+
 /-! ## 1. Finite summation over `Fin n` -/
 
 /-- Exact integer sum `∑_{i < n} f i` over `Fin n`. -/

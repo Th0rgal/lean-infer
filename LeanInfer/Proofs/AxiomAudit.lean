@@ -5,6 +5,7 @@ import LeanInfer.Proofs.VaBankProofs
 import LeanInfer.Proofs.DirectIoProofs
 import LeanInfer.Proofs.HexagonFreestandingProofs
 import LeanInfer.Proofs.Mutants
+import LeanInfer.Proofs.SwizzleProofs
 
 /-!
 # In-Kernel Transitive Axiom Gate (`LeanInfer.Proofs.AxiomAudit`)
@@ -48,10 +49,29 @@ def wave1PureKernelTheorems : List Name :=
 def allowedPureKernelPrinciples : List Name :=
   [``propext, ``Classical.choice, ``Quot.sound]
 
-elab "#verify_lean_infer_axioms" : command => do
+def wave2PureKernelTheorems : List Name :=
+  [ ``LeanInfer.Proofs.sumFin_congr
+  , ``LeanInfer.Proofs.sumFin_add
+  , ``LeanInfer.Proofs.sumFin_grid
+  , ``LeanInfer.Proofs.sumFin_mul
+  , ``LeanInfer.Proofs.chunk32_eq_fin
+  , ``LeanInfer.Proofs.hmxSubtile32x32CroutonRow_eq
+  , ``LeanInfer.Proofs.hmxFourSubtileRowDot_eq_superTileRowDot
+  , ``LeanInfer.Proofs.tileSwizzleEquiv_holds
+  , ``LeanInfer.Proofs.fwht_add
+  , ``LeanInfer.Proofs.fwht_sub
+  , ``LeanInfer.Proofs.fwht_scale
+  , ``LeanInfer.Proofs.fwht_fwht
+  , ``LeanInfer.Proofs.fwhtInvolution_holds
+  , ``LeanInfer.Proofs.hvec_dot_butterfly
+  , ``LeanInfer.Proofs.fwht_dot
+  , ``LeanInfer.Proofs.fwhtInnerProductInvariant_holds
+  ]
+
+def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Unit := do
   let env ← getEnv
   let mut seen : List Name := []
-  for thm in wave1PureKernelTheorems do
+  for thm in thms do
     if seen.contains thm then
       throwError "[AxiomAudit] duplicate theorem entry {thm}"
     seen := thm :: seen
@@ -61,8 +81,15 @@ elab "#verify_lean_infer_axioms" : command => do
     for ax in axs do
       if !allowedPureKernelPrinciples.contains ax then
         throwError "[AxiomAudit] theorem {thm} depends on non-standard principle {ax}"
-  logInfo m!"[AxiomAudit] Verified {wave1PureKernelTheorems.length} Wave 1 pure-kernel theorems (only propext, Classical.choice, Quot.sound)"
+  logInfo m!"[AxiomAudit] Verified {thms.length} {label} pure-kernel theorems (only propext, Classical.choice, Quot.sound)"
+
+elab "#verify_lean_infer_axioms" : command => do
+  verifyPureKernelAxioms "Wave 1" wave1PureKernelTheorems
+
+elab "#verify_lean_infer_axioms_wave2" : command => do
+  verifyPureKernelAxioms "Wave 2" wave2PureKernelTheorems
 
 #verify_lean_infer_axioms
+#verify_lean_infer_axioms_wave2
 
 end LeanInfer.Proofs
