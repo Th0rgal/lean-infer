@@ -26,6 +26,7 @@
   - `LeanInfer/Packer/Packer.lean` (Hessian-aware group-64 quantizer, rotated-domain dense refinement, `HQ_PAGE`/scalar payload packers, pack-plan parser, bank/layout planner, memory-bounded `.linfer` emitter)
   - `LeanInfer/Packer/PackCli.lean` (`linfer-pack selftest | pack | inspect | verify`)
   - `LeanInfer/Cpu/TileRef.lean` + `LeanInfer/Cpu/CpuTestCli.lean` (CPU reference gains the `HQ8` grid; `linfer-cpu-test` entry point moved out of `TileRef` so importer modules can own their own `main`)
+  - `LeanInfer/Cpu/SwizzleParity.lean` (new: executable HMX `4 x 32x32` crouton schedule parity against the row-major reference, plus a negative control; `linfer-cpu-test` now runs `runCpuTileSelfTests` and `testSwizzleScheduleParity` before reporting PASS)
   - `lakefile.lean` (`LeanInfer.Pack` in the default library roots; opt-in `LeanInferPacker` lib and `linfer-pack` / `linfer-cpu-test` executables)
 
 ## 1. Plain-Lean Domain Requirements
@@ -45,9 +46,20 @@
   - Walsh-Hadamard: `fwht_add`, `fwht_sub`, `fwht_scale`, `fwht_fwht`, `fwhtInvolution_holds`, `hvec_dot_butterfly`, `fwht_dot`, `fwhtInnerProductInvariant_holds`
   - Wave 1 gate is unchanged and still enforced in the same compile: `23` Wave 1 + `16` Wave 2 pure-kernel theorems, all depending only on `[propext, Classical.choice, Quot.sound]`
 - **Tested (`lake build` of all eleven targets)**:
-  - `LeanInfer`, `linfer`, `LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`, `LeanInferProofs`, `LeanInferPacker`, `linfer-hexagon-emit`, `linfer-cpu-test`, `linfer-pack` — `127` jobs, `0` warnings, `0` errors
+  - `LeanInfer`, `linfer`, `LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`, `LeanInferProofs`, `LeanInferPacker`, `linfer-hexagon-emit`, `linfer-cpu-test`, `linfer-pack` — `130` jobs, `0` warnings, `0` errors
   - `linfer lint` PASS (`TRUSTED.md` line+FNV-1a-64 locked, `0` forbidden axioms/FFI, Core layering clean)
-  - `linfer-cpu-test` PASS (`58` checks: FWHT involution/rejection, FP16 scale codec, super-tile geometry, `HQ4`/`HQ3_HAD`/`HQ2_HAD` byte-exactness + cosine floors, `HQ_PAGE` CRC/slot/row checks)
+  - `linfer-cpu-test` PASS (`68` checks: FWHT involution/rejection, FP16 scale codec, super-tile geometry, `HQ4`/`HQ3_HAD`/`HQ2_HAD` byte-exactness + cosine floors, `HQ_PAGE` CRC/slot/row checks, and the `10` HMX crouton schedule-parity checks below)
+  - Executable CPU counterpart of the proven `LeanInfer.Spec.TileSwizzleEquiv`
+    (`LeanInfer/Cpu/SwizzleParity.lean`, `linfer-cpu-test`): `multiSuperTileGemvHmx` equals
+    `multiSuperTileGemvRef` for **all 64 rows** of five `(colTiles, rowTile)` shapes
+    (`(1,0)`, `(2,0)`, `(2,1)`, `(3,2)`, `(4,1)`), for a full `128 x 192` GEMV
+    (`2` row tiles x `3` column tiles, `0/128` outputs differ), and for codes **decoded from real
+    packed `HQ4` bit-plane bytes** (`0/64` rows differ); every case reports `max|Δ| = 0`
+  - The same module carries a **negative control** so the parity check cannot pass vacuously: a
+    deliberately wrong schedule (vertical sub-tile half swapped) differs from the row-major reference
+    on `64/64` rows, and the decoded-code input is asserted to span the signed grid (`codes in [0, 15]`)
+  - Scope: this is exact **integer schedule parity on the CPU reference**, not the deferred one-layer
+    `>= 0.9995` float cosine gate (no `hexagon-sim`, no real Qwen4 weights)
   - `linfer-pack selftest` PASS (`51` checks: `safetensors` round trips and fail-closed rejections, legacy importance-matrix normalization by `ncall` plus all three trailer variants (with `n_calls`, dataset path only, absent) and trailing-byte / truncation / `ncall = 0` handling, GGUF importance-matrix normalization by `counts`, merged-MoE block splitting, GGUF rejection of truncation / missing `.counts` / non-`imatrix` `general.type` / unsupported version / non-F32 `in_sum2` / unknown metadata value type, rotated-Hessian closed form vs brute-force `R diag(h) R`, weighted-vs-unweighted equivalence for `HQ4`/`HQ8`/`HQ3_HAD`, layout planning + full `.linfer` emission re-validated by the frozen decoder, payload CRC-32s, dequantized `HQ4` cosine)
   - `linfer-pack pack` reports the detected importance-matrix layout (`gguf` / `legacy`) and entry count; legacy files written before the trailer existed still pack (backward-compatible exact consumption)
   - End-to-end CLI evidence on a synthetic `BF16` artifact (`4` tensors, `1` bank, `36 864 B`, payload CRC-32s verified by `linfer-pack inspect`): `HQ4` `cos = 0.995854`, `HQ3_HAD` (`hadBlock = 128`) `cos = 0.984239`, `HQ8` `cos = 0.999984`, `HQ_PAGE` `cos = 0.995807`; `linfer-pack verify ... 0.9` PASS, `... 0.99` FAIL (floor enforced, exit `1`), unparseable floor fails closed
@@ -71,7 +83,9 @@
   - Independent read-only milestone review of the proof/format foundation (`SwizzleProofs.lean`,
     `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card): rate-limited, `0` findings obtained
   - `Qwen4` plugin extension for the pack pipeline (source-tensor name mapping + per-layer format policy; the packer is currently driven by an explicit plan file)
-  - One-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity harness
+  - One-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity harness (the CPU-side
+    *integer schedule* parity is now executable and passing — see section 2 — but the float one-layer
+    cosine gate still needs `hexagon-sim` and real Qwen4 weights)
   - WikiText-2 perplexity `< 5.25` measurement
   - Parsing a real `llama.cpp` `imatrix` artifact: both layouts are implemented exactly as `tools/imatrix/imatrix.cpp` writes and reads them (source read on `dgx-spark` at `/home/th0rgal/llama.cpp/tools/imatrix/imatrix.cpp`), and real GGUF artifacts exist at `/home/th0rgal/scribe-models/imatrix/*.gguf` (Qwen3-ASR, Voxtral), but no Qwen4 importance matrix is reachable and this build has parsed only synthetic legacy/GGUF files
   - Production calibration of the `HQ2_HAD` + `HQ_PAGE` quantizer on real weights (only synthetic artifacts have been packed)

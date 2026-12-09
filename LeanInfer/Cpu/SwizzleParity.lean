@@ -1,0 +1,122 @@
+import LeanInfer.Pack.SwizzleMath
+import LeanInfer.Cpu.TileRef
+
+/-!
+# `LeanInfer.Cpu.SwizzleParity` — executable CPU check of the HMX `4 x 32x32` crouton schedule
+
+`LeanInfer.Proofs.SwizzleProofs` proves `LeanInfer.Spec.TileSwizzleEquiv` (`hmxFourSubtileRowDot =
+superTileRowDot` for every row `r : Fin 64`) in the pure integer model of
+`LeanInfer.Pack.SwizzleMath`. This module is the *executable* counterpart on the CPU reference:
+
+* schedule parity over several `(colTiles, rowTile)` shapes and over a full
+  `[64 * rowTiles, 64 * colTiles]` GEMV, for **all 64 rows** of every row tile;
+* the same parity on codes **decoded from real packed `HQ4` bit-plane bytes**, so the check is tied
+  to the on-disk / VTCM layout and not only to synthetic functions;
+* a **negative control** (vertical sub-tile half swapped) that must *not* match the row-major
+  reference, so the parity check cannot pass vacuously.
+
+Scope: this is exact integer schedule parity on the CPU reference. It is **not** the deferred Wave 2
+one-layer `hexagon-sim` / CPU / BF16 cosine gate (`>= 0.9995`), which needs real Qwen4 weights and a
+Hexagon simulator.
+-/
+
+namespace LeanInfer.Cpu
+
+open LeanInfer.Pack (multiSuperTileGemvHmx multiSuperTileGemvRef superTileRowDot
+  hmxFourSubtileRowDot hmxSubtile32x32CroutonRow)
+
+/-- Deterministic splitmix-style 64-bit mix, so every check below is bit-reproducible. -/
+private def mix64 (seed i : UInt64) : UInt64 :=
+  let z : UInt64 := seed + i * 0x9E3779B97F4A7C15
+  let z : UInt64 := (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9
+  let z : UInt64 := (z ^^^ (z >>> 27)) * 0x94D049BB133111EB
+  z ^^^ (z >>> 31)
+
+/-- Reproducible integer in the inclusive range `[lo, hi]`. -/
+private def intNoise (seed : UInt64) (i : Nat) (lo hi : Int) : Int :=
+  lo + Int.ofNat ((mix64 seed (UInt64.ofNat i)).toNat % (hi - lo + 1).toNat)
+
+/-- `HQ4`-range signed levels (`[-8, 7]`) for `colTiles` column super-tiles of row tile `rb`. -/
+private def levelFn (colTiles rb : Nat) (seed : UInt64) : Nat → Fin colTiles → Fin 64 → Fin 64 → Int :=
+  fun _ cg r c => intNoise seed (rb * 65536 + cg.val * 4096 + r.val * 64 + c.val) (-8) 7
+
+/-- Positive integer row scales in `[1, 16]`. -/
+private def scaleFn (colTiles rb : Nat) (seed : UInt64) : Nat → Fin colTiles → Fin 64 → Int :=
+  fun _ cg r => intNoise (seed + 1) (rb * 65536 + cg.val * 4096 + r.val) 1 16
+
+/-- Signed integer activations in `[-8, 7]`. -/
+private def xFn (colTiles : Nat) (seed : UInt64) : Fin colTiles → Fin 64 → Int :=
+  fun cg c => intNoise (seed + 2) (cg.val * 64 + c.val) (-8) 7
+
+/-- Deliberately wrong HMX schedule: the vertical sub-tile half is swapped (`qr -> 1 - qr`), so the
+    accumulation reads the wrong `32` rows of the super-tile. Must disagree with the reference. -/
+private def brokenFourSubtileRowDot (level : Fin 64 → Fin 64 → Int) (scale : Fin 64 → Int)
+    (x : Fin 64 → Int) (r : Fin 64) : Int :=
+  let qr : Fin 2 := if r.val / 32 = 0 then ⟨1, by decide⟩ else ⟨0, by decide⟩
+  let lr : Fin 32 := ⟨r.val % 32, Nat.mod_lt _ (by decide)⟩
+  let left32 := hmxSubtile32x32CroutonRow level x qr ⟨0, by decide⟩ lr
+  let right32 := hmxSubtile32x32CroutonRow level x qr ⟨1, by decide⟩ lr
+  scale r * left32 + scale r * right32
+
+private def checkP (name : String) (ok : Bool) (detail : String := "") : IO Bool := do
+  IO.println s!"[linfer-cpu-test] {if ok then "ok  " else "FAIL"} {name}{if detail.isEmpty then "" else " — " ++ detail}"
+  return ok
+
+/-- Number of rows whose HMX-scheduled result differs from the row-major reference, plus `max|Δ|`. -/
+private def rowStats (pairs : Array (Int × Int)) : Nat × Nat :=
+  (pairs.foldl (fun acc (a, b) => if a != b then acc + 1 else acc) 0,
+   pairs.foldl (fun acc (a, b) => max acc (Int.natAbs (a - b))) 0)
+
+/-- Executable CPU counterpart of `LeanInfer.Spec.TileSwizzleEquiv`. -/
+def testSwizzleScheduleParity : IO Bool := do
+  let mut ok := true
+  -- (1) schedule parity over several shapes, every one of the 64 rows of the row tile
+  let cases : List (Nat × Nat × UInt64) := [(1, 0, 101), (2, 0, 102), (2, 1, 103), (3, 2, 104), (4, 1, 105)]
+  for (colTiles, rb, seed) in cases do
+    let level := levelFn colTiles rb seed
+    let scale := scaleFn colTiles rb seed
+    let x := xFn colTiles seed
+    let pairs := Array.ofFn (n := 64) fun (r : Fin 64) =>
+      (multiSuperTileGemvHmx colTiles level scale x rb r, multiSuperTileGemvRef colTiles level scale x rb r)
+    let (mismatches, maxDiff) := rowStats pairs
+    ok := (← checkP s!"HMX 4x32x32 crouton schedule == row-major reference (colTiles={colTiles}, rowTile={rb})"
+      (mismatches == 0) s!"{mismatches}/64 rows differ, max|Δ|={maxDiff}") && ok
+  -- (2) full `[64 * rowTiles, 64 * colTiles]` GEMV parity: 2 row tiles x 3 column tiles = 128 outputs
+  let colTiles := 3
+  let level := levelFn colTiles 0 111
+  let scale := scaleFn colTiles 0 111
+  let x := xFn colTiles 111
+  let mut fullPairs : Array (Int × Int) := #[]
+  for rb in [0:2] do
+    fullPairs := fullPairs ++ Array.ofFn (n := 64) fun (r : Fin 64) =>
+      (multiSuperTileGemvHmx colTiles level scale x rb r, multiSuperTileGemvRef colTiles level scale x rb r)
+  let (fullMismatch, fullMaxDiff) := rowStats fullPairs
+  ok := (← checkP "HMX schedule == reference for a full 128x192 GEMV (2 row tiles x 3 column tiles)"
+    (fullMismatch == 0) s!"{fullMismatch}/{fullPairs.size} outputs differ, max|Δ|={fullMaxDiff}") && ok
+  -- (3) same parity on codes decoded from real packed `HQ4` bit-plane bytes
+  let w := gaussians 4242 (64 * 64)
+  match quantizeTile? .hq4 w 64 64 with
+  | none => ok := (← checkP "swizzle parity: quantize HQ4 64x64" false) && ok
+  | some t =>
+    let codes := t.unpackCodes
+    let lvl : Fin 64 → Fin 64 → Int := fun r c => Int.ofNat (codes[r.val * 64 + c.val]!) - 8
+    let scl : Fin 64 → Int := fun r => intNoise 77 r.val 1 16
+    let xv : Fin 64 → Int := fun c => intNoise 78 c.val (-8) 7
+    let cmin := codes.foldl (fun acc c => min acc c) 15
+    let cmax := codes.foldl (fun acc c => max acc c) 0
+    ok := (← checkP "decoded HQ4 codes span the signed grid (non-vacuous input)"
+      (cmax > 8 && cmin < 8) s!"codes in [{cmin}, {cmax}]") && ok
+    let pairs := Array.ofFn (n := 64) fun (r : Fin 64) =>
+      (hmxFourSubtileRowDot lvl scl xv r, superTileRowDot lvl scl xv r)
+    let (mismatches, maxDiff) := rowStats pairs
+    ok := (← checkP "HMX schedule == reference on codes decoded from packed HQ4 bytes"
+      (mismatches == 0) s!"{mismatches}/64 rows differ, max|Δ|={maxDiff}") && ok
+    -- (4) negative control: the swapped-half schedule must NOT match the reference
+    let broken := Array.ofFn (n := 64) fun (r : Fin 64) =>
+      (brokenFourSubtileRowDot lvl scl xv r, superTileRowDot lvl scl xv r)
+    let (brokenMismatch, _) := rowStats broken
+    ok := (← checkP "negative control: swapped vertical sub-tile half must NOT match the reference"
+      (brokenMismatch >= 32) s!"{brokenMismatch}/64 rows differ (parity check has teeth)") && ok
+  return ok
+
+end LeanInfer.Cpu
