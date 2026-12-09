@@ -77,7 +77,19 @@ private def buildSafetensorsFile
   out := out ++ data
   return out
 
-private def buildImatrixFile (entries : Array (String × Nat × Array Float)) : ByteArray := Id.run do
+private def pushU64 (b : ByteArray) (v : UInt64) : ByteArray := Id.run do
+  let mut out := b
+  for i in [0:8] do
+    out := out.push (UInt8.ofNat ((v.toNat >>> (8 * i)) % 256))
+  return out
+
+private def pushStr (b : ByteArray) (s : String) : ByteArray :=
+  pushU64 b (UInt64.ofNat s.toUTF8.size) ++ s.toUTF8
+
+/-- Build a legacy `llama.cpp` importance-matrix file, including the trailing `n_calls` +
+    dataset-path record. -/
+private def buildImatrixLegacyFile
+    (entries : Array (String × Nat × Array Float)) (dataset : String) : ByteArray := Id.run do
   let mut out := pushU32 ByteArray.empty (UInt32.ofNat entries.size)
   for (name, ncall, vals) in entries do
     let nb := name.toUTF8
@@ -87,7 +99,69 @@ private def buildImatrixFile (entries : Array (String × Nat × Array Float)) : 
     out := pushU32 out (UInt32.ofNat vals.size)
     for v in vals do
       out := pushU32 out (f32Bits v)
+  out := pushU32 out (UInt32.ofNat entries.size)
+  let db := dataset.toUTF8
+  out := pushU32 out (UInt32.ofNat db.size)
+  out := out ++ db
   return out
+
+/-- Build a GGUF importance-matrix file (`general.type`, `imatrix.chunk_count`,
+    `imatrix.datasets`, and one `<name>.in_sum2` / `<name>.counts` F32 tensor pair per entry).
+    `withCounts = false` omits the `.counts` tensors to exercise the fail-closed path. -/
+private def buildImatrixGgufFile
+    (entries : Array (String × Array (Array Float) × Array Float))
+    (typeStr : String := "imatrix") (version : Nat := 3) (withCounts : Bool := true) : ByteArray :=
+  Id.run do
+    let mut kv : ByteArray := ByteArray.empty
+    kv := pushStr kv "general.type"
+    kv := pushU32 kv 8
+    kv := pushStr kv typeStr
+    kv := pushStr kv "imatrix.chunk_count"
+    kv := pushU32 kv 4
+    kv := pushU32 kv 3
+    kv := pushStr kv "imatrix.datasets"
+    kv := pushU32 kv 9
+    kv := pushU32 kv 8
+    kv := pushU64 kv 2
+    kv := pushStr kv "dataset-a"
+    kv := pushStr kv "dataset-b"
+    let mut infos : ByteArray := ByteArray.empty
+    let mut data : ByteArray := ByteArray.empty
+    for (name, blocks, counts) in entries do
+      let nmat := blocks.size
+      let cols := if nmat == 0 then 0 else blocks[0]!.size
+      let sumOff := data.size
+      infos := pushStr infos (name ++ ".in_sum2")
+      infos := pushU32 infos 2
+      infos := pushU64 infos (UInt64.ofNat cols)
+      infos := pushU64 infos (UInt64.ofNat nmat)
+      infos := pushU32 infos 0
+      infos := pushU64 infos (UInt64.ofNat sumOff)
+      for blk in blocks do
+        for v in blk do
+          data := pushU32 data (f32Bits v)
+      if withCounts then
+        let cntOff := data.size
+        infos := pushStr infos (name ++ ".counts")
+        infos := pushU32 infos 2
+        infos := pushU64 infos 1
+        infos := pushU64 infos (UInt64.ofNat nmat)
+        infos := pushU32 infos 0
+        infos := pushU64 infos (UInt64.ofNat cntOff)
+        for c in counts do
+          data := pushU32 data (f32Bits c)
+    let tensorCount := if withCounts then entries.size * 2 else entries.size
+    let mut out : ByteArray := ByteArray.empty
+    out := pushU32 out 0x46554747
+    out := pushU32 out (UInt32.ofNat version)
+    out := pushU64 out (UInt64.ofNat tensorCount)
+    out := pushU64 out 3
+    out := out ++ kv ++ infos
+    let pad := (32 - out.size % 32) % 32
+    for _ in [0:pad] do
+      out := out.push 0
+    out := out ++ data
+    return out
 
 /-! ## Reader self-tests -/
 
@@ -152,21 +226,72 @@ private def testSafetensors : IO Bool := do
 
 private def testImatrix : IO Bool := do
   let vals := gaussians 21 64
-  let buf := buildImatrixFile #[("blk.0.attn_q", 7, vals)]
+  let vals2 := gaussians 22 64
   let mut ok := true
-  match parseImatrix buf with
-  | .error e => ok := (← check "imatrix parses" false e) && ok
+  -- legacy `.dat` layout: values are stored as (sum2 / count) × ncall and followed by a trailer
+  let legacy :=
+    buildImatrixLegacyFile #[("blk.0.attn_q", 7, vals.map (fun v => v * 7.0))] "dataset-a"
+  match parseImatrix legacy with
+  | .error e => ok := (← check "legacy imatrix parses" false e) && ok
   | .ok entries =>
     match entries[0]? with
-    | none => ok := (← check "imatrix entry present" false) && ok
+    | none => ok := (← check "legacy imatrix entry present" false) && ok
     | some e =>
-      ok := (← check "imatrix round-trips"
-        (entries.size == 1 && e.name == "blk.0.attn_q" && e.ncall == 7 &&
-         maxAbsDiff e.values vals < 1.0e-6) s!"Δ∞={maxAbsDiff e.values vals}") && ok
-  ok := (← check "imatrix rejects trailing bytes"
-    (match parseImatrix (buf.push 0) with | .error _ => true | .ok _ => false)) && ok
-  ok := (← check "imatrix rejects truncation"
-    (match parseImatrix (buf.extract 0 (buf.size - 4)) with | .error _ => true | .ok _ => false)) && ok
+      ok := (← check "legacy imatrix normalizes by ncall"
+        (entries.size == 1 && e.name == "blk.0.attn_q" && e.ncall == 7 && e.blocks.size == 1 &&
+         e.blocks[0]!.size == 64 && maxAbsDiff e.blocks[0]! vals < 1.0e-5)
+        s!"Δ∞={maxAbsDiff e.blocks[0]! vals}") && ok
+  ok := (← check "legacy imatrix rejects trailing bytes"
+    (match parseImatrix (legacy.push 0) with | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "legacy imatrix rejects truncation"
+    (match parseImatrix (legacy.extract 0 (legacy.size - 4)) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "legacy imatrix maps ncall = 0 to uniform weights"
+    (match parseImatrix (buildImatrixLegacyFile #[("blk.0.attn_q", 0, vals)] "dataset-a") with
+     | .error _ => false
+     | .ok es => match es[0]? with
+       | some e => e.blocks.size == 1 && e.blocks[0]!.size == 64 && e.blocks[0]!.all (fun v => v == 1.0)
+       | none => false)) && ok
+  -- GGUF layout (the current `llama.cpp` default)
+  let gguf := buildImatrixGgufFile
+    #[("blk.0.attn_q", #[vals.map (fun v => v * 5.0)], #[5.0]),
+      ("blk.0.ffn_gate_exps",
+        #[vals.map (fun v => v * 2.0), vals2.map (fun v => v * 4.0)], #[2.0, 4.0])]
+  match parseImatrix gguf with
+  | .error e => ok := (← check "gguf imatrix parses" false e) && ok
+  | .ok entries =>
+    match entries.find? (fun e => e.name == "blk.0.attn_q"),
+          entries.find? (fun e => e.name == "blk.0.ffn_gate_exps") with
+    | some d, some m =>
+      ok := (← check "gguf imatrix normalizes in_sum2 by counts"
+        (d.blocks.size == 1 && d.blocks[0]!.size == 64 && d.ncall == 3 &&
+         maxAbsDiff d.blocks[0]! vals < 1.0e-5)
+        s!"Δ∞={maxAbsDiff d.blocks[0]! vals}") && ok
+      ok := (← check "gguf imatrix splits merged MoE blocks"
+        (m.blocks.size == 2 && maxAbsDiff m.blocks[0]! vals < 1.0e-5 &&
+         maxAbsDiff m.blocks[1]! vals2 < 1.0e-5)
+        s!"Δ∞₀={maxAbsDiff m.blocks[0]! vals} Δ∞₁={maxAbsDiff m.blocks[1]! vals2}") && ok
+    | _, _ => ok := (← check "gguf imatrix entries present" false) && ok
+  ok := (← check "gguf imatrix rejects truncation"
+    (match parseImatrix (gguf.extract 0 (gguf.size - 4)) with | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects a missing .counts tensor"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])] (withCounts := false)) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects a non-imatrix general.type"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])] (typeStr := "model")) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects an unsupported version"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])] (version := 1)) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix maps zero counts to uniform weights"
+    (match parseImatrix (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[0.0])]) with
+     | .error _ => false
+     | .ok es => match es[0]? with
+       | some e => e.blocks.size == 1 && e.blocks[0]!.size == 64 && e.blocks[0]!.all (fun v => v == 1.0)
+       | none => false)) && ok
   return ok
 
 /-! ## Quantizer self-tests -/
@@ -392,15 +517,27 @@ private def runPack (planPath modelPath imatrixPath outPath : String) : IO UInt3
         match es.find? (fun x => x.name == pe.src) with
         | none => pure (Array.replicate w.size 1.0)
         | some im =>
-          if im.values.size != e.cols then
+          let blk ←
+            match pe.expert with
+            | none =>
+              if im.blocks.size == 1 then pure im.blocks[0]!
+              else throw (IO.userError
+                s!"linfer-pack: importance-matrix entry `{pe.src}` carries {im.blocks.size} expert \
+blocks; add `\"expert\": <index>` to its plan entry")
+            | some k =>
+              if k < im.blocks.size then pure im.blocks[k]!
+              else throw (IO.userError
+                s!"linfer-pack: importance-matrix entry `{pe.src}` has {im.blocks.size} blocks but the \
+plan selects expert {k}")
+          if blk.size != e.cols then
             throw (IO.userError
-              s!"linfer-pack: importance-matrix entry `{pe.src}` has {im.values.size} values, expected {e.cols}")
+              s!"linfer-pack: importance-matrix entry `{pe.src}` has {blk.size} values, expected {e.cols}")
           else
             pure (Id.run do
               let mut out := Array.mkEmpty w.size
               for _ in [0:e.rows] do
                 for c in [0:e.cols] do
-                  out := out.push im.values[c]!
+                  out := out.push blk[c]!
               return out)
     match e.fmt with
     | .bf16 =>
@@ -515,7 +652,7 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
       let want := pe.rows * pe.cols * (if pe.fmt == .bf16 then 2 else 4)
       if payload.size != want then
         throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
-      IO.println s!"[linfer-pack] {pe.name}: lossless {repr pe.fmt} payload, {payload.size} B"
+      IO.println s!"[linfer-pack] {pe.name}: lossless {quantFormatName pe.fmt} payload, {payload.size} B"
     | .hqPage4K =>
       if payload.size != HqPage.pageBytes then
         throw (IO.userError s!"linfer-pack: `{pe.name}` page is {payload.size} B, expected {HqPage.pageBytes} B")
@@ -529,7 +666,7 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
       let cos := cosineSim deq src
       if cos < worst then worst := cos
       if cos < minCos then allOk := false
-      IO.println s!"[linfer-pack] {pe.name}: {repr pe.fmt} rows={pe.rows} cols={pe.cols} cos={cos}"
+      IO.println s!"[linfer-pack] {pe.name}: {quantFormatName pe.fmt} rows={pe.rows} cols={pe.cols} cos={cos}"
     | _ =>
       let tf ←
         match tileFmtOfQuantFormat? pe.fmt with

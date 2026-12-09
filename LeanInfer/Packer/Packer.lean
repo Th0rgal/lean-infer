@@ -342,6 +342,9 @@ structure PackPlanEntry where
   hadBlock : Nat
   rows     : Nat
   cols     : Nat
+  /-- Index of the importance-matrix block to use for merged 3-D (MoE) source tensors, whose GGUF
+      `imatrix` entry carries one block per expert. `none` requires a single-block entry. -/
+  expert   : Option Nat := none
   deriving Repr, Inhabited
 
 /-- Canonical `QuantFormat` names accepted in pack plans. -/
@@ -354,6 +357,16 @@ def quantFormatOfName? : String → Option QuantFormat
   | "bf16"     => some .bf16
   | "f32"      => some .f32
   | _          => none
+
+/-- Canonical pack-plan name of a `QuantFormat` (inverse of `quantFormatOfName?`). -/
+def quantFormatName : QuantFormat → String
+  | .hq2Had   => "hq2Had"
+  | .hq3Had   => "hq3Had"
+  | .hq4Tile  => "hq4Tile"
+  | .hq8Tile  => "hq8Tile"
+  | .hqPage4K => "hqPage4K"
+  | .bf16     => "bf16"
+  | .f32      => "f32"
 
 private def planField? (v : JVal) (k : String) : Except String JVal :=
   match JVal.field? v k with
@@ -395,10 +408,17 @@ def parsePackPlan (s : String) : Except String (Array PackPlanEntry) := do
       match ((JVal.field? v "hadBlock").bind JVal.natOf?) with
       | some n => n
       | none => 0
+    let expert ←
+      match (JVal.field? v "expert") with
+      | none => .ok (none : Option Nat)
+      | some jv =>
+        match JVal.natOf? jv with
+        | some k => .ok (some k)
+        | none => .error s!"pack plan: tensor `{name}` has a non-integer `expert`"
     if isHadamardRotatedQuant fmt && hadBlock == 0 then
       .error s!"pack plan: rotated fmt `{fmtName}` for `{name}` requires an explicit `hadBlock`"
     .ok { src := src, name := name, layerIdx := layerIdx, fmt := fmt, hadBlock := hadBlock,
-          rows := rows, cols := cols }
+          rows := rows, cols := cols, expert := expert }
   if !nodupStringBool (entries.toList.map (·.name)) then
     .error "pack plan: duplicate tensor names"
   if !nodupStringBool (entries.toList.map (·.src)) then

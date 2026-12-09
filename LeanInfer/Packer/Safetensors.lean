@@ -15,18 +15,30 @@ Offline packer input plumbing for Wave 2 (`BF16 + Hessian → .linfer`):
   `dtype` / `shape` / `data_offsets`, `shape × dtype` byte-span equality, payload containment, and
   pairwise payload disjointness.
 * `readSafetensorFloats?` — row-major decode of one tensor into `Float`s (`BF16`, `F16`, `F32`, `F64`).
-* `parseImatrix` — llama.cpp-style importance-matrix reader.
+* `parseImatrix` — importance-matrix reader covering **both** `llama.cpp` layouts (legacy `.dat`
+  including its trailer, and the current GGUF `--output-format gguf` default).
 
-## Epistemic status of the importance-matrix layout
+## Importance-matrix layouts (validated against `llama.cpp` `tools/imatrix/imatrix.cpp`)
 
-The importance-matrix binary layout implemented here is
-`u32 nEntries; nEntries × { u32 nameLen; nameLen B UTF-8 name; u32 ncall; u32 nval; nval × f32 LE }`
-with exact-consumption validation (any trailing byte is rejected). This matches the `llama.cpp`
-`imatrix` convention as recorded in `SPEC_CARDS/WAVE2_PACK_AND_SWIZZLE.md`; it has **not** yet been
-validated against a real file because no Hessian artifact is currently reachable from this mission
-(`dgx-spark` inventory found none). `parseImatrix` therefore reports the precise offset and observed
-length on every rejection so the assumption can be reconciled against a real artifact without
-guessing.
+`llama.cpp` writes two importance-matrix layouts, and both are implemented here:
+
+* **legacy `.dat`** — `u32 nEntries; nEntries × { u32 nameLen; nameLen B UTF-8 name; u32 ncall;
+  u32 nval; nval × f32 LE }`, then a **trailer** `u32 nCalls; u32 datasetLen; datasetLen B UTF-8
+  dataset path`. Stored values are already scaled as `(sum2 / count) × ncall`, so the per-column
+  mean squared activation recovered here is `stored / ncall`. Exact consumption is enforced: any
+  byte left over after the trailer is rejected.
+* **GGUF** (current default) — a real GGUF container carrying `general.type = "imatrix"`,
+  `imatrix.datasets`, `imatrix.chunk_count` (u32) and `imatrix.chunk_size` (u32), with two F32
+  tensors per weight: `<name>.in_sum2` of dims `[cols, nmat]` and `<name>.counts` of dims
+  `[1, nmat]`. The importance vector of matrix `m` is `in_sum2[m, ·] / counts[m]`.
+
+`nmat > 1` occurs for merged 3-D (MoE) tensors, where one GGUF entry carries one block per expert;
+entries therefore expose `blocks : Array (Array Float)` and `PackPlanEntry.expert` selects a block.
+A block whose call count is zero (never activated) is reported as uniform weights, which is exactly
+what the CLI already does for a missing entry; every structural problem still fails closed with the
+observed offset. Real GGUF imatrix artifacts exist on `dgx-spark`
+(`/home/th0rgal/scribe-models/imatrix/*.gguf`, Qwen3-ASR and Voxtral); no Qwen4 imatrix is reachable,
+so the Qwen4 path is still exercised only by synthetic files.
 -/
 
 namespace LeanInfer.Packer
@@ -378,24 +390,269 @@ def readSafetensorFloats? (buf : ByteArray) (dataStart : Nat) (t : SafetensorInf
     | none => return none
   return some out
 
-/-! ## Importance-matrix (`imatrix`) reader -/
+/-! ## Importance-matrix (`imatrix`) readers -/
 
-/-- One importance-matrix entry: per-column accumulated `xᵀx` statistics for a named tensor. -/
+/-- One importance-matrix entry: per-column mean squared activation statistics for a named tensor.
+    `blocks` holds one vector per matrix: a single block for dense tensors, one per expert for
+    merged 3-D MoE tensors (`nmat > 1` in the GGUF layout). -/
 structure ImatrixEntry where
   name   : String
   ncall  : Nat
-  values : Array Float
+  blocks : Array (Array Float)
   deriving Repr, Inhabited
 
 /-- Maximum accepted importance-matrix tensor-name length. -/
 def imatrixMaxNameBytes : Nat := 1024
 
-/-- Parse an importance-matrix file, failing closed on truncation, malformed names, or any trailing
-    byte (so a layout mismatch surfaces immediately instead of being silently tolerated). -/
-def parseImatrix (buf : ByteArray) : Except String (Array ImatrixEntry) := Id.run do
+/-! ### GGUF container (minimal, importance-matrix scoped) -/
+
+/-- `"GGUF"` read as a little-endian `u32`. -/
+def ggufMagic : UInt32 := 0x46554747
+
+/-- `GGML_TYPE_F32`. -/
+def ggufF32Type : Nat := 0
+
+/-- Default GGUF data-section alignment (`general.alignment` overrides it). -/
+def ggufDefaultAlignment : Nat := 32
+
+def ggufMaxTensors : Nat := 1048576
+def ggufMaxKvs : Nat := 65536
+def ggufMaxDims : Nat := 8
+def ggufMaxArrayElems : Nat := 16777216
+def ggufMaxStringBytes : Nat := 1048576
+def ggufMaxValueDepth : Nat := 64
+
+/-- One GGUF metadata entry: key, value-type tag, and the offset of the value payload. -/
+structure GgufKv where
+  key : String
+  ty  : Nat
+  off : Nat
+  deriving Repr, Inhabited
+
+/-- One GGUF tensor-info record (`offset` is relative to the data section). -/
+structure GgufTensorInfo where
+  name   : String
+  dims   : Array Nat
+  ty     : Nat
+  offset : Nat
+  deriving Repr, Inhabited
+
+/-- A parsed GGUF header: metadata, tensor infos, and the absolute offset of the data section. -/
+structure GgufHeader where
+  version   : Nat
+  kvs       : Array GgufKv
+  tensors   : Array GgufTensorInfo
+  dataStart : Nat
+  deriving Repr, Inhabited
+
+/-- `true` when `buf` starts with the GGUF magic. -/
+def looksLikeGguf (buf : ByteArray) : Bool :=
+  buf.size ≥ 4 && readU32LE buf 0 == ggufMagic
+
+/-- `s` ends with `suffix` (dependency-free, so it does not rely on a `String.endsWith` API). -/
+def endsWithStr (s suffix : String) : Bool :=
+  s.length ≥ suffix.length &&
+    String.ofList (s.toList.drop (s.length - suffix.length)) == suffix
+
+/-- Drop `suffix` from `s` when present. -/
+def stripSuffix? (s suffix : String) : Option String :=
+  if endsWithStr s suffix then
+    some (String.ofList (s.toList.take (s.length - suffix.length)))
+  else
+    none
+
+private def ggufNeed (buf : ByteArray) (off n : Nat) (what : String) : Except String Unit :=
+  if off + n > buf.size then
+    .error s!"gguf: truncated {what} at offset {off} (need {n} B, file is {buf.size} B)"
+  else
+    .ok ()
+
+/-- Read a GGUF string (`u64` length + UTF-8 body) at `off`, returning it with the next offset. -/
+private def ggufStringAt? (buf : ByteArray) (off : Nat) : Except String (String × Nat) :=
+  ggufNeed buf off 8 "string length" >>= fun _ =>
+  let len := (readU64LE buf off).toNat
+  if len > ggufMaxStringBytes then
+    .error s!"gguf: implausible string length {len} at offset {off}"
+  else
+    ggufNeed buf (off + 8) len "string body" >>= fun _ =>
+    match String.fromUTF8? (buf.extract (off + 8) (off + 8 + len)) with
+    | some s => .ok (s, off + 8 + len)
+    | none => .error s!"gguf: string at offset {off} is not valid UTF-8"
+
+/-- Read a `u32` at `off`. -/
+private def ggufU32At? (buf : ByteArray) (off : Nat) (what : String) : Except String Nat :=
+  ggufNeed buf off 4 what >>= fun _ => .ok (readU32LE buf off).toNat
+
+/-- Byte width of a fixed-size GGUF scalar value type; `none` for variable-size types. -/
+private def ggufScalarBytes? (ty : Nat) : Option Nat :=
+  if ty == 0 || ty == 1 || ty == 7 then some 1
+  else if ty == 2 || ty == 3 then some 2
+  else if ty == 4 || ty == 5 || ty == 6 then some 4
+  else if ty == 10 || ty == 11 || ty == 12 then some 8
+  else none
+
+/-- Skip one GGUF value of type `ty` at `off`, returning the offset just past it. The `Nat` argument
+    is fuel bounding the array nesting depth (GGUF metadata nests at most a couple of levels). -/
+private def ggufSkipValue (buf : ByteArray) (off : Nat) (ty : Nat) : Nat → Except String Nat
+  | 0 =>
+    .error s!"gguf: value nesting at offset {off} exceeds the {ggufMaxValueDepth}-level cap"
+  | fuel + 1 =>
+    if ty == 8 then
+      ggufStringAt? buf off >>= fun (_, next) => .ok next
+    else if ty == 9 then
+      ggufNeed buf off 12 "array header" >>= fun _ =>
+      let elemTy := (readU32LE buf off).toNat
+      let count := (readU64LE buf (off + 4)).toNat
+      if count > ggufMaxArrayElems then
+        .error s!"gguf: array of {count} elements at offset {off} exceeds the {ggufMaxArrayElems} cap"
+      else
+        List.foldlM (fun cur _ => ggufSkipValue buf cur elemTy fuel) (off + 12) (List.range count)
+    else
+      match ggufScalarBytes? ty with
+      | some w => ggufNeed buf off w "scalar value" >>= fun _ => .ok (off + w)
+      | none => .error s!"gguf: unknown value type {ty} at offset {off}"
+
+/-- Parse a GGUF v2/v3 header and locate the data section. Fails closed on unknown versions, unknown
+    value types, implausible counts, malformed strings, and a data section beyond the file. -/
+def parseGgufHeader? (buf : ByteArray) : Except String GgufHeader :=
+  if buf.size < 24 then
+    .error s!"gguf: file of {buf.size} B is shorter than the 24-byte header"
+  else if readU32LE buf 0 != ggufMagic then
+    .error "gguf: bad magic (expected \"GGUF\")"
+  else
+    let version := (readU32LE buf 4).toNat
+    let tensorCount := (readU64LE buf 8).toNat
+    let kvCount := (readU64LE buf 16).toNat
+    if version != 2 && version != 3 then
+      .error s!"gguf: unsupported version {version} (expected 2 or 3)"
+    else if tensorCount > ggufMaxTensors then
+      .error s!"gguf: tensor count {tensorCount} exceeds the {ggufMaxTensors} cap"
+    else if kvCount > ggufMaxKvs then
+      .error s!"gguf: kv count {kvCount} exceeds the {ggufMaxKvs} cap"
+    else
+      List.foldlM (fun (acc : Array GgufKv × Nat) _ =>
+          ggufStringAt? buf acc.2 >>= fun (key, next) =>
+          ggufU32At? buf next "kv value type" >>= fun ty =>
+          ggufSkipValue buf (next + 4) ty ggufMaxValueDepth >>= fun after =>
+          .ok (acc.1.push { key := key, ty := ty, off := next + 4 }, after))
+        (#[], 24) (List.range kvCount) >>= fun (kvArr, offAfterKvs) =>
+      List.foldlM (fun (acc : Array GgufTensorInfo × Nat) _ =>
+          ggufStringAt? buf acc.2 >>= fun (name, next) =>
+          ggufU32At? buf next s!"tensor `{name}` n_dims" >>= fun nd =>
+          if nd == 0 || nd > ggufMaxDims then
+            .error s!"gguf: tensor `{name}` has {nd} dims (1..{ggufMaxDims} expected)"
+          else
+            let dimsOff := next + 4
+            ggufNeed buf dimsOff (nd * 8) s!"tensor `{name}` dims" >>= fun _ =>
+            let tyOff := dimsOff + nd * 8
+            ggufNeed buf tyOff 12 s!"tensor `{name}` type/offset" >>= fun _ =>
+            .ok (acc.1.push
+              { name := name
+                dims := Array.ofFn (n := nd) fun i => (readU64LE buf (dimsOff + i.val * 8)).toNat
+                ty := (readU32LE buf tyOff).toNat
+                offset := (readU64LE buf (tyOff + 4)).toNat }, tyOff + 12))
+        (#[], offAfterKvs) (List.range tensorCount) >>= fun (tensors, offAfterTensors) =>
+      (match kvArr.find? (fun k => k.key == "general.alignment") with
+        | some k =>
+          if k.ty != 4 then .error "gguf: `general.alignment` is not a u32"
+          else .ok (readU32LE buf k.off).toNat
+        | none => .ok ggufDefaultAlignment) >>= fun align =>
+      if align == 0 || align > 4096 || (align &&& (align - 1)) != 0 then
+        .error s!"gguf: invalid data alignment {align}"
+      else
+        let dataStart := (offAfterTensors + align - 1) / align * align
+        if dataStart > buf.size then
+          .error s!"gguf: data section at {dataStart} B is beyond the {buf.size}-byte file"
+        else
+          .ok { version := version, kvs := kvArr, tensors := tensors, dataStart := dataStart }
+
+/-- Parse a GGUF importance-matrix file (`--output-format gguf`, the `llama.cpp` default).
+    Returns one entry per `<name>.in_sum2` tensor, with the importance vectors normalized by the
+    matching `<name>.counts` block and split into one block per matrix (`nmat`). -/
+def parseImatrixGguf (buf : ByteArray) : Except String (Array ImatrixEntry) :=
+  parseGgufHeader? buf >>= fun hdr =>
+  (match hdr.kvs.find? (fun k => k.key == "general.type") with
+    | some k =>
+      if k.ty != 8 then .error "gguf imatrix: `general.type` is not a string"
+      else
+        ggufStringAt? buf k.off >>= fun (v, _) =>
+        if v != "imatrix" then .error s!"gguf: `general.type` is `{v}`, expected `imatrix`"
+        else .ok ()
+    | none => .error "gguf imatrix: missing `general.type`") >>= fun _ =>
+  (match hdr.kvs.find? (fun k => k.key == "imatrix.chunk_count") with
+    | some k =>
+      if k.ty != 4 then .error "gguf imatrix: `imatrix.chunk_count` is not a u32"
+      else .ok (readU32LE buf k.off).toNat
+    | none => .error "gguf imatrix: missing `imatrix.chunk_count`") >>= fun chunkCount =>
+  (match hdr.kvs.find? (fun k => k.key == "imatrix.chunk_size") with
+    | some k =>
+      if k.ty != 4 then .error "gguf imatrix: `imatrix.chunk_size` is not a u32"
+      else .ok ()
+    | none => .ok ()) >>= fun _ =>
+  let bases : Array String := Id.run do
+    let mut acc : Array String := #[]
+    for t in hdr.tensors do
+      match stripSuffix? t.name ".in_sum2" with
+      | some b => acc := acc.push b
+      | none => pure ()
+    return acc
+  if bases.isEmpty then
+    .error "gguf imatrix: no `<name>.in_sum2` tensors"
+  else
+    bases.foldlM (init := (#[] : Array ImatrixEntry)) fun (acc : Array ImatrixEntry) base =>
+      let sumName := base ++ ".in_sum2"
+      let cntName := base ++ ".counts"
+      (match hdr.tensors.find? (fun t => t.name == sumName) with
+        | some t => .ok t
+        | none => .error s!"gguf imatrix: tensor `{sumName}` disappeared during parsing") >>= fun sumT =>
+      (match hdr.tensors.find? (fun t => t.name == cntName) with
+        | some t => .ok t
+        | none => .error s!"gguf imatrix: `{sumName}` has no matching `{cntName}`") >>= fun cntT =>
+      if sumT.ty != ggufF32Type then
+        .error s!"gguf imatrix: `{sumName}` has ggml type {sumT.ty}, expected F32 (0)"
+      else if cntT.ty != ggufF32Type then
+        .error s!"gguf imatrix: `{cntName}` has ggml type {cntT.ty}, expected F32 (0)"
+      else if sumT.dims.size != 2 || cntT.dims.size != 2 then
+        .error s!"gguf imatrix: `{base}` tensors must be 2-D (got {sumT.dims} and {cntT.dims})"
+      else
+        let cols := sumT.dims[0]!
+        let nmat := sumT.dims[1]!
+        if cols == 0 || nmat == 0 then
+          .error s!"gguf imatrix: `{sumName}` has empty dims {sumT.dims}"
+        else if cntT.dims[0]! != 1 || cntT.dims[1]! != nmat then
+          .error s!"gguf imatrix: `{cntName}` has dims {cntT.dims}, expected [1, {nmat}]"
+        else
+          let sumAt := hdr.dataStart + sumT.offset
+          let cntAt := hdr.dataStart + cntT.offset
+          if sumAt + cols * nmat * 4 > buf.size then
+            .error s!"gguf imatrix: `{sumName}` payload ends at {sumAt + cols * nmat * 4} B, beyond the {buf.size}-byte file"
+          else if cntAt + nmat * 4 > buf.size then
+            .error s!"gguf imatrix: `{cntName}` payload ends at {cntAt + nmat * 4} B, beyond the {buf.size}-byte file"
+          else
+            ((List.range nmat).foldlM (init := (#[] : Array (Array Float)))
+              fun (blocks : Array (Array Float)) m =>
+                let cnt := f32BitsToFloat (readU32LE buf (cntAt + m * 4))
+                if !(cnt > 0.0) then
+                  -- a matrix that was never activated carries no importance information; uniform
+                  -- weights match the CLI's missing-entry fallback instead of injecting infinities
+                  .ok (blocks.push (Array.replicate cols 1.0))
+                else
+                  .ok (blocks.push (Array.ofFn (n := cols) fun i =>
+                    f32BitsToFloat (readU32LE buf (sumAt + (m * cols + i.val) * 4)) / cnt)))
+              >>= fun (blocks : Array (Array Float)) =>
+            .ok (acc.push { name := base, ncall := chunkCount, blocks := blocks })
+
+/-! ### Legacy `.dat` importance matrix -/
+
+/-- Parse a legacy `llama.cpp` importance-matrix file, including its trailing `n_calls` +
+    dataset-path record, and normalize the stored `(sum2 / count) × ncall` values back to per-column
+    mean squared activations (`stored / ncall`). Exact consumption is enforced. -/
+def parseImatrixLegacy (buf : ByteArray) : Except String (Array ImatrixEntry) := Id.run do
   if buf.size < 4 then
     return .error s!"imatrix: file of {buf.size} B is shorter than the 4-byte entry count"
   let n := (readU32LE buf 0).toNat
+  if n == 0 then
+    return .error "imatrix: entry count is 0"
   let mut off : Nat := 4
   let mut out : Array ImatrixEntry := #[]
   for _ in [0:n] do
@@ -416,14 +673,37 @@ def parseImatrix (buf : ByteArray) : Except String (Array ImatrixEntry) := Id.ru
       let ncall := (readU32LE buf off).toNat
       let nval := (readU32LE buf (off + 4)).toNat
       off := off + 8
+      if nval > 0x7FFFFFFF then
+        return .error s!"imatrix: `{name}` has a negative nval (llama.cpp skipped-tensor marker), which this packer does not accept"
+      if nval == 0 then
+        return .error s!"imatrix: `{name}` has nval = 0"
       if off + nval * 4 > buf.size then
         return .error s!"imatrix: truncated {nval} values for `{name}` at offset {off}"
       let vals : Array Float :=
         Array.ofFn (n := nval) fun i => f32BitsToFloat (readU32LE buf (off + i.val * 4))
       off := off + nval * 4
-      out := out.push { name := name, ncall := ncall, values := vals }
-  if off != buf.size then
-    return .error s!"imatrix: {buf.size - off} trailing byte(s) after {n} entr(ies)"
+      -- stored values are `(sum2 / count) × ncall`; `ncall = 0` means the tensor was never
+      -- activated, so uniform weights carry the same "no information" meaning as a missing entry
+      let meanSq :=
+        if ncall == 0 then Array.replicate nval 1.0
+        else vals.map (fun v => v / Float.ofNat ncall)
+      let entry : ImatrixEntry := { name := name, ncall := ncall, blocks := #[meanSq] }
+      out := out.push entry
+  if off + 8 > buf.size then
+    return .error s!"imatrix: truncated legacy trailer at offset {off} (file is {buf.size} B)"
+  let dsLen := (readU32LE buf (off + 4)).toNat
+  if dsLen > imatrixMaxNameBytes then
+    return .error s!"imatrix: implausible dataset-path length {dsLen} at offset {off + 4}"
+  let trailerEnd := off + 8 + dsLen
+  if trailerEnd > buf.size then
+    return .error s!"imatrix: truncated {dsLen}-byte dataset path at offset {off + 8} (file is {buf.size} B)"
+  if trailerEnd < buf.size then
+    return .error s!"imatrix: {buf.size - trailerEnd} trailing byte(s) after the legacy trailer"
   return .ok out
+
+/-- Parse an importance-matrix file in either `llama.cpp` layout: GGUF when the file starts with the
+    GGUF magic, legacy `.dat` otherwise. -/
+def parseImatrix (buf : ByteArray) : Except String (Array ImatrixEntry) :=
+  if looksLikeGguf buf then parseImatrixGguf buf else parseImatrixLegacy buf
 
 end LeanInfer.Packer
