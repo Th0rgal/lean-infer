@@ -1,0 +1,579 @@
+import LeanInfer.Packer.Packer
+
+/-!
+# `LeanInfer.Packer.PackCli` — `linfer-pack` (Wave 2 offline packer CLI)
+
+```
+linfer-pack selftest
+linfer-pack pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer>
+linfer-pack inspect <file.linfer>
+linfer-pack verify <plan.json> <model.safetensors> <file.linfer> [minCos]
+```
+
+`selftest` is fully synthetic: it builds a `safetensors` buffer and an importance-matrix buffer in
+memory, round-trips both readers, checks the rotated-Hessian closed form against a brute-force
+`R diag(h) R`, checks weighted-vs-unweighted equivalence, then emits a complete `.linfer` container
+through the production path and re-validates it with the frozen decoder
+(`decodeAndValidateLinferDirectory?` + `verifyLinferPayloadsBool`) before dequantizing one tensor and
+scoring its cosine similarity.
+
+`verify` closes the loop on real artifacts: it re-validates an emitted container with the frozen
+decoder, then dequantizes every quantized tensor *straight out of the file* and scores it against the
+source `safetensors` weights, reporting per-tensor cosines and the worst case.
+-/
+
+namespace LeanInfer.Packer
+
+open LeanInfer.IR
+open LeanInfer.Cpu
+open LeanInfer.Pack
+open LeanInfer.Targets
+
+private def check (name : String) (ok : Bool) (detail : String := "") : IO Bool := do
+  IO.println s!"[linfer-pack] {if ok then "ok  " else "FAIL"} {name}{if detail.isEmpty then "" else " — " ++ detail}"
+  return ok
+
+/-! ## Synthetic container builders -/
+
+private def pushU32 (b : ByteArray) (v : UInt32) : ByteArray :=
+  let b := b.push v.toUInt8
+  let b := b.push (v >>> 8).toUInt8
+  let b := b.push (v >>> 16).toUInt8
+  b.push (v >>> 24).toUInt8
+
+private def encodeFloats (dtype : String) (vs : Array Float) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity (vs.size * 4)
+  if dtype == "BF16" then
+    for v in vs do
+      let bits := bf16Bits v
+      b := b.push bits.toUInt8
+      b := b.push (bits >>> 8).toUInt8
+  else
+    for v in vs do
+      b := pushU32 b (f32Bits v)
+  return b
+
+private def buildSafetensorsFile
+    (entries : Array (String × String × Array Nat × Array Float)) : ByteArray := Id.run do
+  let mut json := "{"
+  let mut data : ByteArray := ByteArray.empty
+  let mut first := true
+  for (name, dtype, shape, vs) in entries do
+    let payload := encodeFloats dtype vs
+    let begin := data.size
+    let stop := begin + payload.size
+    if !first then json := json ++ ","
+    first := false
+    let shapeStr := "[" ++ String.intercalate "," (shape.toList.map (fun d => toString d)) ++ "]"
+    json := json ++
+      s!"\"{name}\":\{\"dtype\":\"{dtype}\",\"shape\":{shapeStr},\"data_offsets\":[{begin},{stop}]}"
+    data := data ++ payload
+  json := json ++ "}"
+  let hdr := json.toUTF8
+  let mut out : ByteArray := ByteArray.empty
+  for i in [0:8] do
+    out := out.push (UInt8.ofNat ((hdr.size >>> (8 * i)) % 256))
+  out := out ++ hdr
+  out := out ++ data
+  return out
+
+private def buildImatrixFile (entries : Array (String × Nat × Array Float)) : ByteArray := Id.run do
+  let mut out := pushU32 ByteArray.empty (UInt32.ofNat entries.size)
+  for (name, ncall, vals) in entries do
+    let nb := name.toUTF8
+    out := pushU32 out (UInt32.ofNat nb.size)
+    out := out ++ nb
+    out := pushU32 out (UInt32.ofNat ncall)
+    out := pushU32 out (UInt32.ofNat vals.size)
+    for v in vals do
+      out := pushU32 out (f32Bits v)
+  return out
+
+/-! ## Reader self-tests -/
+
+/-- Values that survive a bfloat16 round-trip exactly: `±k·2^e` with `k ≤ 255` (8 significant bits)
+    and `e ≥ -3` (no subnormals). -/
+private def bf16Exact (n : Nat) (seed : UInt64) : Array Float :=
+  let g := gaussians seed n
+  Array.ofFn (n := n) fun i =>
+    let v := g[i.val]!
+    let k := (Float.round (Float.abs v * 16.0)).toUInt64.toNat % 256
+    let e : Int := (Int.ofNat (i.val % 6)) - 3
+    let mag := Float.scaleB (Float.ofNat k) e
+    if v < 0.0 then -mag else mag
+
+private def testSafetensors : IO Bool := do
+  let aVals := bf16Exact (64 * 64) 11
+  let bVals := gaussians 12 (64 * 128)
+  let buf := buildSafetensorsFile #[
+    ("blk.0.attn_q", "BF16", #[64, 64], aVals),
+    ("blk.0.attn_k", "F32", #[64, 128], bVals)
+  ]
+  let mut ok := true
+  match parseSafetensorsIndex? buf with
+  | .error e => ok := (← check "safetensors index parses" false e) && ok
+  | .ok (index, dataStart) =>
+    ok := (← check "safetensors index parses" (index.size == 2 && dataStart > 8)
+      s!"{index.size} tensors, data at {dataStart}") && ok
+    let a := index.find? (fun t => t.name == "blk.0.attn_q")
+    let b := index.find? (fun t => t.name == "blk.0.attn_k")
+    match a, b with
+    | some ta, some tb =>
+      match readSafetensorFloats? buf dataStart ta, readSafetensorFloats? buf dataStart tb with
+      | some fa, some fb =>
+        ok := (← check "BF16 decode round-trips exactly" (maxAbsDiff fa aVals == 0.0)
+          s!"Δ∞={maxAbsDiff fa aVals}") && ok
+        ok := (← check "F32 decode matches binary32 rounding" (maxAbsDiff fb bVals < 1.0e-6)
+          s!"Δ∞={maxAbsDiff fb bVals}") && ok
+        ok := (← check "F32 encoder/decoder are bit-idempotent"
+          (bVals.all fun v => f32Bits (f32BitsToFloat (f32Bits v)) == f32Bits v)) && ok
+        ok := (← check "BF16 encoder/decoder are bit-idempotent"
+          (aVals.all fun v => bf16Bits (bf16ToFloat (bf16Bits v)) == bf16Bits v)) && ok
+      | _, _ => ok := (← check "safetensors tensor decode" false) && ok
+    | _, _ => ok := (← check "safetensors index names" false) && ok
+  -- Fail-closed rejections.
+  let truncated := buf.extract 0 (buf.size - 8)
+  ok := (← check "safetensors rejects truncated payload"
+    (match parseSafetensorsIndex? truncated with | .error _ => true | .ok _ => false)) && ok
+  let badJson := "{\"x\":{\"dtype\":\"BF16\",\"shape\":[3],\"data_offsets\":[0,4]}}".toUTF8
+  let mut badBuf : ByteArray := ByteArray.empty
+  for i in [0:8] do
+    badBuf := badBuf.push (UInt8.ofNat ((badJson.size >>> (8 * i)) % 256))
+  badBuf := badBuf ++ badJson ++ ByteArray.mk (Array.replicate 4 (0 : UInt8))
+  ok := (← check "safetensors rejects shape/span mismatch"
+    (match parseSafetensorsIndex? badBuf with | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "JSON rejects trailing content"
+    (match parseJson "{\"a\":1} x" with | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "JSON rejects duplicate keys"
+    (match parseJson "{\"a\":1,\"a\":2}" with | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "JSON rejects non-integer numbers"
+    (match parseJson "{\"a\":1.5}" with | .error _ => true | .ok _ => false)) && ok
+  return ok
+
+private def testImatrix : IO Bool := do
+  let vals := gaussians 21 64
+  let buf := buildImatrixFile #[("blk.0.attn_q", 7, vals)]
+  let mut ok := true
+  match parseImatrix buf with
+  | .error e => ok := (← check "imatrix parses" false e) && ok
+  | .ok entries =>
+    match entries[0]? with
+    | none => ok := (← check "imatrix entry present" false) && ok
+    | some e =>
+      ok := (← check "imatrix round-trips"
+        (entries.size == 1 && e.name == "blk.0.attn_q" && e.ncall == 7 &&
+         maxAbsDiff e.values vals < 1.0e-6) s!"Δ∞={maxAbsDiff e.values vals}") && ok
+  ok := (← check "imatrix rejects trailing bytes"
+    (match parseImatrix (buf.push 0) with | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "imatrix rejects truncation"
+    (match parseImatrix (buf.extract 0 (buf.size - 4)) with | .error _ => true | .ok _ => false)) && ok
+  return ok
+
+/-! ## Quantizer self-tests -/
+
+private def bruteRotatedHessian (h : Array Float) (off n : Nat) : Array (Array Float) := Id.run do
+  let N := h.size
+  let mut cols : Array (Array Float) := Array.mkEmpty N
+  for j in [0:N] do
+    let e := Array.ofFn (n := N) fun i => if i.val == j then 1.0 else 0.0
+    cols := cols.push ((fwhtNormalized? e).getD #[])
+  let mut out : Array (Array Float) := Array.mkEmpty n
+  for a in [0:n] do
+    let mut row : Array Float := Array.mkEmpty n
+    for b in [0:n] do
+      let mut acc := 0.0
+      for k in [0:N] do
+        acc := acc + h[k]! * cols[off + a]![k]! * cols[off + b]![k]!
+      row := row.push acc
+    out := out.push row
+  return out
+
+private def testRotatedHessian : IO Bool := do
+  let mut ok := true
+  for N in [64, 128] do
+    let h := (gaussians (UInt64.ofNat N) N).map (fun v => Float.abs v + 0.1)
+    match rotatedHessianGroup? h 0 64 with
+    | none => ok := (← check s!"rotated Hessian block N={N}" false) && ok
+    | some H =>
+      let brute := bruteRotatedHessian h 0 64
+      let mut worst := 0.0
+      for a in [0:64] do
+        for b in [0:64] do
+          let d := Float.abs (H[a]![b]! - brute[a]![b]!)
+          if d > worst then worst := d
+      ok := (← check s!"rotated Hessian closed form matches R·diag(h)·R (N={N})" (worst < 1.0e-9)
+        s!"Δ∞={worst}") && ok
+      -- Constant diagonal: H'ₐₐ = mean(h) for a normalized Hadamard transform.
+      let mean := (h.foldl (fun acc x => acc + x) 0.0) / Float.ofNat N
+      let mut diagErr := 0.0
+      for a in [0:64] do
+        let d := Float.abs (H[a]![a]! - mean)
+        if d > diagErr then diagErr := d
+      ok := (← check s!"rotated Hessian diagonal is constant (N={N})" (diagErr < 1.0e-9)
+        s!"Δ∞={diagErr}, mean={mean}") && ok
+  ok := (← check "rotated Hessian rejects non-power-of-two blocks"
+    ((rotatedHessianGroup? (gaussians 1 48) 0 48).isNone)) && ok
+  ok := (← check "rotated Hessian rejects out-of-range groups"
+    ((rotatedHessianGroup? (gaussians 2 64) 32 64).isNone)) && ok
+  return ok
+
+private def testWeightedQuantizer : IO Bool := do
+  let mut ok := true
+  for fmt in [TileFmt.hq4, TileFmt.hq8, TileFmt.hq3Had, TileFmt.hq2Had] do
+    let vs := gaussians 31 64
+    let ones := Array.replicate 64 1.0
+    let (s0, c0) := fmt.grid.quantizeGroup vs fp16Round
+    let (s1, c1) := quantizeGroupWeighted fmt.grid vs ones
+    ok := (← check s!"{fmt.name}: uniform weights reproduce unweighted search" (s0 == s1 && c0 == c1)
+      s!"s={s0}/{s1}") && ok
+    let skewed := (Array.ofFn (n := 64) fun i => if i.val < 8 then 100.0 else 1.0)
+    let (s2, c2) := quantizeGroupWeighted fmt.grid vs skewed
+    ok := (← check s!"{fmt.name}: skewed weights stay on the grid"
+      (fmt.grid.sse vs s2 c2 ≥ 0.0 && c2.size == 64 && c2.all (fun u => u < fmt.grid.levels))) && ok
+    ok := (← check s!"{fmt.name}: degenerate weights fall back to unweighted"
+      (let (s3, c3) := quantizeGroupWeighted fmt.grid vs (Array.replicate 64 0.0)
+       s3 == s0 && c3 == c0)) && ok
+  return ok
+
+/-! ## End-to-end emission self-test -/
+
+private def selftestPath : System.FilePath := "/tmp/linfer-pack-selftest.linfer"
+
+private def testEmit : IO Bool := do
+  let target := TargetProfile.sm8750HexagonV79
+  let entries : Array PackLayoutEntry := #[
+    { name := "blk.0.attn_qkv_gate", layerIdx := 0, fmt := .hq4Tile, hadBlock := 0, rows := 64, cols := 64 },
+    { name := "blk.0.routed_exps.0.w_gate", layerIdx := 0, fmt := .hq2Had, hadBlock := 64, rows := 64, cols := 64 },
+    { name := "blk.0.attn_output", layerIdx := 0, fmt := .hq3Had, hadBlock := 64, rows := 128, cols := 64 },
+    { name := "blk.0.router", layerIdx := 0, fmt := .f32, hadBlock := 0, rows := 1, cols := 64 },
+    { name := "blk.0.ssm_beta_alpha", layerIdx := 0, fmt := .bf16, hadBlock := 0, rows := 1, cols := 64 },
+    { name := "blk.1.engram", layerIdx := 1, fmt := .hqPage4K, hadBlock := 0, rows := 128, cols := 128 }
+  ]
+  let mut ok := true
+  match planLinferLayout? target entries with
+  | none => ok := (← check "layout planning" false) && ok
+  | some layout =>
+    ok := (← check "layout planning"
+      (layout.manifest.tensors.length == 6 && layout.manifest.banks.length ≥ 1 &&
+       layout.dataOffset % 4096 == 0 && layout.totalBytes > layout.dataOffset)
+      s!"{layout.manifest.banks.length} bank(s), dataOffset={layout.dataOffset}, total={layout.totalBytes}") && ok
+    let weights : Array (String × Array Float) := entries.map fun e =>
+      (e.name, gaussians (UInt64.ofNat (e.rows * e.cols + e.name.length)) (e.rows * e.cols))
+    let hess : Array Float := (gaussians 77 64).map (fun v => Float.abs v + 0.25)
+    let gen (e : PackLayoutEntry) : IO ByteArray := do
+      let w ← match weights.find? (fun p => p.1 == e.name) with
+        | some p => pure p.2
+        | none => throw (IO.userError s!"selftest: missing weights for `{e.name}`")
+      match e.fmt with
+      | .bf16 => match packBf16Payload? w e.rows e.cols with
+          | some b => pure b
+          | none => throw (IO.userError s!"selftest: bf16 payload failed for `{e.name}`")
+      | .f32 => match packF32Payload? w e.rows e.cols with
+          | some b => pure b
+          | none => throw (IO.userError s!"selftest: f32 payload failed for `{e.name}`")
+      | .hqPage4K => match packHqPagePayload? w e.rows e.cols with
+          | some b => pure b
+          | none => throw (IO.userError s!"selftest: hqPage payload failed for `{e.name}`")
+      | _ =>
+        let tf ← match tileFmtOfQuantFormat? e.fmt with
+          | some t => pure t
+          | none => throw (IO.userError s!"selftest: no tile format for `{e.name}`")
+        let hw : Array Float := Id.run do
+          let mut out := Array.mkEmpty w.size
+          for _ in [0:e.rows] do
+            for c in [0:e.cols] do
+              out := out.push hess[c % hess.size]!
+          return out
+        match quantizeTileWeighted? tf w hw e.rows e.cols e.hadBlock with
+        | some t => pure t.bytes
+        | none => throw (IO.userError s!"selftest: tile quantization failed for `{e.name}`")
+    let manifest ← emitLinferFile target selftestPath layout gen
+    let fileBytes ← IO.FS.readBinFile selftestPath
+    ok := (← check "emitted file size matches the layout"
+      (fileBytes.size == layout.totalBytes) s!"{fileBytes.size} B") && ok
+    match decodeAndValidateLinferDirectory? target fileBytes with
+    | none => ok := (← check "emitted directory decodes + validates" false) && ok
+    | some decoded =>
+      ok := (← check "emitted directory decodes + validates"
+        (decoded.dataOffset == manifest.dataOffset && decoded.tensors.length == 6)) && ok
+      ok := (← check "emitted payload CRC-32s verify" (verifyLinferPayloadsBool decoded fileBytes)) && ok
+      -- Dequantize the HQ4 tensor straight from the emitted container.
+      match decoded.tensors.find? (fun t => t.name == "blk.0.attn_qkv_gate") with
+      | none => ok := (← check "HQ4 tensor present in directory" false) && ok
+      | some t =>
+        match decoded.banks.find? (fun b => b.bankId == t.bankId) with
+        | none => ok := (← check "HQ4 tensor bank present" false) && ok
+        | some bank =>
+          let lo := bank.hostFileOffset + t.inBankOffset
+          let tile : PackedTile := { fmt := .hq4, rows := 64, cols := 64, hadBlock := 0,
+                                     bytes := fileBytes.extract lo (lo + t.byteLen) }
+          let src := match weights.find? (fun p => p.1 == t.name) with
+            | some p => p.2
+            | none => #[]
+          let cos := match tile.dequantizeOriginal? with
+            | some wd => cosineSim wd src
+            | none => 0.0
+          ok := (← check "HQ4 dequantized cosine ≥ 0.99" (cos ≥ 0.99) s!"cos={cos}") && ok
+    -- Fail-closed layout rejections.
+    let dup : Array PackLayoutEntry := #[entries[0]!, entries[0]!]
+    ok := (← check "layout rejects duplicate tensor names"
+      (planLinferLayout? target dup).isNone) && ok
+    let badHad : Array PackLayoutEntry := #[{ entries[1]! with hadBlock := 32 }]
+    ok := (← check "layout rejects non-power-of-two hadBlock"
+      (planLinferLayout? target badHad).isNone) && ok
+    let badShape : Array PackLayoutEntry := #[{ entries[0]! with cols := 96 }]
+    ok := (← check "layout rejects non-super-tiled shapes"
+      (planLinferLayout? target badShape).isNone) && ok
+  return ok
+
+/-! ## Commands -/
+
+private def runSelfTest : IO UInt32 := do
+  let mut ok := true
+  ok := (← testSafetensors) && ok
+  ok := (← testImatrix) && ok
+  ok := (← testRotatedHessian) && ok
+  ok := (← testWeightedQuantizer) && ok
+  ok := (← testEmit) && ok
+  if ok then
+    IO.println "[linfer-pack] PASS"
+    return 0
+  else
+    IO.println "[linfer-pack] FAIL"
+    return 1
+
+private def loadImatrix? (path : String) : IO (Option (Array ImatrixEntry)) := do
+  if path == "-" then
+    return none
+  let b ← IO.FS.readBinFile path
+  match parseImatrix b with
+  | .ok es => return some es
+  | .error e => throw (IO.userError s!"linfer-pack: {e}")
+
+private def runPack (planPath modelPath imatrixPath outPath : String) : IO UInt32 := do
+  let target := TargetProfile.sm8750HexagonV79
+  let planTxt ← IO.FS.readFile planPath
+  let plan ←
+    match parsePackPlan planTxt with
+    | .ok p => pure p
+    | .error e => throw (IO.userError s!"linfer-pack: {e}")
+  let modelBuf ← IO.FS.readBinFile modelPath
+  let (index, dataStart) ←
+    match parseSafetensorsIndex? modelBuf with
+    | .ok x => pure x
+    | .error e => throw (IO.userError s!"linfer-pack: {e}")
+  let imatrix? ← loadImatrix? imatrixPath
+  let entries : Array PackLayoutEntry := plan.map fun p => {
+    name := p.name, layerIdx := p.layerIdx, fmt := p.fmt, hadBlock := p.hadBlock,
+    rows := p.rows, cols := p.cols }
+  let layout ←
+    match planLinferLayout? target entries with
+    | some l => pure l
+    | none => throw (IO.userError "linfer-pack: layout planning failed (target invariants)")
+  let gen (e : PackLayoutEntry) : IO ByteArray := do
+    let pe := (plan.find? (fun p => p.name == e.name)).getD
+      { src := e.name, name := e.name, layerIdx := e.layerIdx, fmt := e.fmt, hadBlock := e.hadBlock,
+        rows := e.rows, cols := e.cols }
+    let info ←
+      match index.find? (fun t => t.name == pe.src) with
+      | some t => pure t
+      | none => throw (IO.userError s!"linfer-pack: source tensor `{pe.src}` not found in {modelPath}")
+    if info.shape != #[e.rows, e.cols] then
+      throw (IO.userError
+        s!"linfer-pack: `{pe.src}` has shape {info.shape} but the plan expects [{e.rows}, {e.cols}]")
+    let w ←
+      match readSafetensorFloats? modelBuf dataStart info with
+      | some v => pure v
+      | none => throw (IO.userError s!"linfer-pack: cannot decode `{pe.src}` (dtype {info.dtype})")
+    let hw ←
+      match imatrix? with
+      | none => pure (Array.replicate w.size 1.0)
+      | some es =>
+        match es.find? (fun x => x.name == pe.src) with
+        | none => pure (Array.replicate w.size 1.0)
+        | some im =>
+          if im.values.size != e.cols then
+            throw (IO.userError
+              s!"linfer-pack: importance-matrix entry `{pe.src}` has {im.values.size} values, expected {e.cols}")
+          else
+            pure (Id.run do
+              let mut out := Array.mkEmpty w.size
+              for _ in [0:e.rows] do
+                for c in [0:e.cols] do
+                  out := out.push im.values[c]!
+              return out)
+    match e.fmt with
+    | .bf16 =>
+      match packBf16Payload? w e.rows e.cols with
+      | some b => pure b
+      | none => throw (IO.userError s!"linfer-pack: bf16 payload failed for `{e.name}`")
+    | .f32 =>
+      match packF32Payload? w e.rows e.cols with
+      | some b => pure b
+      | none => throw (IO.userError s!"linfer-pack: f32 payload failed for `{e.name}`")
+    | .hqPage4K =>
+      match packHqPagePayload? w e.rows e.cols with
+      | some b => pure b
+      | none => throw (IO.userError s!"linfer-pack: HQ_PAGE payload failed for `{e.name}`")
+    | _ =>
+      let tf ←
+        match tileFmtOfQuantFormat? e.fmt with
+        | some t => pure t
+        | none => throw (IO.userError s!"linfer-pack: unsupported format for `{e.name}`")
+      match quantizeTileWeighted? tf w hw e.rows e.cols e.hadBlock with
+      | some t => pure t.bytes
+      | none => throw (IO.userError s!"linfer-pack: tile quantization failed for `{e.name}`")
+  let manifest ← emitLinferFile target outPath layout gen
+  IO.println s!"[linfer-pack] wrote {outPath}"
+  IO.println s!"  banks={manifest.banks.length} tensors={manifest.tensors.length} \
+dataOffset={manifest.dataOffset} bytes={layout.totalBytes}"
+  return 0
+
+private def runInspect (path : String) : IO UInt32 := do
+  let target := TargetProfile.sm8750HexagonV79
+  let buf ← IO.FS.readBinFile path
+  match decodeAndValidateLinferDirectory? target buf with
+  | none =>
+    IO.eprintln s!"[linfer-pack] {path}: not a valid .linfer v2 container for this target"
+    return 1
+  | some m =>
+    IO.println s!"[linfer-pack] {path}: {buf.size} B, dataOffset={m.dataOffset}, \
+banks={m.banks.length}, tensors={m.tensors.length}"
+    for b in m.banks do
+      IO.println s!"  bank {b.bankId}: layers {b.firstLayer}..{b.lastLayer} \
+offset={b.hostFileOffset} bytes={b.totalBytes} residency={repr b.residency}"
+    for t in m.tensors do
+      IO.println s!"  {t.name}: layer={t.layerIdx} fmt={repr t.fmt} rows={t.rows} cols={t.cols} \
+hadBlock={t.hadBlock} bank={t.bankId} off={t.inBankOffset} bytes={t.byteLen}"
+    IO.println s!"  payloads verify: {verifyLinferPayloadsBool m buf}"
+    return if verifyLinferPayloadsBool m buf then 0 else 1
+
+
+/-- Minimal unsigned decimal parser for CLI thresholds (`"0.98"`, `"1"`, `"0.9995"`); fails closed. -/
+private def parseDecimal? (s : String) : Option Float :=
+  if s.startsWith "-" then
+    none
+  else
+    match s.splitOn "." with
+    | [intPart] => (String.toNat? intPart).map Float.ofNat
+    | [intPart, fracPart] =>
+      if fracPart.isEmpty || !fracPart.all Char.isDigit then
+        none
+      else
+        match String.toNat? intPart, String.toNat? fracPart with
+        | some i, some f =>
+          some (Float.ofNat i + Float.ofNat f / Float.ofNat (10 ^ fracPart.length))
+        | _, _ => none
+    | _ => none
+
+/-- Packing-quality report: re-validate an emitted container with the frozen decoder, then dequantize
+    every quantized tensor straight out of the file and score it against the source weights. -/
+private def runVerify (planPath modelPath linferPath : String) (minCos : Float) : IO UInt32 := do
+  let target := TargetProfile.sm8750HexagonV79
+  let planTxt ← IO.FS.readFile planPath
+  let plan ←
+    match parsePackPlan planTxt with
+    | .ok p => pure p
+    | .error e => throw (IO.userError s!"linfer-pack: {e}")
+  let modelBuf ← IO.FS.readBinFile modelPath
+  let (index, dataStart) ←
+    match parseSafetensorsIndex? modelBuf with
+    | .ok x => pure x
+    | .error e => throw (IO.userError s!"linfer-pack: {e}")
+  let buf ← IO.FS.readBinFile linferPath
+  let manifest ←
+    match decodeAndValidateLinferDirectory? target buf with
+    | some m => pure m
+    | none => throw (IO.userError s!"linfer-pack: cannot decode `{linferPath}`")
+  if !verifyLinferPayloadsBool manifest buf then
+    throw (IO.userError s!"linfer-pack: payload CRC-32 mismatch in `{linferPath}`")
+  let mut worst := 1.0
+  let mut allOk := true
+  for pe in plan do
+    let info ←
+      match index.find? (fun t => t.name == pe.src) with
+      | some t => pure t
+      | none => throw (IO.userError s!"linfer-pack: source tensor `{pe.src}` not found in {modelPath}")
+    let src ←
+      match readSafetensorFloats? modelBuf dataStart info with
+      | some v => pure v
+      | none => throw (IO.userError s!"linfer-pack: cannot decode `{pe.src}` (dtype {info.dtype})")
+    let te ←
+      match manifest.tensors.find? (fun t => t.name == pe.name) with
+      | some t => pure t
+      | none => throw (IO.userError s!"linfer-pack: `{pe.name}` missing from `{linferPath}`")
+    let bank ←
+      match manifest.banks.find? (fun b => b.bankId == te.bankId) with
+      | some b => pure b
+      | none => throw (IO.userError s!"linfer-pack: bank {te.bankId} missing from `{linferPath}`")
+    let lo := bank.hostFileOffset + te.inBankOffset
+    let payload := buf.extract lo (lo + te.byteLen)
+    if src.size != pe.rows * pe.cols then
+      throw (IO.userError s!"linfer-pack: `{pe.src}` decoded {src.size} values, expected {pe.rows * pe.cols}")
+    match pe.fmt with
+    | .bf16 | .f32 =>
+      let want := pe.rows * pe.cols * (if pe.fmt == .bf16 then 2 else 4)
+      if payload.size != want then
+        throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
+      IO.println s!"[linfer-pack] {pe.name}: lossless {repr pe.fmt} payload, {payload.size} B"
+    | .hqPage4K =>
+      if payload.size != HqPage.pageBytes then
+        throw (IO.userError s!"linfer-pack: `{pe.name}` page is {payload.size} B, expected {HqPage.pageBytes} B")
+      if !HqPage.verify payload none then
+        throw (IO.userError s!"linfer-pack: `{pe.name}` page failed header/CRC verification")
+      let rows? := (List.range pe.rows).mapM (fun k => HqPage.extractRow? payload k none)
+      let deq ←
+        match rows?.map (fun rows => rows.foldl (fun acc r => acc ++ r) #[]) with
+        | some v => pure v
+        | none => throw (IO.userError s!"linfer-pack: `{pe.name}` page row extraction failed")
+      let cos := cosineSim deq src
+      if cos < worst then worst := cos
+      if cos < minCos then allOk := false
+      IO.println s!"[linfer-pack] {pe.name}: {repr pe.fmt} rows={pe.rows} cols={pe.cols} cos={cos}"
+    | _ =>
+      let tf ←
+        match tileFmtOfQuantFormat? pe.fmt with
+        | some t => pure t
+        | none => throw (IO.userError s!"linfer-pack: unsupported format for `{pe.name}`")
+      let want := tf.superTileTotalBytes * (pe.rows / 64) * (pe.cols / 64)
+      if payload.size != want then
+        throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
+      let tile : PackedTile := { fmt := tf, rows := pe.rows, cols := pe.cols, hadBlock := pe.hadBlock,
+                                 bytes := payload }
+      let deq ←
+        match tile.dequantizeOriginal? with
+        | some v => pure v
+        | none => throw (IO.userError s!"linfer-pack: `{pe.name}` dequantization failed")
+      let cos := cosineSim deq src
+      if cos < worst then worst := cos
+      if cos < minCos then allOk := false
+      IO.println s!"[linfer-pack] {pe.name}: {tf.name} rows={pe.rows} cols={pe.cols} hadBlock={pe.hadBlock} cos={cos}"
+  IO.println s!"[linfer-pack] worst cosine = {worst} (floor {minCos})"
+  if allOk then
+    IO.println "[linfer-pack] VERIFY PASS"
+    return 0
+  else
+    IO.println "[linfer-pack] VERIFY FAIL"
+    return 1
+
+def runCli (args : List String) : IO UInt32 := do
+  match args with
+  | ["selftest"] => runSelfTest
+  | ["pack", planPath, modelPath, imatrixPath, outPath] =>
+    runPack planPath modelPath imatrixPath outPath
+  | ["inspect", path] => runInspect path
+  | ["verify", planPath, modelPath, linferPath] => runVerify planPath modelPath linferPath 0.0
+  | ["verify", planPath, modelPath, linferPath, minCos] =>
+    match parseDecimal? minCos with
+    | some v => runVerify planPath modelPath linferPath v
+    | none =>
+      IO.eprintln s!"linfer-pack: cannot parse minCos `{minCos}`"
+      return 1
+  | _ =>
+    IO.println "Usage: linfer-pack <selftest | pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer> | inspect <file.linfer> | verify <plan.json> <model.safetensors> <file.linfer> [minCos]>"
+    return 0
+
+end LeanInfer.Packer
+
+/-- Entry point for the `linfer-pack` executable (root-namespace `main` required by `lean_exe`). -/
+def main (args : List String) : IO UInt32 := LeanInfer.Packer.runCli args

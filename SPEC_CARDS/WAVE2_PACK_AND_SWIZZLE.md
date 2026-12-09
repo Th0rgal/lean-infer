@@ -5,15 +5,21 @@
 - **Quorum Provenance**:
   - Wave 1 closeout quorum: see [`WAVE1_PLANNER_AND_FREESTANDING.md`](WAVE1_PLANNER_AND_FREESTANDING.md) (`Th0rgal/lean-infer#1`, merged `a01b6bf5450ca0478ebe98ddbab03244e27c493e`)
   - Wave 2 foundation commit: `a361d6b` (`.linfer` v2 codec + pure swizzle/FWHT models)
-  - Wave 2 proof + audit commit: `HEAD` of `feat/w2-spec` (this card)
-  - Wave 2 independent review: pending one read-only Genius milestone review
+  - Wave 2 proof + audit commit: `9d7d138` on `feat/w2-spec` (kernel-checked swizzle/FWHT contracts)
+  - Wave 2 packer commit: `HEAD` of `feat/w2-spec` (offline `BF16 + Hessian -> .linfer` packer + CLI)
+  - Wave 2 independent review: pending one read-only Genius milestone review of the proof/format
+    foundation (`SwizzleProofs.lean`, `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card)
 - **Covered Files**:
   - `LeanInfer/Pack/LinferFormat.lean` (`.linfer` v2: 64 B header, CRC-32 header/directory, 4096 B data offset alignment, 32 B bank records over `LeanInfer.Planner.VaBank`, 128 B tensor records, fail-closed target-profile validation)
   - `LeanInfer/Pack/SwizzleMath.lean` (`pow2`, `sumFin`, `HQ4`/`HQ2_HAD`/`HQ3_HAD` group-64 nibble & bit-plane codecs, `superTileRowDot` / `hmxSubtile32x32CroutonRow` / `hmxFourSubtileRowDot`, `multiSuperTileGemvRef` / `multiSuperTileGemvHmx`, exact integer `HVec` + `HVec.fwht`)
   - `LeanInfer/Spec.lean` (Wave 2 contracts `TileSwizzleEquiv`, `FwhtInvolution`, `FwhtInnerProductInvariant`)
   - `LeanInfer/Proofs/SwizzleProofs.lean` (kernel-checked proofs of the three contracts)
   - `LeanInfer/Proofs/AxiomAudit.lean` (`wave2PureKernelTheorems` + `#verify_lean_infer_axioms_wave2`)
-  - `lakefile.lean` (`LeanInfer.Pack` added to the default library roots)
+  - `LeanInfer/Packer/Safetensors.lean` (fail-closed JSON + `safetensors` + `BF16`/`F16`/`F32`/`F64` decode + exact-consumption importance-matrix reader)
+  - `LeanInfer/Packer/Packer.lean` (Hessian-aware group-64 quantizer, rotated-domain dense refinement, `HQ_PAGE`/scalar payload packers, pack-plan parser, bank/layout planner, memory-bounded `.linfer` emitter)
+  - `LeanInfer/Packer/PackCli.lean` (`linfer-pack selftest | pack | inspect | verify`)
+  - `LeanInfer/Cpu/TileRef.lean` + `LeanInfer/Cpu/CpuTestCli.lean` (CPU reference gains the `HQ8` grid; `linfer-cpu-test` entry point moved out of `TileRef` so importer modules can own their own `main`)
+  - `lakefile.lean` (`LeanInfer.Pack` in the default library roots; opt-in `LeanInferPacker` lib and `linfer-pack` / `linfer-cpu-test` executables)
 
 ## 1. Plain-Lean Domain Requirements
 
@@ -31,13 +37,38 @@
   - Tile swizzle: `chunk32_eq_fin`, `hmxSubtile32x32CroutonRow_eq`, `hmxFourSubtileRowDot_eq_superTileRowDot`, `tileSwizzleEquiv_holds`
   - Walsh-Hadamard: `fwht_add`, `fwht_sub`, `fwht_scale`, `fwht_fwht`, `fwhtInvolution_holds`, `hvec_dot_butterfly`, `fwht_dot`, `fwhtInnerProductInvariant_holds`
   - Wave 1 gate is unchanged and still enforced in the same compile: `23` Wave 1 + `16` Wave 2 pure-kernel theorems, all depending only on `[propext, Classical.choice, Quot.sound]`
-- **Tested (`lake build` of all nine targets)**:
-  - `LeanInfer`, `linfer`, `LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`, `LeanInferProofs`, `linfer-hexagon-emit`, `linfer-cpu-test` — `112` jobs, `0` warnings, `0` errors
+- **Tested (`lake build` of all eleven targets)**:
+  - `LeanInfer`, `linfer`, `LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`, `LeanInferProofs`, `LeanInferPacker`, `linfer-hexagon-emit`, `linfer-cpu-test`, `linfer-pack` — `127` jobs, `0` warnings, `0` errors
+  - `linfer lint` PASS (`TRUSTED.md` line+FNV-1a-64 locked, `0` forbidden axioms/FFI, Core layering clean)
+  - `linfer-cpu-test` PASS (`58` checks: FWHT involution/rejection, FP16 scale codec, super-tile geometry, `HQ4`/`HQ3_HAD`/`HQ2_HAD` byte-exactness + cosine floors, `HQ_PAGE` CRC/slot/row checks)
+  - `linfer-pack selftest` PASS (`39` checks: `safetensors` + importance-matrix round trips and fail-closed rejections, rotated-Hessian closed form vs brute-force `R diag(h) R`, weighted-vs-unweighted equivalence for `HQ4`/`HQ8`/`HQ3_HAD`, layout planning + full `.linfer` emission re-validated by the frozen decoder, payload CRC-32s, dequantized `HQ4` cosine)
+  - End-to-end CLI evidence on a synthetic `BF16` artifact (`4` tensors, `1` bank, `36 864 B`, payload CRC-32s verified by `linfer-pack inspect`): `HQ4` `cos = 0.995854`, `HQ3_HAD` (`hadBlock = 128`) `cos = 0.984239`, `HQ8` `cos = 0.999984`, `HQ_PAGE` `cos = 0.995807`; `linfer-pack verify ... 0.9` PASS, `... 0.99` FAIL (floor enforced, exit `1`), unparseable floor fails closed
+- **Implemented but not kernel-checked (packer pipeline — executed evidence only)**:
+  - Weighted/rotated quantization quality, layout planning, and container emission are executable code validated by the tests above; they carry no proof obligation and no accuracy claim beyond the measured cosines
+  - `HQ8` (`TileFmt.hq8`, `QuantFormat.hq8Tile`) is a reference/packer format only: the Wave 2 proofs cover the swizzle and FWHT contracts, which are bit-width independent, but no `HQ8`-specific theorem is claimed
 - **Unchecked (TCB — line + FNV-1a-64 locked in [`TRUSTED.md`](../TRUSTED.md))**:
   - Lean 4.36 kernel, `lean-sys`, `lean-native` `LLVMAst`, `c/linfer_abi.h` 8-kernel C ABI header, `clang` / `hexagon-clang`, Linux `O_DIRECT` + QuRT FastRPC drivers.
 - **Deferred (still open in Wave 2, not claimed by this card)**:
-  - Offline `BF16 + Hessian -> .linfer` packer CLI and the `HQ2_HAD` + `HQ_PAGE` production quantizer
-  - `Qwen4` plugin extension for the pack pipeline
+  - `Qwen4` plugin extension for the pack pipeline (source-tensor name mapping + per-layer format policy; the packer is currently driven by an explicit plan file)
   - One-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity harness
   - WikiText-2 perplexity `< 5.25` measurement
-  - Blocking inputs: no local BF16/Hessian source artifacts and no `hexagon-sim` in the current environment (`qemu-hexagon` and `clang-18 --target=hexagon-unknown-none-elf` are available as a functional substitute only, never as a silent gate replacement)
+  - Validation of the importance-matrix binary layout against a real `llama.cpp` `imatrix` artifact (the reader currently assumes `u32 nEntries` then `{u32 nameLen, name, u32 ncall, u32 nval, nval x f32 LE}` and rejects any other byte count)
+  - Production calibration of the `HQ2_HAD` + `HQ_PAGE` quantizer on real weights (only synthetic artifacts have been packed)
+  - Blocking inputs: no local BF16/Hessian/Engram source artifacts (checked `dgx-spark` read-only: only GGUF/NVFP4 caches; `/mnt/spark-vault` is root-only) and no `hexagon-sim` in the current environment (`qemu-hexagon` and `clang-18 --target=hexagon-unknown-none-elf` are available as a functional substitute only, never as a silent gate replacement)
+
+## 3. Pack Plan Contract (`linfer-pack pack`)
+
+```
+linfer-pack pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer>
+linfer-pack verify <plan.json> <model.safetensors> <file.linfer> [minCos]
+```
+
+```json
+{"tensors":[{"src":"blk.0.attn_q.weight","name":"blk.0.attn_q.weight","layer":0,
+             "fmt":"hq4Tile","rows":64,"cols":64,"hadBlock":0}]}
+```
+
+- `fmt` accepts exactly `hq2Had`, `hq3Had`, `hq4Tile`, `hq8Tile`, `hqPage4K`, `bf16`, `f32`; anything else is rejected.
+- `hadBlock` defaults to `0` and must be an explicit power of two for the rotated formats (`hq2Had`, `hq3Had`).
+- `src` / `name` must be unique, shapes must match the source tensor, tile formats must be super-tiled (`rows % 64 = 0`, `cols % 64 = 0`), `hqPage4K` requires `cols = 128`, and every tensor binding is re-checked against the `sm8750-hexagon-v79` target profile during layout planning.
+- Without an importance matrix (`-`) the packer uses uniform weights; with one, per-column weights are broadcast per row and only affect the unrotated search (rotated formats use the constant-diagonal dense refinement).

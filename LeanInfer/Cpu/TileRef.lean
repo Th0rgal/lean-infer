@@ -212,6 +212,7 @@ def superTileScaleBytes : Nat := 128  -- 64 x 2 B IEEE binary16 scales
 /-- Reference HMX super-tile weight formats. -/
 inductive TileFmt where
   | hq4
+  | hq8
   | hq3Had
   | hq2Had
   deriving Repr, DecidableEq, Inhabited, BEq
@@ -220,21 +221,25 @@ namespace TileFmt
 
 def name : TileFmt → String
   | .hq4 => "HQ4"
+  | .hq8 => "HQ8"
   | .hq3Had => "HQ3_HAD"
   | .hq2Had => "HQ2_HAD"
 
 def bits : TileFmt → Nat
   | .hq4 => 4
+  | .hq8 => 8
   | .hq3Had => 3
   | .hq2Had => 2
 
 def grid : TileFmt → QuantGrid
-  | .hq4    => { levels := 16, offset := -8.0, symmetric := false }  -- [-8, 7]
-  | .hq3Had => { levels := 8,  offset := -4.0, symmetric := false }  -- [-4, 3]
-  | .hq2Had => { levels := 4,  offset := -1.5, symmetric := true }   -- {±0.5, ±1.5}
+  | .hq4    => { levels := 16,  offset := -8.0,  symmetric := false }  -- [-8, 7]
+  | .hq8    => { levels := 256, offset := -128.0, symmetric := false } -- [-128, 127]
+  | .hq3Had => { levels := 8,  offset := -4.0,  symmetric := false }  -- [-4, 3]
+  | .hq2Had => { levels := 4,  offset := -1.5,  symmetric := true }   -- {±0.5, ±1.5}
 
 def rotated : TileFmt → Bool
   | .hq4 => false
+  | .hq8 => false
   | _ => true
 
 /-- Packed code bytes of one 64-weight group (`32 / 24 / 16 B`). -/
@@ -248,6 +253,7 @@ def superTileTotalBytes (f : TileFmt) : Nat := f.superTilePlaneBytes + superTile
 
 def toQuantFormat : TileFmt → QuantFormat
   | .hq4 => .hq4Tile
+  | .hq8 => .hq8Tile
   | .hq3Had => .hq3Had
   | .hq2Had => .hq2Had
 
@@ -661,12 +667,14 @@ def runCpuTileSelfTests : IO Bool := do
   ok := (← testPage) && ok
   return ok
 
-end LeanInfer.Cpu
-
-def main : IO UInt32 := do
-  if ← LeanInfer.Cpu.runCpuTileSelfTests then
+/-- `linfer-cpu-test` entry point (root-namespace `main` lives in `LeanInfer.Cpu.CpuTestCli` so
+    modules that import this reference can define their own entry point). -/
+def cpuTestCli : IO UInt32 := do
+  if ← runCpuTileSelfTests then
     IO.println "[linfer-cpu-test] PASS"
     return 0
   else
     IO.println "[linfer-cpu-test] FAIL"
     return 1
+
+end LeanInfer.Cpu
