@@ -8,8 +8,14 @@
   - Wave 2 proof + audit commit: `9d7d138` on `feat/w2-spec` (kernel-checked swizzle/FWHT contracts)
   - Wave 2 packer commit: `a149229` on `feat/w2-spec` (offline `BF16 + Hessian -> .linfer` packer + CLI)
   - Wave 2 imatrix-format commit: `HEAD` of `feat/w2-spec` (both `llama.cpp` importance-matrix layouts: legacy `.dat` with trailer and GGUF `in_sum2` / `counts`, plus MoE block selection)
-  - Wave 2 independent review: pending one read-only Genius milestone review of the proof/format
-    foundation (`SwizzleProofs.lean`, `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card)
+  - Wave 2 independent review: **missing (rate-limited)** — `10` read-only attempts on
+    `anthropic/claude-fable-5-2` (mission `2106d87b-f6a0-4d14-93c3-025a2cdc317f` plus fresh consults
+    `103f4882-8698-4e26-af17-0d52cbe28d56`, `e5be9c7a-48cb-4522-873c-6a9aef5728fe`,
+    `7d3ee2ad-69c0-4f92-a2c3-15f51ed3a163`, `cb29dfb7-fbdf-41f6-9fd9-b39dca618e0e`) were all
+    interrupted by model cooldown between `2026-12-09T10:04Z` and `12:21Z`; **no review findings were
+    obtained**. The review remains outstanding and retryable; nothing in this card depends on an
+    independent review having happened. See the mechanical self-check in section 2, which is
+    explicitly *not* a substitute for it.
 - **Covered Files**:
   - `LeanInfer/Pack/LinferFormat.lean` (`.linfer` v2: 64 B header, CRC-32 header/directory, 4096 B data offset alignment, 32 B bank records over `LeanInfer.Planner.VaBank`, 128 B tensor records, fail-closed target-profile validation)
   - `LeanInfer/Pack/SwizzleMath.lean` (`pow2`, `sumFin`, `HQ4`/`HQ2_HAD`/`HQ3_HAD` group-64 nibble & bit-plane codecs, `superTileRowDot` / `hmxSubtile32x32CroutonRow` / `hmxFourSubtileRowDot`, `multiSuperTileGemvRef` / `multiSuperTileGemvHmx`, exact integer `HVec` + `HVec.fwht`)
@@ -51,7 +57,19 @@
   - `HQ8` (`TileFmt.hq8`, `QuantFormat.hq8Tile`) is a reference/packer format only: the Wave 2 proofs cover the swizzle and FWHT contracts, which are bit-width independent, but no `HQ8`-specific theorem is claimed
 - **Unchecked (TCB — line + FNV-1a-64 locked in [`TRUSTED.md`](../TRUSTED.md))**:
   - Lean 4.36 kernel, `lean-sys`, `lean-native` `LLVMAst`, `c/linfer_abi.h` 8-kernel C ABI header, `clang` / `hexagon-clang`, Linux `O_DIRECT` + QuRT FastRPC drivers.
+- **Self-checked only (mechanical, performed because the independent review could not run)**:
+  - No `sorry`, `admit`, `native_decide`, `trustCompiler`, `unsafe` or `partial` occurs in
+    `LeanInfer/Proofs/SwizzleProofs.lean`, `LeanInfer/Spec.lean`, `LeanInfer/Pack/SwizzleMath.lean` or
+    `LeanInfer/Proofs/AxiomAudit.lean` (only doc-comment mentions of `0 sorryAx` / `0 native_decide`)
+  - `tileSwizzleEquiv_holds`, `fwhtInvolution_holds` and `fwhtInnerProductInvariant_holds`
+    (`SwizzleProofs.lean:570`, `:576`, `:580`) conclude the exact `LeanInfer.Spec` propositions
+    `TileSwizzleEquiv level scale x r` (arbitrary `r : Fin 64`), `FwhtInvolution k v` and
+    `FwhtInnerProductInvariant k w x`, i.e. they are instantiations and not reformulations
+  - This is a text/structure check by the author, not an independent audit: contract vacuity,
+    spec-card overstatement and trivial-theorem risk remain unreviewed
 - **Deferred (still open in Wave 2, not claimed by this card)**:
+  - Independent read-only milestone review of the proof/format foundation (`SwizzleProofs.lean`,
+    `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card): rate-limited, `0` findings obtained
   - `Qwen4` plugin extension for the pack pipeline (source-tensor name mapping + per-layer format policy; the packer is currently driven by an explicit plan file)
   - One-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity harness
   - WikiText-2 perplexity `< 5.25` measurement
