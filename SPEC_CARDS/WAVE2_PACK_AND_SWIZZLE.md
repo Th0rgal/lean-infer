@@ -8,12 +8,13 @@
   - Wave 2 proof + audit commit: `9d7d138` on `feat/w2-spec` (kernel-checked swizzle/FWHT contracts)
   - Wave 2 packer commit: `a149229` on `feat/w2-spec` (offline `BF16 + Hessian -> .linfer` packer + CLI)
   - Wave 2 imatrix-format commit: `HEAD` of `feat/w2-spec` (both `llama.cpp` importance-matrix layouts: legacy `.dat` with trailer and GGUF `in_sum2` / `counts`, plus MoE block selection)
-  - Wave 2 independent review: **missing (rate-limited)** — `10` read-only attempts on
+  - Wave 2 independent review: **missing (rate-limited)** — `12` read-only attempts on
     `anthropic/claude-fable-5-2` (mission `2106d87b-f6a0-4d14-93c3-025a2cdc317f` plus fresh consults
     `103f4882-8698-4e26-af17-0d52cbe28d56`, `e5be9c7a-48cb-4522-873c-6a9aef5728fe`,
-    `7d3ee2ad-69c0-4f92-a2c3-15f51ed3a163`, `cb29dfb7-fbdf-41f6-9fd9-b39dca618e0e`) were all
-    interrupted by model cooldown between `2026-12-09T10:04Z` and `12:21Z`; **no review findings were
-    obtained**. The review remains outstanding and retryable; nothing in this card depends on an
+    `7d3ee2ad-69c0-4f92-a2c3-15f51ed3a163`, `cb29dfb7-fbdf-41f6-9fd9-b39dca618e0e`,
+    `e18442a8-3020-4fc7-a272-00d68ed1ec99`, `fce2a538-8d24-4d86-9b44-dd27831ecce8`) were all
+    interrupted by model cooldown between `2026-12-09T10:04Z` and `12:52Z`; **no review findings were
+    obtained** (latest cooldown expires `13:06:37Z`). The review remains outstanding and retryable; nothing in this card depends on an
     independent review having happened. See the mechanical self-check in section 2, which is
     explicitly *not* a substitute for it.
 - **Covered Files**:
@@ -102,7 +103,8 @@
     spec-card overstatement and trivial-theorem risk remain unreviewed
 - **Deferred (still open in Wave 2, not claimed by this card)**:
   - Independent read-only milestone review of the proof/format foundation (`SwizzleProofs.lean`,
-    `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card): rate-limited, `0` findings obtained
+    `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card): rate-limited, `12` attempts, `0`
+    findings obtained; still outstanding and retryable
   - `Qwen4` plugin extension for the pack pipeline (source-tensor name mapping + per-layer format policy; the packer is currently driven by an explicit plan file)
   - One-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity harness (the CPU-side
     *integer schedule* parity is now executable and passing — see section 2 — but the float one-layer
