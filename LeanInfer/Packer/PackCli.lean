@@ -86,10 +86,11 @@ private def pushU64 (b : ByteArray) (v : UInt64) : ByteArray := Id.run do
 private def pushStr (b : ByteArray) (s : String) : ByteArray :=
   pushU64 b (UInt64.ofNat s.toUTF8.size) ++ s.toUTF8
 
-/-- Build a legacy `llama.cpp` importance-matrix file, including the trailing `n_calls` +
-    dataset-path record. -/
+/-- Build a legacy `llama.cpp` importance-matrix file with the trailer variant selected by
+    `withTrailer` / `withCalls` (`n_calls` + dataset path, dataset path only, or no trailer). -/
 private def buildImatrixLegacyFile
-    (entries : Array (String × Nat × Array Float)) (dataset : String) : ByteArray := Id.run do
+    (entries : Array (String × Nat × Array Float)) (dataset : String)
+    (withTrailer : Bool := true) (withCalls : Bool := true) : ByteArray := Id.run do
   let mut out := pushU32 ByteArray.empty (UInt32.ofNat entries.size)
   for (name, ncall, vals) in entries do
     let nb := name.toUTF8
@@ -99,10 +100,12 @@ private def buildImatrixLegacyFile
     out := pushU32 out (UInt32.ofNat vals.size)
     for v in vals do
       out := pushU32 out (f32Bits v)
-  out := pushU32 out (UInt32.ofNat entries.size)
-  let db := dataset.toUTF8
-  out := pushU32 out (UInt32.ofNat db.size)
-  out := out ++ db
+  if withTrailer then
+    if withCalls then
+      out := pushU32 out (UInt32.ofNat entries.size)
+    let db := dataset.toUTF8
+    out := pushU32 out (UInt32.ofNat db.size)
+    out := out ++ db
   return out
 
 /-- Build a GGUF importance-matrix file (`general.type`, `imatrix.chunk_count`,
@@ -241,6 +244,19 @@ private def testImatrix : IO Bool := do
         (entries.size == 1 && e.name == "blk.0.attn_q" && e.ncall == 7 && e.blocks.size == 1 &&
          e.blocks[0]!.size == 64 && maxAbsDiff e.blocks[0]! vals < 1.0e-5)
         s!"Δ∞={maxAbsDiff e.blocks[0]! vals}") && ok
+  ok := (← check "legacy imatrix accepts a trailer-less file"
+    (match parseImatrix (buildImatrixLegacyFile #[("blk.0.attn_q", 7, vals)] "" (withTrailer := false)) with
+     | .error _ => false
+     | .ok es => match es[0]? with
+       | some e => e.blocks.size == 1 && maxAbsDiff e.blocks[0]! (vals.map (fun v => v / 7.0)) < 1.0e-5
+       | none => false)) && ok
+  ok := (← check "legacy imatrix accepts a trailer without n_calls"
+    (match parseImatrix
+        (buildImatrixLegacyFile #[("blk.0.attn_q", 7, vals)] "dataset-a" (withCalls := false)) with
+     | .error _ => false
+     | .ok es => match es[0]? with
+       | some e => e.blocks.size == 1 && maxAbsDiff e.blocks[0]! (vals.map (fun v => v / 7.0)) < 1.0e-5
+       | none => false)) && ok
   ok := (← check "legacy imatrix rejects trailing bytes"
     (match parseImatrix (legacy.push 0) with | .error _ => true | .ok _ => false)) && ok
   ok := (← check "legacy imatrix rejects truncation"
@@ -467,12 +483,12 @@ private def runSelfTest : IO UInt32 := do
     IO.println "[linfer-pack] FAIL"
     return 1
 
-private def loadImatrix? (path : String) : IO (Option (Array ImatrixEntry)) := do
+private def loadImatrix? (path : String) : IO (Option (Array ImatrixEntry) × String) := do
   if path == "-" then
-    return none
+    return (none, "none")
   let b ← IO.FS.readBinFile path
   match parseImatrix b with
-  | .ok es => return some es
+  | .ok es => return (some es, if looksLikeGguf b then "gguf" else "legacy")
   | .error e => throw (IO.userError s!"linfer-pack: {e}")
 
 private def runPack (planPath modelPath imatrixPath outPath : String) : IO UInt32 := do
@@ -487,7 +503,10 @@ private def runPack (planPath modelPath imatrixPath outPath : String) : IO UInt3
     match parseSafetensorsIndex? modelBuf with
     | .ok x => pure x
     | .error e => throw (IO.userError s!"linfer-pack: {e}")
-  let imatrix? ← loadImatrix? imatrixPath
+  let (imatrix?, imatrixLayout) ← loadImatrix? imatrixPath
+  if imatrixPath != "-" then
+    let entryCount := match imatrix? with | some es => es.size | none => 0
+    IO.println s!"[linfer-pack] importance matrix: {imatrixLayout} layout, {entryCount} entr(ies)"
   let entries : Array PackLayoutEntry := plan.map fun p => {
     name := p.name, layerIdx := p.layerIdx, fmt := p.fmt, hadBlock := p.hadBlock,
     rows := p.rows, cols := p.cols }

@@ -23,10 +23,11 @@ Offline packer input plumbing for Wave 2 (`BF16 + Hessian → .linfer`):
 `llama.cpp` writes two importance-matrix layouts, and both are implemented here:
 
 * **legacy `.dat`** — `u32 nEntries; nEntries × { u32 nameLen; nameLen B UTF-8 name; u32 ncall;
-  u32 nval; nval × f32 LE }`, then a **trailer** `u32 nCalls; u32 datasetLen; datasetLen B UTF-8
-  dataset path`. Stored values are already scaled as `(sum2 / count) × ncall`, so the per-column
-  mean squared activation recovered here is `stored / ncall`. Exact consumption is enforced: any
-  byte left over after the trailer is rejected.
+  u32 nval; nval × f32 LE }`, then an optional **trailer** (`u32 nCalls; u32 datasetLen; datasetLen B
+  UTF-8 dataset path`, also accepted without the `nCalls` field, or absent entirely). Stored values
+  are already scaled as `(sum2 / count) × ncall`, so the per-column mean squared activation recovered
+  here is `stored / ncall`. Exact consumption is enforced in every accepted variant, so a partial
+  trailer or stray trailing bytes are rejected.
 * **GGUF** (current default) — a real GGUF container carrying `general.type = "imatrix"`,
   `imatrix.datasets`, `imatrix.chunk_count` (u32) and `imatrix.chunk_size` (u32), with two F32
   tensors per weight: `<name>.in_sum2` of dims `[cols, nmat]` and `<name>.counts` of dims
@@ -644,9 +645,10 @@ def parseImatrixGguf (buf : ByteArray) : Except String (Array ImatrixEntry) :=
 
 /-! ### Legacy `.dat` importance matrix -/
 
-/-- Parse a legacy `llama.cpp` importance-matrix file, including its trailing `n_calls` +
-    dataset-path record, and normalize the stored `(sum2 / count) × ncall` values back to per-column
-    mean squared activations (`stored / ncall`). Exact consumption is enforced. -/
+/-- Parse a legacy `llama.cpp` importance-matrix file, including the optional trailing
+    `n_calls` + dataset-path record (accepted with or without the `n_calls` field, or absent), and
+    normalize the stored `(sum2 / count) × ncall` values back to per-column mean squared activations
+    (`stored / ncall`). Exact consumption is enforced in every accepted variant. -/
 def parseImatrixLegacy (buf : ByteArray) : Except String (Array ImatrixEntry) := Id.run do
   if buf.size < 4 then
     return .error s!"imatrix: file of {buf.size} B is shorter than the 4-byte entry count"
@@ -689,17 +691,24 @@ def parseImatrixLegacy (buf : ByteArray) : Except String (Array ImatrixEntry) :=
         else vals.map (fun v => v / Float.ofNat ncall)
       let entry : ImatrixEntry := { name := name, ncall := ncall, blocks := #[meanSq] }
       out := out.push entry
-  if off + 8 > buf.size then
-    return .error s!"imatrix: truncated legacy trailer at offset {off} (file is {buf.size} B)"
-  let dsLen := (readU32LE buf (off + 4)).toNat
-  if dsLen > imatrixMaxNameBytes then
-    return .error s!"imatrix: implausible dataset-path length {dsLen} at offset {off + 4}"
-  let trailerEnd := off + 8 + dsLen
-  if trailerEnd > buf.size then
-    return .error s!"imatrix: truncated {dsLen}-byte dataset path at offset {off + 8} (file is {buf.size} B)"
-  if trailerEnd < buf.size then
-    return .error s!"imatrix: {buf.size - trailerEnd} trailing byte(s) after the legacy trailer"
-  return .ok out
+  -- Trailer variants written by different `llama.cpp` revisions: nothing at all, or a
+  -- `u32 datasetLen; path` record, or `u32 n_calls; u32 datasetLen; path`. Every accepted variant
+  -- must consume the file exactly, so a partial trailer or stray bytes are still rejected.
+  let datasetPathAt? (start : Nat) : Option String :=
+    if start + 4 > buf.size then none
+    else
+      let len := (readU32LE buf start).toNat
+      if len > imatrixMaxNameBytes then none
+      else if start + 4 + len != buf.size then none
+      else String.fromUTF8? (buf.extract (start + 4) (start + 4 + len))
+  if off == buf.size then
+    return .ok out
+  else if (datasetPathAt? (off + 4)).isSome then
+    return .ok out
+  else if (datasetPathAt? off).isSome then
+    return .ok out
+  else
+    return .error s!"imatrix: {buf.size - off} byte(s) after {n} entr(ies) do not form a legacy trailer"
 
 /-- Parse an importance-matrix file in either `llama.cpp` layout: GGUF when the file starts with the
     GGUF magic, legacy `.dat` otherwise. -/
