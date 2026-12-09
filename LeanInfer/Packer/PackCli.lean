@@ -113,11 +113,12 @@ private def buildImatrixLegacyFile
     `withCounts = false` omits the `.counts` tensors to exercise the fail-closed path. -/
 private def buildImatrixGgufFile
     (entries : Array (String × Array (Array Float) × Array Float))
-    (typeStr : String := "imatrix") (version : Nat := 3) (withCounts : Bool := true) : ByteArray :=
+    (typeStr : String := "imatrix") (version : Nat := 3) (withCounts : Bool := true)
+    (sumType : Nat := 0) (kvType : Nat := 8) : ByteArray :=
   Id.run do
     let mut kv : ByteArray := ByteArray.empty
     kv := pushStr kv "general.type"
-    kv := pushU32 kv 8
+    kv := pushU32 kv (UInt32.ofNat kvType)
     kv := pushStr kv typeStr
     kv := pushStr kv "imatrix.chunk_count"
     kv := pushU32 kv 4
@@ -138,7 +139,7 @@ private def buildImatrixGgufFile
       infos := pushU32 infos 2
       infos := pushU64 infos (UInt64.ofNat cols)
       infos := pushU64 infos (UInt64.ofNat nmat)
-      infos := pushU32 infos 0
+      infos := pushU32 infos (UInt32.ofNat sumType)
       infos := pushU64 infos (UInt64.ofNat sumOff)
       for blk in blocks do
         for v in blk do
@@ -301,6 +302,14 @@ private def testImatrix : IO Bool := do
   ok := (← check "gguf imatrix rejects an unsupported version"
     (match parseImatrix
         (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])] (version := 1)) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects a non-F32 in_sum2"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])] (sumType := 1)) with
+     | .error _ => true | .ok _ => false)) && ok
+  ok := (← check "gguf imatrix rejects an unknown metadata value type"
+    (match parseImatrix
+        (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[5.0])] (kvType := 99)) with
      | .error _ => true | .ok _ => false)) && ok
   ok := (← check "gguf imatrix maps zero counts to uniform weights"
     (match parseImatrix (buildImatrixGgufFile #[("blk.0.attn_q", #[vals], #[0.0])]) with
