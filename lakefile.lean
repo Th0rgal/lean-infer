@@ -25,6 +25,7 @@ lean_lib «LeanInfer» where
     .submodules `LeanInfer.IR,
     .submodules `LeanInfer.Targets,
     .submodules `LeanInfer.Planner,
+    .submodules `LeanInfer.Pack,
     .submodules `LeanInfer.Models,
     .submodules `LeanInfer.Lint,
     .submodules `LeanInfer.Driver
