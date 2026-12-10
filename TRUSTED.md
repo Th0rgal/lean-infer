@@ -60,9 +60,10 @@ about the Float-free integer models in `LeanInfer/Pack/SwizzleMath.lean`. The fo
   to `u + offset` in `Float`: `HQ4` `[-8, 7]`, `HQ8` `[-128, 127]`, `HQ3_HAD` `[-4, 3]` are integers,
   but `HQ2_HAD` uses the half-integer grid `{±0.5, ±1.5}` (offset `-1.5`). The integer model covers
   `HQ2_HAD` only after scaling levels by `2` (absorbed into the row scale); this map is not modeled.
-- **Container validator.** `LinferFormat.checkLinferManifestBool` has no `Prop` specification
-  proved equivalent to it (a `LinferManifestSound` iff is a Wave 3 follow-up); it is exercised by the
-  `linfer-pack selftest` positive and negative container checks.
+- **Container validator.** `LinferFormat.checkLinferManifestBool` is proved to decide
+  `LinferManifestSound` exactly (`linferValidatorExact_holds`). The byte-level decoder
+  (`decodeAndValidateLinferDirectory?`) that produces the manifest is not modeled; it is exercised by
+  the `linfer-pack selftest` positive and negative container checks.
 - **Hexagon C leaf kernels.** `linfer_hmx_gemm_qtile` and the other 7 leaf kernels exist only as
   prototypes in `c/linfer_abi.h`. When implemented they are trusted C code, related to
   `hmxStorageRowDot` (`hmxStorageRowDot_eq_ref`) / `multiSuperTileGemvHmx` by the one-layer parity gate (cosine `>= 0.9995`)

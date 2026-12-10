@@ -6,4 +6,5 @@ import LeanInfer.Planner.DirectIo
 import LeanInfer.Models.Qwen4
 import LeanInfer.Spec
 import LeanInfer.Contracts.Wave2
+import LeanInfer.Contracts.LinferManifest
 import LeanInfer.Lint.TrustedGate

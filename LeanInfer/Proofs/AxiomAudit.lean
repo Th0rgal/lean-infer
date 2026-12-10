@@ -8,6 +8,7 @@ import LeanInfer.Proofs.HexagonFreestandingProofs
 import LeanInfer.Proofs.Mutants
 import LeanInfer.Proofs.SwizzleProofs
 import LeanInfer.Proofs.Wave2Proofs
+import LeanInfer.Proofs.LinferManifestProofs
 
 /-!
 # In-Kernel Transitive Axiom Gate (`LeanInfer.Proofs.AxiomAudit`)
@@ -74,6 +75,9 @@ def wave2PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.multiSuperTileGemvHmx_eq_ref
   , ``LeanInfer.Proofs.zeroPadInert_holds
   , ``LeanInfer.Proofs.hmxStorageRowDot_eq_ref
+  , ``LeanInfer.Proofs.linferValidatorExact_holds
+  , ``LeanInfer.Proofs.noOverlapCheckMutant_not_exact
+  , ``LeanInfer.Proofs.rejectAllMutant_not_exact
   , ``LeanInfer.Proofs.hq4_roundTrip
   , ``LeanInfer.Proofs.hq2_roundTrip
   , ``LeanInfer.Proofs.hq3_roundTrip

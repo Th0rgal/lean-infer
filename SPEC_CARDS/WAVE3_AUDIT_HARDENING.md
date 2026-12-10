@@ -1,4 +1,4 @@
-# Spec Card — Wave 3 (part 1): Whole-Tree Axiom Audit, Lint Hardening & Strict `verify`
+# Spec Card — Wave 3 (part 1): Whole-Tree Axiom Audit, Lint Hardening, Strict `verify` & Container Validator Contract
 
 - **Repository**: `Th0rgal/lean-infer`
 - **Track**: Wave 3 prerequisite hardening (follow-ups of Wave 2 review `52568b53`, merged `9d32eb4`)
@@ -8,6 +8,7 @@
   - `LeanInfer/Lint/TrustedGate.lean` (token-level native-evaluation ban; audit-coverage check)
   - `LeanInfer/Packer/PackCli.lean` (`verify` covers every container tensor; CLI exit codes)
   - `LeanInfer/Contracts/Wave2.lean`, `LeanInfer/Proofs/Wave2Proofs.lean` (`ZeroPadInert` without the unused hypothesis; `hmxStorageRowDot_eq_ref`)
+  - `LeanInfer/Contracts/LinferManifest.lean` (new, default library: `LinferManifestSound`, `LinferValidatorExact`), `LeanInfer/Proofs/LinferManifestProofs.lean` (new)
 
 ## 1. Contracts
 
@@ -18,12 +19,13 @@
 | **No native evaluation** | `linfer lint` (`checkLeanHygiene`) | The identifier tokens `native`, `native_decide`, `bv_decide`, `skipKernelTC`, `ofReduceBool`, `ofReduceNat` and `trustCompiler` are rejected after comments and strings are stripped and `«»` quoting is removed, whatever the spacing or line breaks. |
 | **`verify` is total** | `linfer-pack verify` | Fails unless the plan names every tensor of the container, and only those tensors. |
 | **CLI failures exit 1** | `linfer-pack` | Unknown subcommands and every thrown error print one line and exit `1`; `linfer-pack` with no arguments or `--help` prints usage and exits `0`. |
+| **Container validator is exact** | `LinferValidatorExact` (`LeanInfer/Contracts/LinferManifest.lean`) | `checkLinferManifestBool target m = true` iff `LinferManifestSound target m`: page-aligned data offset after the directory; unique bank ids and tensor names; pairwise-disjoint banks; pinned bytes within the rpcmem budget; each bank after the directory, whole direct-I/O pages, within one VA window (and `< 2^31` on 32-bit targets); in-bank tensors pairwise disjoint; each tensor validly named, non-empty, exactly `tiledBytes` long, with a power-of-two `hadBlock ≥ 64` dividing `cols` iff rotated (else `0`), tile-aligned and inside its bank. |
 | **Storage schedule is the contract** | `hmxStorageRowDot_eq_ref` | `hmxStorageRowDot` (cited in `TRUSTED.md`) equals the literal row-major right-hand side of `TileStorageSwizzleEquiv storageIdx`. |
 
 ## 2. Evidence
 
-- **Proved**: `hmxStorageRowDot_eq_ref`, `zeroPadInert_holds` (restated); hand lists `23` Wave 1 + `33` Wave 2.
-- **Audited**: `LeanInferProofs` `1566` constants (`675` theorems, `22` modules); `LeanInfer.Audit.Driver` `1171` / `13`; `LeanInfer.Audit.Cpu` `888` / `10`; `LeanInfer.Audit.Hexagon` `1081` / `11`; `LeanInfer.Audit.Packer` `1675` / `11`. The union covers every one of the `34` non-root `LeanInfer.*` modules.
+- **Proved**: `hmxStorageRowDot_eq_ref`, `zeroPadInert_holds` (restated), `linferValidatorExact_holds`; refuted mutants `noOverlapCheckMutant_not_exact` (drops the in-bank overlap check) and `rejectAllMutant_not_exact`; hand lists `23` Wave 1 + `36` Wave 2/3.
+- **Audited**: `LeanInferProofs` `1752` constants (`740` theorems, `25` modules); `LeanInfer.Audit.Driver` `1318` / `15`; `LeanInfer.Audit.Cpu` `888` / `10`; `LeanInfer.Audit.Hexagon` `1081` / `11`; `LeanInfer.Audit.Packer` `1675` / `11`. The union covers every one of the `36` non-root `LeanInfer.*` modules.
 - **Negative controls** (each run once against a temporary file, then removed):
   - `decide +native` at end of line before `theorem`, `native := true` on its own line, `set_option debug.skipKernelTC true in`, `bv_decide` and `decide +«native»` in `LeanInfer/Cpu/` each fail `linfer lint` (exit `1`); `def «lean-native-ok»` passes.
   - An unimported `LeanInfer/Cpu/Orphan.lean` fails lint as outside every audit root; deleting the audit command from `LeanInfer/Audit/Packer.lean` fails lint.
@@ -32,5 +34,5 @@
 ## 3. Still deferred within Wave 3
 
 - One-layer `hexagon-sim` vs `LeanInferCpu` vs BF16 parity (cosine `>= 0.9995`) and WikiText-2 PPL (`< 5.25`): need the Qwen4 weights on `dgx-spark` (`/mnt/spark-vault`, root-only).
-- `LinferManifestSound` iff `checkLinferManifestBool`.
+- The byte-level decoder `decodeAndValidateLinferDirectory?` is not modeled (tested only).
 - Reconcile `Qwen4.hcBridgeBytes` (`86` `hc_down_inject` tensors) with the real tensor list.
