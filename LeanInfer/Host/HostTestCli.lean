@@ -1,17 +1,19 @@
 import LeanInfer.Host.EngramIo
+import LeanInfer.Host.CdspDoorbell
 
 /-!
 # `linfer-host-test`
 
-Self-test of the `O_DIRECT` shim and the Engram reader on a synthetic shard written to a temporary
-directory: every row of every page is read back through `O_DIRECT` and compared with the bytes
-written, and the shim's fail-closed paths (misaligned, oversized and past-EOF reads, short files,
-out-of-range rows, missing files) must all raise errors.
+Self-test of the `O_DIRECT` shim, the Engram reader and the CDSP doorbell loopback. The shard checks
+read every row of a synthetic shard back through `O_DIRECT`. The doorbell checks post one step
+overlapped with `EngramShard.prefetchAsync`, then reject a double-submit, a zero-token batch and a
+submit after `close`.
 -/
 
 namespace LeanInfer.Host.Test
 
 open LeanInfer.IR
+open LeanInfer.Contracts
 
 /-- Small synthetic geometry with the real page layout: 3 pages, the last one partly filled. -/
 def testHook : EngramHookSpec := {
@@ -79,10 +81,127 @@ def shardChecks (sh : EngramShard) : IO (Array Bool) := do
   results := results.push (← check "head out of range rejected" (← fails (sh.readRow testHook.numHashHeads 0)))
   return results
 
+/-- Loopback doorbell config: the same bounds the proofs use (`doorbellCfgOk`). -/
+def testDoorbellCfg : DoorbellConfig :=
+  { numLayers := 40, numVaBanks := 4, bankByteCap := 64 * 1024 * 1024, engramStagingBase := 4096,
+    engramStagingBytes := 1024 * 1024, maxBatchTokens := 8 }
+
+def testStepCmd : StepCmd :=
+  { layerStart := 0, layerCount := 1, batchTokens := 1, vaBankIdx := 0, vaBankOffset := 0,
+    vaBankByteLen := 4096, engramByteLen := 4096 }
+
+/-- Loopback whose completion always reports `status` and zero tokens. -/
+def mkFixedStatusTransport (status : Nat) : IO DoorbellTransport := do
+  let posted : IO.Ref (Option Nat) ← IO.mkRef none
+  let stopped : IO.Ref Bool ← IO.mkRef false
+  return {
+    submit := fun _ seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      posted.set (some seq)
+    complete := fun seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      match ← posted.get with
+      | some postedSeq =>
+        if postedSeq != seq then
+          throw (doorbellError s!"loopback seq {postedSeq} ≠ {seq}")
+        posted.set none
+        return { seq := seq, status := status, tokensEmitted := 0 }
+      | none => throw (doorbellError "loopback has nothing posted")
+    shutdown := do
+      posted.set none
+      stopped.set true
+  }
+
+/-- Loopback whose first `shutdown` throws and whose second one stops. -/
+def mkFlakyShutdownTransport : IO DoorbellTransport := do
+  let posted : IO.Ref (Option (StepCmd × Nat)) ← IO.mkRef none
+  let stopped : IO.Ref Bool ← IO.mkRef false
+  let attempts : IO.Ref Nat ← IO.mkRef 0
+  return {
+    submit := fun cmd seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      posted.set (some (cmd, seq))
+    complete := fun seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      match ← posted.get with
+      | some (cmd, postedSeq) =>
+        if postedSeq != seq then
+          throw (doorbellError s!"loopback seq {postedSeq} ≠ {seq}")
+        posted.set none
+        return { seq := seq, status := 0, tokensEmitted := cmd.batchTokens }
+      | none => throw (doorbellError "loopback has nothing posted")
+    shutdown := do
+      let n ← attempts.get
+      attempts.set (n + 1)
+      if n == 0 then
+        throw (doorbellError "shutdown failed once")
+      posted.set none
+      stopped.set true
+  }
+
+def testStepCmdZero : StepCmd := { testStepCmd with batchTokens := 0 }
+
+/-- Doorbell checks on an open shard: overlapped prefetch, then the rejections. -/
+def doorbellChecks (sh : EngramShard) : IO (Array Bool) := do
+  let mut results : Array Bool := #[]
+  let transport ← mkLoopbackTransport
+  let sess ← DoorbellSession.open testDoorbellCfg transport
+  let rows ← sess.runStepWithEngramPrefetch sh #[(0, 0), (1, 59)] 2 testStepCmd
+  let (got, done) := rows
+  let rowsOk := got.size == 2 && got[0]!.data == (expectedRow 0).data && got[1]!.data == (expectedRow 59).data
+  results := results.push (← check "overlapped prefetch + doorbell step" (rowsOk && done.status == 0 && done.tokensEmitted == 1))
+  let after ← sess.read
+  results := results.push (← check "slot idle after completion" (after.phase == .idle && after.hostSeq == 1 && after.cdspSeq == 1))
+  results := results.push (← check "double-submit rejected" (← fails do
+    discard <| sess.submitStep testStepCmd
+    discard <| sess.submitStep testStepCmd))
+  let mid ← sess.read
+  results := results.push (← check "rejected double-submit leaves one step in flight" (mid.phase == .inFlight && mid.hostSeq == 2))
+  let (done2, idle2) ← sess.awaitStep
+  results := results.push (← check "in-flight step still completes" (done2.seq == 2 && idle2.phase == .idle))
+  results := results.push (← check "zero batch rejected" (← fails (sess.submitStep testStepCmdZero)))
+  let closed ← sess.close
+  results := results.push (← check "clean shutdown" (closed.phase == .stopped))
+  results := results.push (← check "submit after close rejected" (← fails (sess.submitStep testStepCmd)))
+  let reaped ← DoorbellSession.open testDoorbellCfg (← mkLoopbackTransport)
+  let prefetchFailed ← fails (reaped.runStepWithEngramPrefetch sh #[(0, testHook.numRows)] 1 testStepCmd)
+  let reapedState ← reaped.read
+  results := results.push (← check "prefetch failure reaped to idle"
+    (prefetchFailed && reapedState.phase == .idle && reapedState.hostSeq == reapedState.cdspSeq &&
+      reapedState.lastCmd?.isNone))
+  let dsp ← DoorbellSession.open testDoorbellCfg (← mkFixedStatusTransport 7)
+  discard <| dsp.submitStep testStepCmd
+  let statusFailed ← fails dsp.awaitStep
+  let dspState ← dsp.read
+  results := results.push (← check "dsp status throws and returns idle"
+    (statusFailed && dspState.phase == .idle && dspState.hostSeq == 1 && dspState.cdspSeq == 1 &&
+      dspState.lastCmd?.isNone))
+  let inflight ← DoorbellSession.open testDoorbellCfg (← mkLoopbackTransport)
+  discard <| inflight.submitStep testStepCmd
+  let drained ← inflight.close
+  results := results.push (← check "close while in flight drains and stops"
+    (drained.phase == .stopped && drained.hostSeq == 1 && drained.cdspSeq == 1 && drained.lastCmd?.isNone))
+  let flaky ← DoorbellSession.open testDoorbellCfg (← mkFlakyShutdownTransport)
+  let shutdownFailed ← fails flaky.close
+  let retryable ← flaky.read
+  let retried ← flaky.close
+  results := results.push (← check "failed transport shutdown stays idle and retries"
+    (shutdownFailed && retryable.phase == .idle && retried.phase == .stopped))
+  return results
+
 /-- All checks; the shard descriptor is closed even when a check throws. -/
 def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   let sh ← EngramShard.openPath testHook path.toString
-  let mut results ← try shardChecks sh finally sh.close
+  let mut results ← try
+    let a ← shardChecks sh
+    let b ← doorbellChecks sh
+    pure (a ++ b)
+  finally
+    sh.close
   results := results.push (← check "short shard rejected at open" (← fails (EngramShard.openPath testHook shortPath.toString)))
   results := results.push (← check "missing file rejected" (← fails (EngramShard.openPath testHook (dir / "missing.bin").toString)))
   let passed := results.filter id |>.size
