@@ -7,7 +7,8 @@ def main (args : List String) : IO UInt32 := do
   | [] =>
     let tiles ← LeanInfer.Cpu.runCpuTileSelfTests
     let swizzle ← LeanInfer.Cpu.testSwizzleScheduleParity
-    if tiles && swizzle then
+    let codec ← LeanInfer.Cpu.testCodecDifferential
+    if tiles && swizzle && codec then
       IO.println "[linfer-cpu-test] PASS"
       return 0
     else

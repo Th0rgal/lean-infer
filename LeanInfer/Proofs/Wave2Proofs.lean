@@ -8,9 +8,12 @@ open LeanInfer.Pack LeanInfer.Contracts
 /-!
 # `LeanInfer.Proofs.Wave2Proofs` — Wave 2 contract extensions and mutant refutations
 
-Discharges every contract in `LeanInfer.Contracts.Wave2` and refutes one mutant implementation per
-parameterised contract (column-major storage, swapped nibbles, dropped bit plane, non-symmetric
-butterfly).
+Discharges every contract in `LeanInfer.Contracts.Wave2` and refutes at least one mutant
+implementation per parameterised contract: column-major storage (`StorageMapRoundTrip` and
+`TileStorageSwizzleEquiv`), swapped vertical half (`MultiSuperTileGemvEquiv`), swapped nibbles
+(`HQ4`), swapped planes (`HQ2_HAD`), dropped plane (`HQ3_HAD`) and a non-symmetric butterfly
+(`SelfAdjoint`). The codec mutant witnesses are one-hot groups that the real codecs round-trip
+(`hq4_roundTrip`, `hq2_roundTrip`, `hq3_roundTrip`).
 -/
 
 /-! ## 1. Storage map -/
@@ -27,22 +30,36 @@ theorem storageIdx_roundTrip : StorageMapRoundTrip storageIdx := by
     show 64 * (i.val / 64) + i.val % 64 = i.val
     omega
 
-theorem tileStorageSwizzleEquiv_holds
-    (packed : Fin 4096 → Int) (scale : Fin 64 → Int) (x : Fin 64 → Int) (r : Fin 64) :
-    TileStorageSwizzleEquiv packed scale x r :=
-  hmxFourSubtileRowDot_eq_superTileRowDot (fun row col => packed (storageIdx row col)) scale x r
+theorem tileStorageSwizzleEquiv_holds : TileStorageSwizzleEquiv storageIdx :=
+  fun packed scale x r =>
+    hmxFourSubtileRowDot_eq_superTileRowDot (fun row col => packed (storageIdx row col)) scale x r
 
-/-! ## 2. Multi-super-tile GEMV -/
+/-! ## 2. Multi-super-tile GEMV and zero padding -/
 
-theorem multiSuperTileGemvEquiv_holds
+theorem multiSuperTileGemvEquiv_holds : MultiSuperTileGemvEquiv hmxFourSubtileRowDot :=
+  fun _ level scale x rb r =>
+    sumFin_congr _ _ (fun cg =>
+      hmxFourSubtileRowDot_eq_superTileRowDot (level rb cg) (scale rb cg) (x cg) r)
+
+/-- The HMX schedule GEMV is literally `multiSuperTileGemvHmx`, so the contract covers it. -/
+theorem multiSuperTileGemvHmx_eq_ref
     (colTiles : Nat)
     (level : Nat → Fin colTiles → Fin 64 → Fin 64 → Int)
     (scale : Nat → Fin colTiles → Fin 64 → Int)
     (x : Fin colTiles → Fin 64 → Int)
     (rb : Nat) (r : Fin 64) :
-    MultiSuperTileGemvEquiv colTiles level scale x rb r :=
-  sumFin_congr _ _ (fun cg =>
-    hmxFourSubtileRowDot_eq_superTileRowDot (level rb cg) (scale rb cg) (x cg) r)
+    multiSuperTileGemvHmx colTiles level scale x rb r =
+      multiSuperTileGemvRef colTiles level scale x rb r :=
+  multiSuperTileGemvEquiv_holds colTiles level scale x rb r
+
+theorem zeroPadInert_holds (colTiles cols : Nat) (w x : Fin (64 * colTiles) → Int) :
+    ZeroPadInert colTiles cols w x := by
+  intro _ hz
+  apply sumFin_congr
+  intro c
+  by_cases h : c.val < cols
+  · simp only [h, ite_true]
+  · simp only [h, ite_false, hz c (by omega), Int.zero_mul]
 
 /-! ## 3. Codec round trips -/
 
@@ -159,6 +176,31 @@ theorem fwht_selfAdjoint : FwhtSelfAdjoint :=
 /-- Mutant: column-major storage (`(r, c) ↦ 64 c + r`). -/
 def colMajorStorageMutant (r c : Fin 64) : Fin 4096 := ⟨64 * c.val + r.val, by omega⟩
 
+/-- Column-major storage is refuted by the storage-order schedule contract as well: with a one-hot
+    buffer at storage index `1` (code `(0, 1)` row-major) and a one-hot activation at column `1`,
+    the real layout gives `1` while the column-major map reads index `64` and gives `0`. -/
+theorem colMajorStorageMutant_not_swizzleEquiv : ¬ TileStorageSwizzleEquiv colMajorStorageMutant := by
+  intro h
+  have := h (fun i => if i.val = 1 then 1 else 0) (fun _ => 1) (fun c => if c.val = 1 then 1 else 0)
+    ⟨0, by decide⟩
+  rw [hmxFourSubtileRowDot_eq_superTileRowDot] at this
+  revert this
+  decide
+
+/-- Mutant: HMX schedule that reads the wrong vertical `32`-row half (`qr ↦ 1 - qr`). -/
+def swappedHalfRowDotMutant (level : Fin 64 → Fin 64 → Int) (scale : Fin 64 → Int)
+    (x : Fin 64 → Int) (r : Fin 64) : Int :=
+  let qr : Fin 2 := ⟨1 - r.val / 32, by omega⟩
+  let lr : Fin 32 := ⟨r.val % 32, Nat.mod_lt _ (by decide)⟩
+  scale r * hmxSubtile32x32CroutonRow level x qr ⟨0, by decide⟩ lr +
+    scale r * hmxSubtile32x32CroutonRow level x qr ⟨1, by decide⟩ lr
+
+theorem swappedHalfRowDotMutant_not_gemvEquiv : ¬ MultiSuperTileGemvEquiv swappedHalfRowDotMutant := by
+  intro h
+  have := h 1 (fun _ _ r _ => if r.val = 0 then 1 else 0) (fun _ _ _ => 1) (fun _ _ => 1) 0 ⟨0, by decide⟩
+  revert this
+  decide
+
 theorem colMajorStorageMutant_not_roundTrip : ¬ StorageMapRoundTrip colMajorStorageMutant := by
   intro h
   have := (h.1 ⟨0, by decide⟩ ⟨1, by decide⟩).1
@@ -169,7 +211,7 @@ theorem colMajorStorageMutant_not_roundTrip : ¬ StorageMapRoundTrip colMajorSto
 def packHq4SwappedMutant (codes : Fin 64 → Nat) : Fin 32 → Nat :=
   fun i => packNibbleByte (codes ⟨2 * i.val + 1, by omega⟩) (codes ⟨2 * i.val, by omega⟩)
 
-/-- Single-code witness group: code `0` is `1`, every other code is `0`. -/
+/-- Single-code witness group: code `0` is `v`, every other code is `0`. -/
 def oneHotCodes (v : Nat) : Fin 64 → Nat := fun i => if i.val = 0 then v else 0
 
 theorem hq4SwappedMutant_not_roundTrip :
@@ -200,16 +242,23 @@ def lowerButterflyMutant : {k : Nat} → HVec k → HVec k
     let fhi := lowerButterflyMutant hi
     .node flo (HVec.add flo fhi)
 
+/-- Mutant: `HQ2_HAD` unpacker that reads plane 1 as the low bit and plane 0 as the high bit. -/
+def unpackHq2SwappedPlaneMutant (bytes16 : Fin 16 → Nat) (i : Fin 64) : Nat :=
+  let b := i.val / 8
+  let j : Fin 8 := ⟨i.val % 8, Nat.mod_lt _ (by decide)⟩
+  unpackBitByte8 (bytes16 ⟨8 + b, by omega⟩) j + 2 * unpackBitByte8 (bytes16 ⟨b, by omega⟩) j
+
+theorem hq2SwappedPlaneMutant_not_roundTrip :
+    ¬ Group64RoundTrip 2 packHq2Group64 unpackHq2SwappedPlaneMutant := by
+  intro h
+  have := h (oneHotCodes 1) (fun i => by unfold oneHotCodes; split <;> decide) ⟨0, by decide⟩
+  revert this
+  decide
+
 theorem lowerButterflyMutant_not_selfAdjoint : ¬ SelfAdjoint lowerButterflyMutant := by
   intro h
   have := h 1 (.node (.scalar 1) (.scalar 0)) (.node (.scalar 0) (.scalar 1))
   revert this
-  decide
-
-/-- The witnesses above are not vacuous: the real codecs accept the same one-hot groups. -/
-theorem oneHot_roundTrips :
-    unpackHq4Group64 (packHq4Group64 (oneHotCodes 1)) ⟨0, by decide⟩ = 1 ∧
-    unpackHq3Group64 (packHq3Group64 (oneHotCodes 4)) ⟨0, by decide⟩ = 4 := by
   decide
 
 end LeanInfer.Proofs

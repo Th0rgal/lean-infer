@@ -39,11 +39,21 @@ about the Float-free integer models in `LeanInfer/Pack/SwizzleMath.lean`. The fo
   Evidence: `linfer-cpu-test` FWHT involution checks only.
 - **Float row scales.** The contracts use an exact `Int` row scale. On disk each group-64 row scale
   is an IEEE binary16 value (`TileRef.fp16Bits` / `fp16ToFloat`); FP16 rounding is not modeled.
-- **CPU codec vs. pure codec.** `TileRef.packGroup64` / `unpackGroup64` and
-  `TileRef.groupPlaneOffset` are intended to equal `packHq{2,3,4}Group64` / `storageIdx`; this is
-  checked by `linfer-cpu-test` byte-exactness and `SwizzleParity` (decoded real `HQ4` bytes), not by
-  a refinement proof.
+- **CPU codec vs. pure codec.** `TileRef.packGroup64` / `unpackGroup64` are intended to equal
+  `packHq{2,3,4}Group64` / `unpackHq{2,3,4}Group64`; this is checked by the executable differential
+  `LeanInfer.Cpu.testCodecDifferential` in `linfer-cpu-test` (258 groups per format, both pack
+  directions and both unpack directions, plus a swapped-nibble negative control), not by a refinement
+  proof. `TileRef.groupPlaneOffset` placing group `r` at `r * groupBytes` is the byte-level form of
+  `storageIdx` (row-major by group); that correspondence is by inspection only.
+- **Code-to-level map.** The contracts take integer levels. `TileRef.QuantGrid.level` maps a code `u`
+  to `u + offset` in `Float`: `HQ4` `[-8, 7]`, `HQ8` `[-128, 127]`, `HQ3_HAD` `[-4, 3]` are integers,
+  but `HQ2_HAD` uses the half-integer grid `{±0.5, ±1.5}` (offset `-1.5`). The integer model covers
+  `HQ2_HAD` only after scaling levels by `2` (absorbed into the row scale); this map is not modeled.
+- **Container validator.** `LinferFormat.checkLinferManifestBool` has no `Prop` specification
+  proved equivalent to it (a `LinferManifestSound` iff is a Wave 3 follow-up); it is exercised by the
+  `linfer-pack selftest` positive and negative container checks.
 - **Hexagon C leaf kernels.** `linfer_hmx_gemm_qtile` and the other 7 leaf kernels exist only as
   prototypes in `c/linfer_abi.h`. When implemented they are trusted C code, related to
-  `hmxStorageRowDot` / `multiSuperTileGemvHmx` by the deferred one-layer parity gate (cosine
-  `>= 0.9995`) only.
+  `hmxStorageRowDot` / `multiSuperTileGemvHmx` by the one-layer parity gate (cosine `>= 0.9995`)
+  only; that gate and the WikiText-2 perplexity gate (`< 5.25`) are deferred to Wave 3 (the Qwen4
+  weights on `dgx-spark` are root-only; operator decision 10 Dec).

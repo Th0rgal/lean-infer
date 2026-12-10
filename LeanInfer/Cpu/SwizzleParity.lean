@@ -23,7 +23,8 @@ Hexagon simulator.
 namespace LeanInfer.Cpu
 
 open LeanInfer.Pack (multiSuperTileGemvHmx multiSuperTileGemvRef superTileRowDot
-  hmxFourSubtileRowDot hmxSubtile32x32CroutonRow)
+  hmxFourSubtileRowDot hmxSubtile32x32CroutonRow packHq4Group64 unpackHq4Group64
+  packHq3Group64 unpackHq3Group64 packHq2Group64 unpackHq2Group64)
 
 /-- Deterministic splitmix-style 64-bit mix, so every check below is bit-reproducible. -/
 private def mix64 (seed i : UInt64) : UInt64 :=
@@ -117,6 +118,53 @@ def testSwizzleScheduleParity : IO Bool := do
     let (brokenMismatch, _) := rowStats broken
     ok := (← checkP "negative control: swapped vertical sub-tile half must NOT match the reference"
       (brokenMismatch >= 32) s!"{brokenMismatch}/64 rows differ (parity check has teeth)") && ok
+  return ok
+
+/-- Pure-model packer/unpacker for `fmt`, as arrays (the `Fin`-indexed functions of `SwizzleMath`). -/
+private def purePack (fmt : TileFmt) (codes : Array Nat) : Array Nat :=
+  let f : Fin 64 → Nat := fun i => codes[i.val]!
+  match fmt with
+  | .hq4 => Array.ofFn (packHq4Group64 f)
+  | .hq3Had => Array.ofFn (packHq3Group64 f)
+  | .hq2Had => Array.ofFn (packHq2Group64 f)
+  | .hq8 => #[]
+
+private def pureUnpack (fmt : TileFmt) (bytes : Array Nat) : Array Nat :=
+  match fmt with
+  | .hq4 => Array.ofFn (unpackHq4Group64 (fun i : Fin 32 => bytes[i.val]!))
+  | .hq3Had => Array.ofFn (unpackHq3Group64 (fun i : Fin 24 => bytes[i.val]!))
+  | .hq2Had => Array.ofFn (unpackHq2Group64 (fun i : Fin 16 => bytes[i.val]!))
+  | .hq8 => #[]
+
+/-- Differential test tying the proved pure codecs of `LeanInfer.Pack.SwizzleMath` to the executable
+    `TileRef.packGroup64` / `unpackGroup64` byte layout: for `HQ4`, `HQ3_HAD` and `HQ2_HAD`, over 256
+    random groups per format plus the all-zero and all-max groups, the two packers emit identical
+    bytes and each unpacker inverts the other's bytes. A negative control (swapped HQ4 nibbles) must
+    differ. -/
+def testCodecDifferential : IO Bool := do
+  let mut ok := true
+  for fmt in [TileFmt.hq4, .hq3Had, .hq2Had] do
+    let maxCode := 2 ^ fmt.bits - 1
+    let groups : List (Array Nat) :=
+      [Array.replicate 64 0, Array.replicate 64 maxCode] ++
+      (List.range 256).map fun g => Array.ofFn (n := 64) fun i =>
+        (intNoise (UInt64.ofNat (9000 + g)) i.val 0 (Int.ofNat maxCode)).toNat
+    let mut packMismatch := 0
+    let mut unpackMismatch := 0
+    for codes in groups do
+      let refBytes := (packGroup64 fmt codes).map (·.toNat)
+      let pureBytes := purePack fmt codes
+      if refBytes != pureBytes then packMismatch := packMismatch + 1
+      let refDecoded := unpackGroup64 fmt (ByteArray.mk (pureBytes.map UInt8.ofNat)) 0
+      let pureDecoded := pureUnpack fmt refBytes
+      if refDecoded != codes || pureDecoded != codes then unpackMismatch := unpackMismatch + 1
+    ok := (← checkP s!"{fmt.name} pure codec == TileRef packGroup64/unpackGroup64 ({groups.length} groups)"
+      (packMismatch == 0 && unpackMismatch == 0)
+      s!"pack mismatches={packMismatch}, unpack mismatches={unpackMismatch}") && ok
+  let codes := Array.ofFn (n := 64) fun i => i.val % 16
+  let swapped := Array.ofFn (n := 32) fun i => (codes[2 * i.val + 1]! % 16) + 16 * (codes[2 * i.val]! % 16)
+  ok := (← checkP "negative control: swapped-nibble HQ4 bytes must differ from TileRef"
+    (swapped != (packGroup64 .hq4 codes).map (·.toNat))) && ok
   return ok
 
 end LeanInfer.Cpu

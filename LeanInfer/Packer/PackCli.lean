@@ -7,7 +7,7 @@ import LeanInfer.Packer.Packer
 linfer-pack selftest
 linfer-pack pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer>
 linfer-pack inspect <file.linfer>
-linfer-pack verify <plan.json> <model.safetensors> <file.linfer> [minCos]
+linfer-pack verify <plan.json> <model.safetensors> <file.linfer> <minCos>  (explicit floor in (0, 1])
 ```
 
 `selftest` is fully synthetic: it builds a `safetensors` buffer and an importance-matrix buffer in
@@ -530,7 +530,9 @@ private def testWeightedQuantizer : IO Bool := do
 
 private def selftestPath : System.FilePath := "/tmp/linfer-pack-selftest.linfer"
 
-/-- Qwen4 HC bridge `hc_down_inject [8192, 260]` (`hq8Tile`, 82 tensors model-wide): the true
+/-- Qwen4 HC bridge `hc_down_inject [8192, 260]` (`hq8Tile`; `LeanInfer.Models.Qwen4.hcBridgeBytes`
+    charges 2 per bridge x 43 bridges = 86 model-wide, a planner count not yet checked against the
+    real GGUF tensor list): the true
     shape is recorded, the payload is zero-padded to `[8192, 320]` = `128 x 5` super-tiles, and the
     padded columns dequantize to exactly zero. -/
 private def testHcDownInject : IO Bool := do
@@ -871,16 +873,26 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
       match manifest.banks.find? (fun b => b.bankId == te.bankId) with
       | some b => pure b
       | none => throw (IO.userError s!"linfer-pack: bank {te.bankId} missing from `{linferPath}`")
+    if te.rows != pe.rows || te.cols != pe.cols || te.fmt != pe.fmt || te.hadBlock != pe.hadBlock then
+      throw (IO.userError
+        s!"linfer-pack: `{pe.name}` directory entry [{te.rows},{te.cols}] {quantFormatName te.fmt} hadBlock={te.hadBlock} does not match plan [{pe.rows},{pe.cols}] {quantFormatName pe.fmt} hadBlock={pe.hadBlock}")
     let lo := bank.hostFileOffset + te.inBankOffset
     let payload := buf.extract lo (lo + te.byteLen)
     if src.size != pe.rows * pe.cols then
       throw (IO.userError s!"linfer-pack: `{pe.src}` decoded {src.size} values, expected {pe.rows * pe.cols}")
     match pe.fmt with
     | .bf16 | .f32 =>
-      let want := pe.rows * pe.cols * (if pe.fmt == .bf16 then 2 else 4)
+      let want := pe.fmt.tiledBytes pe.rows pe.cols
       if payload.size != want then
         throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
-      IO.println s!"[linfer-pack] {pe.name}: lossless {quantFormatName pe.fmt} payload, {payload.size} B"
+      let expected? := if pe.fmt == .bf16 then packBf16Payload? src pe.rows pe.cols
+        else packF32Payload? src pe.rows pe.cols
+      match expected? with
+      | some e =>
+        if e.data != payload.data then
+          throw (IO.userError s!"linfer-pack: `{pe.name}` {quantFormatName pe.fmt} payload differs from the re-encoded source")
+      | none => throw (IO.userError s!"linfer-pack: cannot re-encode `{pe.src}` as {quantFormatName pe.fmt}")
+      IO.println s!"[linfer-pack] {pe.name}: lossless {quantFormatName pe.fmt} payload, {payload.size} B (byte-identical to re-encoded source)"
     | .hqPage4K =>
       if payload.size != HqPage.pageBytes then
         throw (IO.userError s!"linfer-pack: `{pe.name}` page is {payload.size} B, expected {HqPage.pageBytes} B")
@@ -928,15 +940,21 @@ def runCli (args : List String) : IO UInt32 := do
   | ["pack", planPath, modelPath, imatrixPath, outPath] =>
     runPack planPath modelPath imatrixPath outPath
   | ["inspect", path] => runInspect path
-  | ["verify", planPath, modelPath, linferPath] => runVerify planPath modelPath linferPath 0.0
+  | ["verify", _, _, _] =>
+    IO.eprintln "linfer-pack: verify requires an explicit minCos floor (e.g. 0.99)"
+    return 1
   | ["verify", planPath, modelPath, linferPath, minCos] =>
     match parseDecimal? minCos with
-    | some v => runVerify planPath modelPath linferPath v
+    | some v =>
+      if v ≤ 0.0 || v > 1.0 then
+        IO.eprintln s!"linfer-pack: minCos must be in (0, 1], got `{minCos}`"
+        return 1
+      runVerify planPath modelPath linferPath v
     | none =>
       IO.eprintln s!"linfer-pack: cannot parse minCos `{minCos}`"
       return 1
   | _ =>
-    IO.println "Usage: linfer-pack <selftest | pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer> | inspect <file.linfer> | verify <plan.json> <model.safetensors> <file.linfer> [minCos]>"
+    IO.println "Usage: linfer-pack <selftest | pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer> | inspect <file.linfer> | verify <plan.json> <model.safetensors> <file.linfer> <minCos>>"
     return 0
 
 end LeanInfer.Packer

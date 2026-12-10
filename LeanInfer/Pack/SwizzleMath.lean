@@ -6,9 +6,9 @@ used by `LeanInfer.Spec` and `LeanInferProofs` (`0 import Lean`, `0 sorryAx`, `0
 
 1. **Group-64 Bit-Plane & Nibble Codec (`HQ4` 4-bit nibbles, `HQ3_HAD` 3-plane LSB, `HQ2_HAD` 2-plane LSB)**:
    Intended to match the byte/bit layout of `LeanInfer/Cpu/TileRef.lean` (`packGroup64` / `unpackGroup64`).
-   That correspondence is checked by executable differential tests (`linfer-cpu-test`), not by a kernel
-   proof; the Hexagon C leaf kernels do not exist yet (only prototypes in `c/linfer_abi.h`). Both gaps
-   are listed in `TRUSTED.md`.
+   That correspondence is checked by the executable differential test `LeanInfer.Cpu.testCodecDifferential`
+   (`linfer-cpu-test`), not by a kernel proof; the Hexagon C leaf kernels do not exist yet (only
+   prototypes in `c/linfer_abi.h`). Both gaps are listed in `TRUSTED.md`.
 2. **HMX `64 x 64` Super-Tile vs `2 x 2` (`4 x 32x32`) Crouton Sub-Tile + Depth-4 K-Chunk Accumulation**:
    Models row-major `64 x 64` scaled integer dot product vs decomposing each super-tile into 4 `32 x 32`
    HMX tiles (`(qr, qc) ∈ {0, 1} x {0, 1}`), each accumulated across `8` K-chunks of `4` MACs (`32 = 8 x 4`).

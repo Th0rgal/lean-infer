@@ -7,29 +7,35 @@
   - Wave 2 foundation commit: `a361d6b` (`.linfer` v2 codec + pure swizzle/FWHT models)
   - Wave 2 proof + audit commit: `9d7d138` on `feat/w2-spec` (kernel-checked swizzle/FWHT contracts)
   - Wave 2 packer commit: `a149229` on `feat/w2-spec` (offline `BF16 + Hessian -> .linfer` packer + CLI)
-  - Wave 2 imatrix-format commit: `HEAD` of `feat/w2-spec` (both `llama.cpp` importance-matrix layouts: legacy `.dat` with trailer and GGUF `in_sum2` / `counts`, plus MoE block selection)
-  - Wave 2 independent review: **missing (rate-limited)** — `12` read-only attempts on
-    `anthropic/claude-fable-5-2` (mission `2106d87b-f6a0-4d14-93c3-025a2cdc317f` plus fresh consults
-    `103f4882-8698-4e26-af17-0d52cbe28d56`, `e5be9c7a-48cb-4522-873c-6a9aef5728fe`,
-    `7d3ee2ad-69c0-4f92-a2c3-15f51ed3a163`, `cb29dfb7-fbdf-41f6-9fd9-b39dca618e0e`,
-    `e18442a8-3020-4fc7-a272-00d68ed1ec99`, `fce2a538-8d24-4d86-9b44-dd27831ecce8`) were all
-    interrupted by model cooldown between `2026-12-09T10:04Z` and `12:52Z`; **no review findings were
-    obtained** (latest cooldown expires `13:06:37Z`). The review remains outstanding and retryable; nothing in this card depends on an
-    independent review having happened. See the mechanical self-check in section 2, which is
-    explicitly *not* a substitute for it.
+  - Wave 2 imatrix-format commit: `bc3ef64` on `feat/w2-spec` (both `llama.cpp` importance-matrix layouts: legacy `.dat` with trailer and GGUF `in_sum2` / `counts`, plus MoE block selection)
+  - Wave 2 padding commit: `bd29bbb` (operator decision `6cb17d48`, option D: true `2 x 2` super-tile `tiledBytes` via `padTo64`, zero-padded tiled payloads, true shape recorded)
+  - Wave 2 contracts commit: `75d7909` (fixes for review `164feffe`: `LeanInfer/Contracts/Wave2.lean`, `Wave2Proofs.lean`, mutants, enumerated axiom audit)
+  - Wave 2 audit hardening commit: `87c8162` (audit selects every constant by defining module; lint rejects native-evaluation `decide` options and unimported proof modules)
+  - Review rule (operator, 10 Dec): one approving review on the Genius chain at the exact head; the
+    local gates (all eleven targets, `linfer lint`, `linfer-cpu-test`, `linfer-pack selftest`) count as
+    green CI because the repository has no CI workflow. The approving review and its exact head SHA are
+    recorded in PR `Th0rgal/lean-infer#2`, not in this card, so recording it does not move the head.
+  - Review history:
+    - `12` Fable attempts on 9 Dec were rate-limited with no findings.
+    - Review `164feffe` produced findings, fixed in `75d7909`.
+    - Genius review `88bcbe00-58e2-4c96-b523-2ca899d0ebbf` @ `75d7909` (served by
+      `claude-fable-5-2` and `gpt-6.2-astra`) returned REQUEST_CHANGES with 3 MAJOR findings (M1 audit
+      coverage, M2 non-refutable storage/GEMV contracts, M3 missing codec differential), plus MINOR
+      and NIT findings. M1 was fixed in `87c8162`; M2, M3 and the MINOR findings were fixed in the
+      following commit (see section 2).
 - **Covered Files**:
   - `LeanInfer/Pack/LinferFormat.lean` (`.linfer` v2: 64 B header, CRC-32 header/directory, 4096 B data offset alignment, 32 B bank records over `LeanInfer.Planner.VaBank`, 128 B tensor records, fail-closed target-profile validation)
   - `LeanInfer/Pack/SwizzleMath.lean` (`pow2`, `sumFin`, `HQ4`/`HQ2_HAD`/`HQ3_HAD` group-64 nibble & bit-plane codecs, `superTileRowDot` / `hmxSubtile32x32CroutonRow` / `hmxFourSubtileRowDot`, `multiSuperTileGemvRef` / `multiSuperTileGemvHmx`, exact integer `HVec` + `HVec.fwht`)
   - `LeanInfer/Spec.lean` (frozen; Wave 2 contracts `TileSwizzleEquiv`, `FwhtInvolution`, `FwhtInnerProductInvariant`)
-  - `LeanInfer/Contracts/Wave2.lean` (new, default library: `StorageMapRoundTrip`, `TileStorageSwizzleEquiv`, `MultiSuperTileGemvEquiv`, `Hq4RoundTrip` / `Hq2RoundTrip` / `Hq3RoundTrip`, `FwhtSelfAdjoint`; Spec stays frozen)
+  - `LeanInfer/Contracts/Wave2.lean` (new, default library: `StorageMapRoundTrip`, `TileStorageSwizzleEquiv`, `MultiSuperTileGemvEquiv`, `ZeroPadInert`, `Hq4RoundTrip` / `Hq2RoundTrip` / `Hq3RoundTrip`, `FwhtSelfAdjoint`; Spec stays frozen, wording errata in its module docstring)
   - `LeanInfer/Proofs/SwizzleProofs.lean` (kernel-checked proofs of the three Spec contracts)
-  - `LeanInfer/Proofs/Wave2Proofs.lean` (proofs of every `Contracts.Wave2` contract plus four mutant refutations)
-  - `LeanInfer/Proofs/AxiomAudit.lean` (hand-listed minimum + `#verify_lean_infer_axioms_all`, which enumerates every theorem under `LeanInfer.Proofs` from the environment)
+  - `LeanInfer/Proofs/Wave2Proofs.lean` (proofs of every `Contracts.Wave2` contract plus seven mutant refutations)
+  - `LeanInfer/Proofs/AxiomAudit.lean` (hand-listed minimum + `#verify_lean_infer_axioms_all`, run from `LeanInferProofs.lean`, which enumerates every constant of every imported `LeanInfer.*` module by defining module)
   - `LeanInfer/Packer/Safetensors.lean` (fail-closed JSON + `safetensors` + `BF16`/`F16`/`F32`/`F64` decode + **both** `llama.cpp` importance-matrix layouts: legacy `.dat` with its `n_calls` + dataset-path trailer, and GGUF `general.type = "imatrix"` with `<name>.in_sum2` / `<name>.counts` F32 pairs split into one block per matrix)
   - `LeanInfer/Packer/Packer.lean` (Hessian-aware group-64 quantizer, rotated-domain dense refinement, `HQ_PAGE`/scalar payload packers, pack-plan parser, bank/layout planner, memory-bounded `.linfer` emitter)
   - `LeanInfer/Packer/PackCli.lean` (`linfer-pack selftest | pack | inspect | verify`)
   - `LeanInfer/Cpu/TileRef.lean` + `LeanInfer/Cpu/CpuTestCli.lean` (CPU reference gains the `HQ8` grid; `linfer-cpu-test` entry point moved out of `TileRef` so importer modules can own their own `main`)
-  - `LeanInfer/Cpu/SwizzleParity.lean` (new: executable HMX `4 x 32x32` crouton schedule parity against the row-major reference, plus a negative control; `linfer-cpu-test` now runs `runCpuTileSelfTests` and `testSwizzleScheduleParity` before reporting PASS)
+  - `LeanInfer/Cpu/SwizzleParity.lean` (new: executable HMX `4 x 32x32` crouton schedule parity against the row-major reference, plus a negative control, and `testCodecDifferential` tying the pure codecs to `TileRef.packGroup64` / `unpackGroup64`; `linfer-cpu-test` runs `runCpuTileSelfTests`, `testSwizzleScheduleParity` and `testCodecDifferential` before reporting PASS)
   - `lakefile.lean` (`LeanInfer.Pack` in the default library roots; opt-in `LeanInferPacker` lib and `linfer-pack` / `linfer-cpu-test` executables)
 
 ## 1. Plain-Lean Domain Requirements
@@ -40,24 +46,29 @@
 | **HMX `2 x 2` (`4 x 32x32`) crouton schedule computes the row-major `64 x 64` super-tile dot product** | `TileSwizzleEquiv` (`LeanInfer/Spec.lean`) | For every row `r`, `hmxFourSubtileRowDot level scale x r = superTileRowDot level scale x r`: the depth-4 K-chunk accumulation (`8` chunks x `4` MACs per `32 x 32` crouton) plus the two column halves `qc = 0 / 1` and the row scale `scale[r]` (an exact `Int` in the model; binary16 on disk, see `TRUSTED.md`) equal the single `∑_{c < 64} level[r, c] * x[c]` sum, so the hardware tile order is a pure re-indexing of the reference GEMV. |
 | **Unnormalized integer Fast Walsh-Hadamard Transform is an involution up to `2^k`** | `FwhtInvolution` (`LeanInfer/Spec.lean`) | `HVec.fwht (HVec.fwht v) = HVec.scale (pow2 k) v` for every `k` and every exact integer vector `v : HVec k`, i.e. the `H_{k+1} = [[H_k, H_k], [H_k, -H_k]]` butterfly tree is exactly invertible by the same transform scaled by `2^k` (no floating-point normalization in the kernel). |
 | **Hadamard rotation preserves inner products up to `2^k`** | `FwhtInnerProductInvariant` (`LeanInfer/Spec.lean`) | `HVec.dot (HVec.fwht w) (HVec.fwht x) = pow2 k * HVec.dot w x`, so the `HQ2_HAD` / `HQ3_HAD` rotated-domain dot product equals the original-domain dot product after a total `1 / 2^k` normalization, i.e. `1 / √(2^k)` applied to each side (weights at pack time, activations at run time). The Float normalization itself is outside the model (`TRUSTED.md`). |
-| **Super-tile storage order is a bijection and the HMX schedule reads it** | `StorageMapRoundTrip storageIdx`, `TileStorageSwizzleEquiv` (`LeanInfer/Contracts/Wave2.lean`) | Code `(r, c)` lives at storage index `64 r + c`; `storageRow` / `storageCol` invert it in both directions; `hmxStorageRowDot packed scale x r` (the schedule reading `packed (storageIdx r c)`) equals `scale r * ∑_c packed[64 r + c] * x[c]`. |
-| **Multi-super-tile GEMV** | `MultiSuperTileGemvEquiv` (`LeanInfer/Contracts/Wave2.lean`) | For every `colTiles`, row block `rb` and row `r`, `multiSuperTileGemvHmx = multiSuperTileGemvRef`. |
+| **Super-tile storage order is a bijection and the HMX schedule reads it** | `StorageMapRoundTrip storageIdx`, `TileStorageSwizzleEquiv storageIdx` (`LeanInfer/Contracts/Wave2.lean`) | Code `(r, c)` lives at storage index `64 r + c`; `storageRow` / `storageCol` invert it in both directions; for every buffer, scale, activation and row, the HMX schedule reading `packed (idx r c)` equals `scale r * ∑_c packed[64 r + c] * x[c]` with the row-major layout written literally on the right, so column-major storage is refuted by both contracts. |
+| **Multi-super-tile GEMV** | `MultiSuperTileGemvEquiv hmxFourSubtileRowDot` (`LeanInfer/Contracts/Wave2.lean`) | For every `colTiles`, matrix, row block `rb` and row `r`, the per-super-tile schedule summed over column super-tiles equals `multiSuperTileGemvRef`; parameterised by the schedule, so the swapped-vertical-half schedule is refuted. |
+| **Zero padding is inert** | `ZeroPadInert` (`LeanInfer/Contracts/Wave2.lean`) | If the padded weight columns `c ≥ cols` are zero, the padded row dot product over `64 * colTiles` columns equals the dot product over the true `cols` columns for any padded activations; this is the contract behind `padTo64` / `padMatrix`. |
 | **Group-64 codec round trip** | `Hq4RoundTrip`, `Hq2RoundTrip`, `Hq3RoundTrip` (`LeanInfer/Contracts/Wave2.lean`) | `unpack (pack codes) i = codes i` for every group whose codes are `< 2^bits` (4, 2, 3). |
 | **FWHT is self-adjoint** | `FwhtSelfAdjoint` (`LeanInfer/Contracts/Wave2.lean`) | `dot q (fwht x) = dot (fwht q) x` for every `k`. |
 
-## 2. Epistemic Partition (Wave 2 Gate — every `LeanInfer.Proofs` theorem audited)
+## 2. Epistemic Partition (Wave 2 Gate — every `LeanInfer.*` constant audited)
 
 - **Proved (`kernel-checked`, `0 sorryAx`, `0 native_decide`, audited by `#verify_lean_infer_axioms_wave2`)**:
   - Index/summation infrastructure: `sumFin_congr`, `sumFin_add`, `sumFin_grid`, `sumFin_mul` (`LeanInfer/Proofs/SwizzleProofs.lean`)
   - Tile swizzle: `chunk32_eq_fin`, `hmxSubtile32x32CroutonRow_eq`, `hmxFourSubtileRowDot_eq_superTileRowDot`, `tileSwizzleEquiv_holds`
   - Walsh-Hadamard: `fwht_add`, `fwht_sub`, `fwht_scale`, `fwht_fwht`, `fwhtInvolution_holds`, `hvec_dot_butterfly`, `fwht_dot`, `fwhtInnerProductInvariant_holds`
-  - Wave 2 contract extensions (`LeanInfer/Proofs/Wave2Proofs.lean`): `storageIdx_roundTrip`, `tileStorageSwizzleEquiv_holds`, `multiSuperTileGemvEquiv_holds`, `hq4_roundTrip`, `hq2_roundTrip`, `hq3_roundTrip`, `fwht_dot_comm`, `fwht_selfAdjoint`
-  - Mutant refutations (two-sided: each contract is parameterised by the implementation, so a mutant is refuted against the same statement): `colMajorStorageMutant_not_roundTrip`, `hq4SwappedMutant_not_roundTrip`, `hq3DroppedPlaneMutant_not_roundTrip`, `lowerButterflyMutant_not_selfAdjoint`; `oneHot_roundTrips` shows the witnesses are accepted by the real codecs
-  - Axiom gate: the hand lists (`23` Wave 1 + `28` Wave 2) are a required minimum; `#verify_lean_infer_axioms_all` enumerates **all `120`** theorems under `LeanInfer.Proofs` from the environment, so a new theorem cannot escape the audit. All depend only on `[propext, Classical.choice, Quot.sound]`
+  - Wave 2 contract extensions (`LeanInfer/Proofs/Wave2Proofs.lean`): `storageIdx_roundTrip`, `tileStorageSwizzleEquiv_holds`, `multiSuperTileGemvEquiv_holds`, `multiSuperTileGemvHmx_eq_ref`, `zeroPadInert_holds`, `hq4_roundTrip`, `hq2_roundTrip`, `hq3_roundTrip`, `fwht_dot_comm`, `fwht_selfAdjoint`
+  - Mutant refutations (each parameterised contract is refuted for a mutant against the same statement): `colMajorStorageMutant_not_roundTrip`, `colMajorStorageMutant_not_swizzleEquiv`, `swappedHalfRowDotMutant_not_gemvEquiv`, `hq4SwappedMutant_not_roundTrip`, `hq2SwappedPlaneMutant_not_roundTrip`, `hq3DroppedPlaneMutant_not_roundTrip`, `lowerButterflyMutant_not_selfAdjoint`; the codec witnesses are one-hot groups that `hq4_roundTrip` / `hq2_roundTrip` / `hq3_roundTrip` accept
+  - Axiom gate: the hand lists (`23` Wave 1 + `32` Wave 2) are a required minimum; `#verify_lean_infer_axioms_all`, run from `LeanInferProofs.lean` after every proof module is imported, enumerates **every constant** defined in an imported `LeanInfer.*` module by its defining module (`1562` constants, `673` theorems including private and compiler-generated ones, `21` modules), so private, out-of-namespace and Prop-typed definitions cannot escape. All depend only on `[propext, Classical.choice, Quot.sound]`. `linfer lint` fails if any `LeanInfer/Proofs/*.lean` is not imported by `LeanInferProofs.lean` or if the audit command is missing, and rejects native-evaluation `decide` options (`+native`, `native := true`) in addition to `native_decide`
 - **Tested (`lake build` of all eleven targets)**:
   - `LeanInfer`, `linfer`, `LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`, `LeanInferProofs`, `LeanInferPacker`, `linfer-hexagon-emit`, `linfer-cpu-test`, `linfer-pack` — `135` jobs, `0` warnings, `0` errors
   - `linfer lint` PASS (`TRUSTED.md` line+FNV-1a-64 locked, `0` forbidden axioms/FFI, Core layering clean)
-  - `linfer-cpu-test` PASS (`67` ok-checks: FWHT involution/rejection, FP16 scale codec, super-tile geometry, `HQ4`/`HQ3_HAD`/`HQ2_HAD` byte-exactness + cosine floors, `HQ_PAGE` CRC/slot/row checks, and the `10` HMX crouton schedule-parity checks below)
+  - `linfer-cpu-test` PASS (`67` ok-checks: FWHT involution/rejection, FP16 scale codec, super-tile geometry, `HQ4`/`HQ3_HAD`/`HQ2_HAD` CPU pack/unpack self-consistency + cosine floors, `HQ_PAGE` CRC/slot/row checks, the `10` HMX crouton schedule-parity checks below, and the `4` codec-differential checks)
+  - Codec differential (`testCodecDifferential`): for `HQ4`, `HQ3_HAD` and `HQ2_HAD`, the proved pure
+    codecs (`packHq*Group64` / `unpackHq*Group64`) and `TileRef.packGroup64` / `unpackGroup64` emit
+    identical bytes and invert each other on `258` groups per format (`256` random plus all-zero and
+    all-max), `0` mismatches; a swapped-nibble negative control differs
   - Executable CPU counterpart of the proven `LeanInfer.Spec.TileSwizzleEquiv`
     (`LeanInfer/Cpu/SwizzleParity.lean`, `linfer-cpu-test`): `multiSuperTileGemvHmx` equals
     `multiSuperTileGemvRef` for **all 64 rows** of five `(colTiles, rowTile)` shapes
@@ -67,8 +78,11 @@
   - The same module carries a **negative control** so the parity check cannot pass vacuously: a
     deliberately wrong schedule (vertical sub-tile half swapped) differs from the row-major reference
     on `64/64` rows, and the decoded-code input is asserted to span the signed grid (`codes in [0, 15]`)
-  - Scope: this is exact **integer schedule parity on the CPU reference**, not the deferred one-layer
-    `>= 0.9995` float cosine gate (no `hexagon-sim`, no real Qwen4 weights)
+  - Scope: this is exact **integer schedule parity on the CPU reference**, not the one-layer
+    `>= 0.9995` float cosine gate (deferred to Wave 3; no `hexagon-sim`, no real Qwen4 weights)
+  - `linfer-pack verify` now fails closed unless the plan's shape, format and `hadBlock` match the
+    container's directory entry, re-encodes `bf16` / `f32` sources and requires byte equality with the
+    `128`-byte-padded payload, and requires an explicit cosine floor in `(0, 1]`
   - `linfer-pack selftest` PASS (`66` ok-checks, including the `hc_down_inject [8192, 260]` true-shape / zero-padded super-tile case: `safetensors` round trips and fail-closed rejections, legacy importance-matrix normalization by `ncall` plus all three trailer variants (with `n_calls`, dataset path only, absent) and trailing-byte / truncation / `ncall = 0` handling, GGUF importance-matrix normalization by `counts`, merged-MoE block splitting, GGUF rejection of truncation / missing `.counts` / non-`imatrix` `general.type` / unsupported version / non-F32 `in_sum2` / unknown metadata value type, rotated-Hessian closed form vs brute-force `R diag(h) R`, weighted-vs-unweighted equivalence for `HQ4`/`HQ8`/`HQ3_HAD`, layout planning + full `.linfer` emission re-validated by the frozen decoder, payload CRC-32s, dequantized `HQ4` cosine)
   - `linfer-pack pack` reports the detected importance-matrix layout (`gguf` / `legacy`) and entry count; legacy files written before the trailer existed still pack (backward-compatible exact consumption)
   - **Real-artifact compatibility (fixes a reader bug found by reading real bytes)**: `llama.cpp`
@@ -102,26 +116,15 @@
   - `HQ8` (`TileFmt.hq8`, `QuantFormat.hq8Tile`) is a reference/packer format only: the Wave 2 proofs cover the swizzle and FWHT contracts, which are bit-width independent, but no `HQ8`-specific theorem is claimed
 - **Unchecked (TCB — line + FNV-1a-64 locked in [`TRUSTED.md`](../TRUSTED.md))**:
   - Lean 4.36 kernel, `lean-sys`, `lean-native` `LLVMAst`, `c/linfer_abi.h` 8-kernel C ABI header, `clang` / `hexagon-clang`, Linux `O_DIRECT` + QuRT FastRPC drivers.
-  - Model gap (`TRUSTED.md`, "Unchecked model gap (Wave 2)"): the Float FWHT reference and its `1 / √(2^k)` normalization, binary16 row scales, the `TileRef` byte codec vs. the pure codecs (tested, not proved), and the not-yet-written Hexagon C leaf kernels.
-- **Self-checked only (mechanical, performed because the independent review could not run)**:
-  - No `sorry`, `admit`, `native_decide`, `trustCompiler`, `unsafe` or `partial` occurs in
-    `LeanInfer/Proofs/SwizzleProofs.lean`, `LeanInfer/Spec.lean`, `LeanInfer/Pack/SwizzleMath.lean` or
-    `LeanInfer/Proofs/AxiomAudit.lean` (only doc-comment mentions of `0 sorryAx` / `0 native_decide`)
-  - `tileSwizzleEquiv_holds`, `fwhtInvolution_holds` and `fwhtInnerProductInvariant_holds`
-    (`SwizzleProofs.lean:570`, `:576`, `:580`) conclude the exact `LeanInfer.Spec` propositions
-    `TileSwizzleEquiv level scale x r` (arbitrary `r : Fin 64`), `FwhtInvolution k v` and
-    `FwhtInnerProductInvariant k w x`, i.e. they are instantiations and not reformulations
-  - This is a text/structure check by the author, not an independent audit: contract vacuity,
-    spec-card overstatement and trivial-theorem risk remain unreviewed
-- **Deferred (still open in Wave 2, not claimed by this card)**:
-  - Independent read-only milestone review of the proof/format foundation (`SwizzleProofs.lean`,
-    `Spec.lean`, `SwizzleMath.lean`, `AxiomAudit.lean`, this card): rate-limited, `12` attempts, `0`
-    findings obtained; still outstanding and retryable
+  - Model gap (`TRUSTED.md`, "Unchecked model gap (Wave 2)"): the Float FWHT reference and its `1 / √(2^k)` normalization, binary16 row scales, the `TileRef` byte codec vs. the pure codecs (differentially tested, not proved), the code-to-level map (`HQ2_HAD` half-integer levels), the container validator (no proved `Prop` spec), and the not-yet-written Hexagon C leaf kernels.
+- **Deferred to Wave 3 (operator decision 10 Dec: merge Wave 2 without them; Qwen4 weights on `dgx-spark` are root-only)**:
   - `Qwen4` plugin extension for the pack pipeline (source-tensor name mapping + per-layer format policy; the packer is currently driven by an explicit plan file)
-  - One-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity harness (the CPU-side
-    *integer schedule* parity is now executable and passing — see section 2 — but the float one-layer
-    cosine gate still needs `hexagon-sim` and real Qwen4 weights)
-  - WikiText-2 perplexity `< 5.25` measurement
+  - **Gate:** one-layer `hexagon-sim` / CPU / BF16 cosine-similarity `>= 0.9995` parity (the CPU-side
+    *integer schedule* parity is executable and passing — see section 2 — but the float one-layer
+    cosine gate needs `hexagon-sim` and real Qwen4 weights)
+  - **Gate:** WikiText-2 perplexity `< 5.25`
+  - `LinferManifestSound` `Prop` with an iff proof against `checkLinferManifestBool`
+  - Reconcile the HC bridge `hc_down_inject` count (`86` charged by `Qwen4.hcBridgeBytes`) against the real GGUF tensor list
   - End-to-end parse of a real `llama.cpp` `imatrix` artifact: the **header, metadata and tensor-info
     conventions are now verified against real bytes** (see section 2), and the reader accepts the
     collapsed and uncollapsed shapes, but the artifact payload could not be transferred off `dgx-spark` (privileged
@@ -136,7 +139,7 @@
 
 ```
 linfer-pack pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer>
-linfer-pack verify <plan.json> <model.safetensors> <file.linfer> [minCos]
+linfer-pack verify <plan.json> <model.safetensors> <file.linfer> <minCos>
 ```
 
 ```json
@@ -146,6 +149,6 @@ linfer-pack verify <plan.json> <model.safetensors> <file.linfer> [minCos]
 
 - `fmt` accepts exactly `hq2Had`, `hq3Had`, `hq4Tile`, `hq8Tile`, `hqPage4K`, `bf16`, `f32`; anything else is rejected.
 - `hadBlock` defaults to `0` and must be an explicit power of two for the rotated formats (`hq2Had`, `hq3Had`).
-- `src` / `name` must be unique, shapes must match the source tensor, tile formats must be super-tiled (`rows % 64 = 0`, `cols % 64 = 0`), `hqPage4K` requires `cols = 128`, and every tensor binding is re-checked against the `sm8750-hexagon-v79` target profile during layout planning.
+- `src` / `name` must be unique, shapes must match the source tensor, tile-format shapes need not be multiples of `64` (the payload is zero-padded to `padTo64 rows x padTo64 cols` super-tiles and the true shape is recorded; `verify` crops back), rotated formats still require `hadBlock ∣ cols`, `hqPage4K` requires `cols = 128`, and every tensor binding is re-checked against the `sm8750-hexagon-v79` target profile during layout planning.
 - `expert` is optional and selects one importance-matrix block for merged 3-D (MoE) source tensors whose GGUF `imatrix` entry carries one block per expert; a multi-block entry without `expert` (or with an out-of-range `expert`) is rejected.
 - Without an importance matrix (`-`) the packer uses uniform weights; with one, per-column weights are broadcast per row and only affect the unrotated search (rotated formats use the constant-diagonal dense refinement). A block whose call count is zero (never activated) is treated as uniform weights, matching the missing-entry fallback.

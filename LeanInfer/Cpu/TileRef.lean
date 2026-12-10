@@ -22,8 +22,9 @@ Super-tile geometry (`BlockGraph.lean` canonical Wave 2 `.linfer` layout):
   * `[0, superTilePlaneBytes)`: `64` packed groups (`2048 / 1536 / 1024 B`, 128-byte aligned),
   * `[superTilePlaneBytes, superTileBytes)`: `64` little-endian IEEE-754 binary16 scales (`128 B`,
     one exact 1024-bit HVX vector).
-- Every `Qwen4-35B-A3B` 2D projection dimension (`64, 128, 256, 512, 2048, 4096, 8192, 12288, 248320`)
-  is an exact multiple of `64` (`0%` padding waste).
+- Most `Qwen4-35B-A3B` 2D projection dimensions (`64, 128, 256, 512, 2048, 4096, 8192, 12288, 248320`)
+  are exact multiples of `64`; the HC bridge `hc_down_inject [8192, 260]` is not and is zero-padded
+  to `[8192, 320]` by `LeanInfer.Packer.padMatrix` (`QuantFormat.tiledBytes` uses `padTo64`).
 -/
 
 namespace LeanInfer.Cpu

@@ -91,10 +91,6 @@ def bankResidencyOfTag? : Nat → Option BankResidency
   | 1 => some .pagedOdirectRing
   | _ => none
 
-def isSuperTiledQuant : QuantFormat → Bool
-  | .hq2Had | .hq3Had | .hq4Tile | .hq8Tile => true
-  | _ => false
-
 def isHadamardRotatedQuant : QuantFormat → Bool
   | .hq2Had | .hq3Had => true
   | _ => false
@@ -218,7 +214,10 @@ def validBankForTargetBool (target : TargetProfile) (dataOffset : Nat) (b : VaBa
   decide (b.totalBytes ≤ target.vaWindowBytes) &&
   (if target.pointerBits ≤ 32 then decide (b.totalBytes ≤ 2147483647) else true)
 
-/-- Executable boolean validator corresponding 1-to-1 to `LeanInfer.Spec.LinferManifestSound`. -/
+/-- Executable boolean validator of a `.linfer` directory against a target profile. No `Prop`
+    specification is proved equivalent to it yet (a `LinferManifestSound` contract with an iff proof is
+    a Wave 3 follow-up, see `TRUSTED.md`); it is covered by the `linfer-pack selftest` positive and
+    negative container checks. -/
 def checkLinferManifestBool (target : TargetProfile) (m : LinferManifest) : Bool :=
   decide (0 < target.tileAlignBytes) &&
   decide (0 < target.directIoPageBytes) &&

@@ -5,8 +5,16 @@ import LeanInfer.Pack.SwizzleMath
 
 `LeanInfer.Spec` is frozen; this module adds the Wave 2 contracts requested by review 164feffe.
 Every contract is a plain `Prop` over the Float-free models in `LeanInfer.Pack.SwizzleMath`.
-Contracts are parameterised by the implementation function they constrain (storage map, codec,
-transform), so a mutant implementation can be refuted against the same statement.
+`StorageMapRoundTrip`, `TileStorageSwizzleEquiv`, `MultiSuperTileGemvEquiv`, `Group64RoundTrip` and
+`SelfAdjoint` are parameterised by the implementation function they constrain (storage map, row
+schedule, codec, transform); `LeanInfer.Proofs.Wave2Proofs` proves each for the real implementation
+and refutes at least one mutant against the same statement. `ZeroPadInert` is a plain lemma-style
+contract (no implementation parameter) about zero padding.
+
+Errata for the frozen `LeanInfer.Spec` wording: scales are not "inline FP16" per element but one
+IEEE binary16 scale per 64-weight group stored after the code planes of each super-tile, and the
+Hadamard normalization is `1 / √(2^k)` applied to each side (a total `1 / 2^k`), not a single
+`1 / 2^k` on one side.
 
 Scope: integer codes and integer row scales. The `Float` reference evaluator, `Float` row scales,
 the `1 / √(2^k)` normalization and the future Hexagon C leaf kernels are outside this model and are
@@ -25,25 +33,39 @@ def StorageMapRoundTrip (idx : Fin 64 → Fin 64 → Fin 4096) : Prop :=
   (∀ r c, storageRow (idx r c) = r ∧ storageCol (idx r c) = c) ∧
   (∀ i, idx (storageRow i) (storageCol i) = i)
 
-/-- The HMX schedule reading the packed super-tile through `storageIdx` computes the row-major
-    scaled dot product of row `r` of that storage. -/
-def TileStorageSwizzleEquiv
-    (packed : Fin 4096 → Int) (scale : Fin 64 → Int) (x : Fin 64 → Int) (r : Fin 64) : Prop :=
-  hmxStorageRowDot packed scale x r =
-    scale r * sumFin 64 (fun c => packed ⟨64 * r.val + c.val, by omega⟩ * x c)
+/-- A storage map `idx` read by the HMX schedule computes the row-major scaled dot product over the
+    **row-major-by-group** storage layout (`packed[64 r + c]`, one contiguous group per row, as
+    `TileRef.groupPlaneOffset` lays out the bytes). The right-hand side fixes the layout literally, so
+    a wrong storage map (e.g. column-major) is refutable against the same statement. -/
+def TileStorageSwizzleEquiv (idx : Fin 64 → Fin 64 → Fin 4096) : Prop :=
+  ∀ (packed : Fin 4096 → Int) (scale : Fin 64 → Int) (x : Fin 64 → Int) (r : Fin 64),
+    hmxFourSubtileRowDot (fun row col => packed (idx row col)) scale x r =
+      scale r * sumFin 64 (fun c => packed ⟨64 * r.val + c.val, by omega⟩ * x c)
 
 /-! ## 2. Multi-super-tile GEMV -/
 
-/-- For every `[64 * rowTiles, 64 * colTiles]` matrix, the HMX-scheduled GEMV equals the row-major
-    reference at every row-block `rb` and in-tile row `r`. -/
+/-- A per-super-tile row schedule `rowDot`, summed over the `colTiles` column super-tiles of row
+    block `rb`, equals the row-major reference GEMV for every matrix `[64 * rowTiles, 64 * colTiles]`,
+    row block `rb` and in-tile row `r`. Parameterised by the schedule so a wrong schedule (e.g. one
+    that reads the wrong vertical `32`-row half) is refutable. -/
 def MultiSuperTileGemvEquiv
-    (colTiles : Nat)
+    (rowDot : (Fin 64 → Fin 64 → Int) → (Fin 64 → Int) → (Fin 64 → Int) → Fin 64 → Int) : Prop :=
+  ∀ (colTiles : Nat)
     (level : Nat → Fin colTiles → Fin 64 → Fin 64 → Int)
     (scale : Nat → Fin colTiles → Fin 64 → Int)
     (x : Fin colTiles → Fin 64 → Int)
-    (rb : Nat) (r : Fin 64) : Prop :=
-  multiSuperTileGemvHmx colTiles level scale x rb r =
-    multiSuperTileGemvRef colTiles level scale x rb r
+    (rb : Nat) (r : Fin 64),
+    sumFin colTiles (fun cg => rowDot (level rb cg) (scale rb cg) (x cg) r) =
+      multiSuperTileGemvRef colTiles level scale x rb r
+
+/-- Zero padding is inert: if every padded weight column `c ≥ cols` is zero, the padded row dot
+    product over `64 * colTiles` columns equals the dot product over the true `cols` columns,
+    whatever the padded activations are. This is the contract behind `padTo64` / `padMatrix`. -/
+def ZeroPadInert (colTiles cols : Nat) (w x : Fin (64 * colTiles) → Int) : Prop :=
+  cols ≤ 64 * colTiles →
+  (∀ c : Fin (64 * colTiles), cols ≤ c.val → w c = 0) →
+  sumFin (64 * colTiles) (fun c => w c * x c) =
+    sumFin (64 * colTiles) (fun c => if c.val < cols then w c * x c else 0)
 
 /-! ## 3. Group-64 codec round trips -/
 

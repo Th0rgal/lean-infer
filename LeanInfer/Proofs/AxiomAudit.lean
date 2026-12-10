@@ -73,6 +73,8 @@ def wave2PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.storageIdx_roundTrip
   , ``LeanInfer.Proofs.tileStorageSwizzleEquiv_holds
   , ``LeanInfer.Proofs.multiSuperTileGemvEquiv_holds
+  , ``LeanInfer.Proofs.multiSuperTileGemvHmx_eq_ref
+  , ``LeanInfer.Proofs.zeroPadInert_holds
   , ``LeanInfer.Proofs.hq4_roundTrip
   , ``LeanInfer.Proofs.hq2_roundTrip
   , ``LeanInfer.Proofs.hq3_roundTrip
@@ -81,7 +83,9 @@ def wave2PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.hq4SwappedMutant_not_roundTrip
   , ``LeanInfer.Proofs.hq3DroppedPlaneMutant_not_roundTrip
   , ``LeanInfer.Proofs.lowerButterflyMutant_not_selfAdjoint
-  , ``LeanInfer.Proofs.oneHot_roundTrips
+  , ``LeanInfer.Proofs.colMajorStorageMutant_not_swizzleEquiv
+  , ``LeanInfer.Proofs.swappedHalfRowDotMutant_not_gemvEquiv
+  , ``LeanInfer.Proofs.hq2SwappedPlaneMutant_not_roundTrip
   ]
 
 def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Unit := do
