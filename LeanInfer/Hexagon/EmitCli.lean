@@ -27,11 +27,10 @@ def renderQwen4HexagonLayerLL : Option String := do
     1277952
   pure (ppModule mod)
 
-/-- Qwen4 MoE geometry: 8 MB VTCM, two 2 MB slots, top-8, hidden 2048, interm 512.
-    `maxBatchTokens = 1`: the review footprint
-    `alignUp128 (maxBatchTokens * dim * 2)` at batch 8 is `917504` and does not fit in the
-    4 MB scratch, while batch 1 is `5 * 4096 = 20480` and does. The schedule contract still
-    allows batches up to 8; this emitter only claims the geometry that lowers. -/
+/-- Qwen4 MoE geometry: 8 MB VTCM, two 2 MB slots, top-8, hidden 2048, interm 512, batch 8.
+    Matches `VtcmMoeProofs.qwen4MoeCfg`. BF16 (`elemBytes = 2`), `alignUp128`:
+    `actBytes = 32768`, `scratchBytes = 32768`, `gateBytes = 8192`, `upBytes = 8192`,
+    `downBytes = 32768`, sum `114688 ≤ 4194304`. -/
 def qwen4MoeCfg : MoePingPongConfig :=
   { vtcmTotalBytes := 8 * 1024 * 1024
     slotABase := 0
@@ -41,7 +40,7 @@ def qwen4MoeCfg : MoePingPongConfig :=
     actScratchBytes := 4 * 1024 * 1024
     numExperts := 256
     topK := 8
-    maxBatchTokens := 1
+    maxBatchTokens := 8
     expertWeightBytes := 128 }
 
 def qwen4MoeIds : List Nat := [0, 1, 2, 3, 4, 5, 6, 7]

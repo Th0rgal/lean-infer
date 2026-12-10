@@ -207,8 +207,8 @@ def lowerFusedLayerModule
       }
 
 /-- Closed ABI of the pre-routed ping-pong kernel. `linfer_hvx_moe_route_topk` is not among
-    them: expert ids arrive as a static schedule, and a discarded router return code would
-    not be that schedule. -/
+    them: expert ids arrive as a static schedule. `router_w` is the pre-routed per-expert
+    weight vector consumed by `linfer_hvx_hc_weighted_accum`, not a call to the router. -/
 def moeExterns : List LLVMExtern := [
   cdspLeafExterns[7]!,
   cdspLeafExterns[0]!,
@@ -305,7 +305,8 @@ def emitMoeStep (cfg : MoePingPongConfig) (hiddenDim intermDim : Nat) (step : Mo
     emitMoeCompute hiddenDim intermDim (moeSlotReg cfg step.computeSlot) step.compute?
 
 /-- Pre-routed ping-pong body. Expert ids are the schedule; this function does not call
-    `linfer_hvx_moe_route_topk` and does not take a router-weight pointer.
+    `linfer_hvx_moe_route_topk`. `router_w` is the pre-routed expert-weight vector passed to
+    `linfer_hvx_hc_weighted_accum`.
     Scratch GEPs are byte offsets (`i8`), 128 B aligned, scaled by `cfg.maxBatchTokens`:
     `act`, then `scratch`, `gate`, `up`, `down`. -/
 def moePingPongFn (cfg : MoePingPongConfig) (steps : List MoeScheduleStep)
@@ -316,7 +317,8 @@ def moePingPongFn (cfg : MoePingPongConfig) (steps : List MoeScheduleStep)
     params := [
       { name := "vtcm_base", ty := .ptr 0 },
       { name := "bank_base", ty := .ptr 0 },
-      { name := "norm_w", ty := .ptr 0 }
+      { name := "norm_w", ty := .ptr 0 },
+      { name := "router_w", ty := .ptr 0 }
     ]
     blocks := [{
       label := "entry"

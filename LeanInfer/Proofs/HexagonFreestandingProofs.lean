@@ -275,7 +275,7 @@ theorem qwen4HexagonLower_nonvacuous :
     | some m =>
       exact ⟨arena, m, rfl, hLow, lowerFusedLayerModule_sound _ _ _ _ _ _ _ _ hLow⟩
 
-/-- `qwen4MoeCfg` (batch 1, hidden 2048, interm 512, distinct top-8) lowers. -/
+/-- `qwen4MoeCfg` (batch 8, hidden 2048, interm 512, distinct top-8) lowers. -/
 theorem qwen4MoeLower_nonvacuous :
     ∃ m, lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
         qwen4MoeHidden qwen4MoeInterm = some m ∧
@@ -290,7 +290,7 @@ theorem qwen4MoeLower_nonvacuous :
     exact ⟨m, rfl, lowerMoePingPongModule_sound _ _ _ _ _ _ hLow⟩
 
 /-- Slot B starts inside slot A. Same geometry as `VtcmMoeProofs.overlappingSlotsMutant`,
-    on the emitter's batch-1 config. -/
+    on the emitter's batch-8 config. -/
 def lowerOverlappingSlotsMutant : MoePingPongConfig :=
   { qwen4MoeCfg with slotBBase := 1024 * 1024 }
 
@@ -317,11 +317,11 @@ theorem duplicateExpertIds_lower_none :
   decide
 
 /-- Scratch smaller than the five BF16 buffers never produces a module.
-    8 KiB is 128 B aligned and still inside VTCM, so `cfg.valid` holds. The five BF16
-    buffers are `4096 + 4096 + 1024 + 1024 + 4096 = 14336` bytes, and `14336 > 8192` is
-    what the footprint check refuses. -/
+    At batch 8, hidden 2048, interm 512 the five BF16 buffers are
+    `32768 + 32768 + 8192 + 8192 + 32768 = 114688` bytes. 64 KiB is 128 B aligned and still
+    inside VTCM, so `cfg.valid` holds, and `114688 > 65536` is what the footprint check refuses. -/
 def tightScratchMutant : MoePingPongConfig :=
-  { qwen4MoeCfg with actScratchBytes := 8 * 1024 }
+  { qwen4MoeCfg with actScratchBytes := 64 * 1024 }
 
 theorem tightScratch_lower_none :
     lowerMoePingPongModule TargetProfile.sm8750HexagonV79 tightScratchMutant qwen4MoeIds
