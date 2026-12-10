@@ -5,6 +5,7 @@ import LeanInfer.Planner.VaBanks
 import LeanInfer.Spec
 import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Contracts.DeltaNet
+import LeanInfer.Contracts.QsaFlash
 import LeanInfer.Hexagon.ABI
 import LeanNative.Backend.LLVMAst
 
@@ -428,6 +429,76 @@ def lowerDeltaNetChunkModule (target : TargetProfile) (cfg : DeltaNetVtcmConfig)
       globals := []
       externs := deltaNetExterns
       fns := [deltaNetChunkFn cfg chunkTokens]
+    }
+
+/-- Closed ABI of the block-4 QSA FlashAttention kernel. -/
+def qsaExterns : List LLVMExtern := [
+  cdspLeafExterns[6]!
+]
+
+/-- One freestanding call of `linfer_hvx_qsa_block4_flash`.
+    The four VTCM regions are byte GEPs from `vtcm_base` (`vtcm_q_and_gate`, `vtcm_kv_new`,
+    `vtcm_scratch`, `vtcm_attn_out`). `ddr_kv_cache`, `cos_sin_qk_norm`, `active_blocks`, and
+    `tree_mask` are parameters. The host fills `active_blocks` and `tree_mask` only after
+    `planQsaStep` succeeds. -/
+def qsaFlashFn (cfg : QsaVtcmConfig) (batchTokens kvSeqLen activeBlockCount : Nat) : LLVMFn :=
+  { name := "linfer_cdsp_qsa_block4_flash"
+    retTy := .int .i32
+    params := [
+      { name := "vtcm_base", ty := .ptr 0 },
+      { name := "ddr_kv_cache", ty := .ptr 0 },
+      { name := "cos_sin_qk_norm", ty := .ptr 0 },
+      { name := "active_blocks", ty := .ptr 0 },
+      { name := "tree_mask", ty := .ptr 0 }
+    ]
+    blocks := [{
+      label := "entry"
+      body := [
+        .getelementptr "vtcm_q_and_gate" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.qAndGateBase)] 0,
+        .getelementptr "vtcm_kv_new" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.kvNewBase)] 0,
+        .getelementptr "vtcm_scratch" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.scratchBase)] 0,
+        .getelementptr "vtcm_attn_out" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.attnOutBase)] 0,
+        .call none .void "linfer_hvx_qsa_block4_flash" [
+          (.ptr 0, .reg "vtcm_q_and_gate"),
+          (.ptr 0, .reg "vtcm_kv_new"),
+          (.ptr 0, .reg "ddr_kv_cache"),
+          (.ptr 0, .reg "cos_sin_qk_norm"),
+          (.ptr 0, .reg "active_blocks"),
+          (.ptr 0, .reg "tree_mask"),
+          (.ptr 0, .reg "vtcm_scratch"),
+          (.ptr 0, .reg "vtcm_attn_out"),
+          (.int .i32, i32Op batchTokens),
+          (.int .i32, i32Op kvSeqLen),
+          (.int .i32, i32Op activeBlockCount)
+        ] .ccc
+      ]
+      term := .ret (some (.int .i32, i32Op 0))
+    }] }
+
+/-- Lower one QSA step.
+    Refuses an invalid `cfg`, `batchTokens` outside `1..maxBatchTokens`, an extended cache
+    `kvSeqLen + batchTokens` past `maxKvSeqLen`, zero active blocks, more active blocks than
+    `maxActiveBlocks`, or a length that does not fit in a signed `i32`. Does not take `layerIdx`,
+    `active_blocks`, or `tree_mask`: the host must accept `planQsaStep` before it writes those
+    buffers. One function, no `alloca`, no globals. -/
+def lowerQsaFlashModule (target : TargetProfile) (cfg : QsaVtcmConfig)
+    (batchTokens kvSeqLen activeBlockCount : Nat) : Option LLVMModule :=
+  let i32Max := 2147483647
+  if !decide cfg.valid || !(1 ≤ batchTokens) || !(batchTokens ≤ cfg.maxBatchTokens) ||
+      !(kvSeqLen + batchTokens ≤ cfg.maxKvSeqLen) || !(1 ≤ activeBlockCount) ||
+      !(activeBlockCount ≤ cfg.maxActiveBlocks) ||
+      cfg.vtcmTotalBytes > i32Max ||
+      cfg.qAndGateBytes > i32Max || cfg.kvNewBytes > i32Max ||
+      cfg.scratchBytes > i32Max || cfg.attnOutBytes > i32Max ||
+      batchTokens > i32Max || kvSeqLen + batchTokens > i32Max || activeBlockCount > i32Max then
+    none
+  else
+    some {
+      dataLayout := target.llvmDataLayout
+      triple := target.llvmTriple
+      globals := []
+      externs := qsaExterns
+      fns := [qsaFlashFn cfg batchTokens kvSeqLen activeBlockCount]
     }
 
 end LeanInfer.Hexagon

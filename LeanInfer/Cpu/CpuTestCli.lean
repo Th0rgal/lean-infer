@@ -2,6 +2,7 @@ import LeanInfer.Cpu.TileRef
 import LeanInfer.Cpu.SwizzleParity
 import LeanInfer.Cpu.MoePingPongRef
 import LeanInfer.Cpu.DeltaNetRef
+import LeanInfer.Cpu.QsaFlashRef
 
 /-- Entry point for the `linfer-cpu-test` executable (root-namespace `main` required by `lean_exe`). -/
 def main (args : List String) : IO UInt32 := do
@@ -13,7 +14,9 @@ def main (args : List String) : IO UInt32 := do
     let moe := !LeanInfer.Cpu.moePingPongDiffers
     let deltanet := LeanInfer.Cpu.deltaNetAgrees && LeanInfer.Cpu.deltaNetBranchDiffers &&
       LeanInfer.Cpu.deltaNetFutureRefused && LeanInfer.Cpu.deltaNetFinite
-    if tiles && swizzle && codec && moe && deltanet then
+    let qsa := LeanInfer.Cpu.qsaFlashAgrees && LeanInfer.Cpu.qsaSparsityIsolated &&
+      LeanInfer.Cpu.qsaNonCausalRefused && LeanInfer.Cpu.qsaHistoryAgrees
+    if tiles && swizzle && codec && moe && deltanet && qsa then
       IO.println "[linfer-cpu-test] PASS"
       return 0
     else

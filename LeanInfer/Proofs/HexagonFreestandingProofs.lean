@@ -426,4 +426,118 @@ theorem undersizedQkv_lower_none :
       qwen4DeltaNetChunkTokens = none := by
   decide
 
+private theorem qsaExtern_allowed :
+    ∀ ext ∈ qsaExterns, ext ∈ cdspLeafExterns := by
+  decide
+
+private theorem qsaExtern_nodup : (qsaExterns.map (·.name)).Nodup := by
+  decide
+
+private def qsaAbi : List (String × LLVMType × List LLVMType) :=
+  [ ("linfer_hvx_qsa_block4_flash", .void,
+      [.ptr 0, .ptr 0, .ptr 0, .ptr 0, .ptr 0, .ptr 0, .ptr 0, .ptr 0,
+        .int .i32, .int .i32, .int .i32]) ]
+
+private theorem qsaAbi_in_externs (name : String) (ret : LLVMType) (params : List LLVMType)
+    (h : (name, ret, params) ∈ qsaAbi) :
+    ∃ ext ∈ qsaExterns, ext.name = name ∧ ext.retTy = ret ∧ ext.paramTys = params := by
+  simp only [qsaAbi, List.mem_cons, List.not_mem_nil, or_false, Prod.mk.injEq] at h
+  rcases h with ⟨rfl, rfl, rfl⟩
+  exact ⟨cdspLeafExterns[6]!, by simp [qsaExterns], rfl, rfl, rfl⟩
+
+private theorem qsa_call_allowed (m : LLVMModule) (hExt : m.externs = qsaExterns)
+    (retTy : LLVMType) (name : String) (args : List (LLVMType × Operand))
+    (hAbi : (name, retTy, args.map Prod.fst) ∈ qsaAbi) :
+    AllowedCDSPInstr m (.call none retTy name args .ccc) := by
+  obtain ⟨ext, hIn, hname, hret, hparams⟩ :=
+    qsaAbi_in_externs name retTy (args.map Prod.fst) hAbi
+  refine Or.inr ⟨ext, ?_, hname, hret, hparams⟩
+  simpa [hExt] using hIn
+
+theorem lowerQsaFlashModule_sound
+    (target : TargetProfile) (cfg : QsaVtcmConfig)
+    (batchTokens kvSeqLen activeBlockCount : Nat) (m : LLVMModule)
+    (h : lowerQsaFlashModule target cfg batchTokens kvSeqLen activeBlockCount = some m) :
+    FreestandingCDSPModuleSound target cdspLeafExterns m := by
+  unfold lowerQsaFlashModule at h
+  dsimp only at h
+  split at h
+  · cases h
+  · injection h with hm
+    subst hm
+    refine ⟨rfl, rfl, rfl, qsaExtern_nodup, ?_, ?_⟩
+    · intro ext hmem
+      exact qsaExtern_allowed ext hmem
+    · intro fn hFn blk hBlk ins hIns
+      have hFn' : fn = qsaFlashFn cfg batchTokens kvSeqLen activeBlockCount := by
+        simpa [List.mem_singleton] using hFn
+      subst hFn'
+      have hBlk' : blk ∈ (qsaFlashFn cfg batchTokens kvSeqLen activeBlockCount).blocks := hBlk
+      simp only [qsaFlashFn, List.mem_singleton] at hBlk'
+      subst hBlk'
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hIns
+      rcases hIns with rfl | rfl | rfl | rfl | rfl
+      · trivial
+      · trivial
+      · trivial
+      · trivial
+      · exact qsa_call_allowed _ rfl _ _ _ (by simp [qsaAbi])
+
+/-- `qwen4QsaCfg` lowers a 64-token tile over 128 active blocks. The host, not this module,
+    validates the block list and the MTP mask. -/
+theorem qwen4QsaLower_nonvacuous :
+    ∃ m, lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+        qwen4QsaBatchTokens qwen4QsaKvSeqLen qwen4QsaActiveBlocks = some m ∧
+      FreestandingCDSPModuleSound TargetProfile.sm8750HexagonV79 cdspLeafExterns m := by
+  cases hLow : lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      qwen4QsaBatchTokens qwen4QsaKvSeqLen qwen4QsaActiveBlocks with
+  | none =>
+    exfalso
+    revert hLow
+    decide
+  | some m =>
+    exact ⟨m, rfl, lowerQsaFlashModule_sound _ _ _ _ _ _ hLow⟩
+
+/-- `kv_new` starts inside `q_and_gate`. -/
+def lowerOverlappingQsaMutant : QsaVtcmConfig :=
+  { qwen4QsaCfg with kvNewBase := 512 * 1024 }
+
+theorem overlappingQsa_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 lowerOverlappingQsaMutant
+      qwen4QsaBatchTokens qwen4QsaKvSeqLen qwen4QsaActiveBlocks = none := by
+  decide
+
+/-- A zero-length query tile is not a schedule. -/
+theorem zeroBatchQsa_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      0 qwen4QsaKvSeqLen qwen4QsaActiveBlocks = none := by
+  decide
+
+/-- 129 active blocks is past `maxActiveBlocks = 128`. -/
+theorem overActiveBlocks_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      qwen4QsaBatchTokens qwen4QsaKvSeqLen 129 = none := by
+  decide
+
+/-- Scratch is 128 KiB, under `205312`. -/
+def lowerUndersizedQsaScratchMutant : QsaVtcmConfig :=
+  { qwen4QsaCfg with scratchBytes := 128 * 1024 }
+
+theorem undersizedQsaScratch_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 lowerUndersizedQsaScratchMutant
+      qwen4QsaBatchTokens qwen4QsaKvSeqLen qwen4QsaActiveBlocks = none := by
+  decide
+
+/-- `kvSeqLen + batchTokens` is past `maxKvSeqLen`. -/
+theorem kvPlusBatchPastMax_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      1 1048576 1 = none := by
+  decide
+
+/-- Zero active blocks is not a schedule. -/
+theorem emptyActiveBlocks_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      qwen4QsaBatchTokens qwen4QsaKvSeqLen 0 = none := by
+  decide
+
 end LeanInfer.Proofs
