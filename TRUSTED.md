@@ -50,6 +50,20 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   and heads, short and missing files all rejected).
 - **Not tested:** UFS 4.0 latency and the 0 MB page-cache growth gate on the Razr (Wave 3 device gate).
 
+## Axiom-audit modules
+
+`LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
+`LeanInfer/Proofs/AxiomAudit.lean`, 136 lines, fnv1a64=0x6622f47d8366a035
+
+- **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
+  `LeanInfer.*` constant) and the hand-listed theorem audit.
+- **Trusted:** They are the only modules allowed to `import Lean` or define `elab` commands, so they
+  run arbitrary code at elaboration time; they are line- and FNV-locked here (lint fails if either is
+  unlisted or stale). Every other Lean file is banned from elaboration-time code execution:
+  `run_cmd`, `run_elab`, `run_meta`, `by_elab`, `elab`, `elab_rules`, `macro`, `macro_rules`,
+  `syntax`, `initialize`, `builtin_initialize`, user simprocs, `runParserCategory`, `evalExpr`,
+  `evalConst`, `addDecl`, `addAndCompile`.
+
 ## Axiom-audit scope
 
 Every `LeanInfer.*` module is audited for non-standard axioms by `Lean.collectAxioms` at build time:

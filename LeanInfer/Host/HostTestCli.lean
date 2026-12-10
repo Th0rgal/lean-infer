@@ -89,17 +89,18 @@ def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"
   return passed == results.size
 
-/-- Write the synthetic shards to `dir`, run every check, and always remove the files. -/
+/-- Write the synthetic shards to `dir`, run every check, and always try to remove both files
+    (a failed removal never masks the original error or skips the other file). -/
 def run (dir : System.FilePath) : IO Bool := do
   let path := dir / "engram_test.bin"
   let shortPath := dir / "engram_short.bin"
-  IO.FS.writeBinFile path shardImage
-  IO.FS.writeBinFile shortPath (shardImage.extract 0 (2 * 4096))
   try
+    IO.FS.writeBinFile path shardImage
+    IO.FS.writeBinFile shortPath (shardImage.extract 0 (2 * 4096))
     runOn dir path shortPath
   finally
-    IO.FS.removeFile path
-    IO.FS.removeFile shortPath
+    for f in [path, shortPath] do
+      try IO.FS.removeFile f catch _ => pure ()
 
 end LeanInfer.Host.Test
 
