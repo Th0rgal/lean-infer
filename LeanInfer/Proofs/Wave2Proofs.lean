@@ -34,6 +34,13 @@ theorem tileStorageSwizzleEquiv_holds : TileStorageSwizzleEquiv storageIdx :=
   fun packed scale x r =>
     hmxFourSubtileRowDot_eq_superTileRowDot (fun row col => packed (storageIdx row col)) scale x r
 
+/-- `hmxStorageRowDot` is exactly the schedule constrained by `TileStorageSwizzleEquiv storageIdx`. -/
+theorem hmxStorageRowDot_eq_ref (packed : Fin 4096 → Int) (scale : Fin 64 → Int)
+    (x : Fin 64 → Int) (r : Fin 64) :
+    hmxStorageRowDot packed scale x r =
+      scale r * sumFin 64 (fun c => packed ⟨64 * r.val + c.val, by omega⟩ * x c) :=
+  tileStorageSwizzleEquiv_holds packed scale x r
+
 /-! ## 2. Multi-super-tile GEMV and zero padding -/
 
 theorem multiSuperTileGemvEquiv_holds : MultiSuperTileGemvEquiv hmxFourSubtileRowDot :=
@@ -54,7 +61,7 @@ theorem multiSuperTileGemvHmx_eq_ref
 
 theorem zeroPadInert_holds (colTiles cols : Nat) (w x : Fin (64 * colTiles) → Int) :
     ZeroPadInert colTiles cols w x := by
-  intro _ hz
+  intro hz
   apply sumFin_congr
   intro c
   by_cases h : c.val < cols

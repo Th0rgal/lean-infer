@@ -62,7 +62,6 @@ def MultiSuperTileGemvEquiv
     product over `64 * colTiles` columns equals the dot product over the true `cols` columns,
     whatever the padded activations are. This is the contract behind `padTo64` / `padMatrix`. -/
 def ZeroPadInert (colTiles cols : Nat) (w x : Fin (64 * colTiles) → Int) : Prop :=
-  cols ≤ 64 * colTiles →
   (∀ c : Fin (64 * colTiles), cols ≤ c.val → w c = 0) →
   sumFin (64 * colTiles) (fun c => w c * x c) =
     sumFin (64 * colTiles) (fun c => if c.val < cols then w c * x c else 0)

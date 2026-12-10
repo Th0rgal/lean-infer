@@ -52,10 +52,16 @@ lean_lib «LeanInferCuda» where
   roots := #[`LeanInferCuda]
   globs := #[.one `LeanInferCuda, .submodules `LeanInfer.Cuda]
 
-/-- Opt-in formal soundness proofs, two-sided mutants, and `#verify_lean_infer_axioms` gate (`lake build LeanInferProofs`). -/
+/-- Opt-in formal soundness proofs, two-sided mutants, and `#verify_lean_infer_axioms_all` gate (`lake build LeanInferProofs`). -/
 lean_lib «LeanInferProofs» where
   roots := #[`LeanInferProofs]
   globs := #[.one `LeanInferProofs, .submodules `LeanInfer.Proofs]
+
+/-- Opt-in whole-tree axiom audit: one root per executable closure (each `lean_exe` root defines
+    `main`, so they cannot share one file) plus the backend libraries (`lake build LeanInferAudit`). -/
+lean_lib «LeanInferAudit» where
+  roots := #[`LeanInfer.Audit.Driver, `LeanInfer.Audit.Cpu, `LeanInfer.Audit.Hexagon, `LeanInfer.Audit.Packer]
+  globs := #[.submodules `LeanInfer.Audit]
 
 /-- Opt-in Wave 2 offline packer (`BF16 + Hessian → .linfer`) with `safetensors` / importance-matrix
     readers, Hessian-aware group-64 quantization, and a memory-bounded container emitter
@@ -77,7 +83,7 @@ lean_exe «linfer-cpu-test» where
   root := `LeanInfer.Cpu.CpuTestCli
   supportInterpreter := false
 
-/-- Opt-in Wave 2 offline packer CLI (`linfer-pack selftest | pack | inspect`). -/
+/-- Opt-in Wave 2 offline packer CLI (`linfer-pack selftest | pack | inspect | verify`). -/
 lean_exe «linfer-pack» where
   root := `LeanInfer.Packer.PackCli
   supportInterpreter := false

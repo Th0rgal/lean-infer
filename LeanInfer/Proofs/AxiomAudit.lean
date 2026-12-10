@@ -1,4 +1,5 @@
 import Lean
+import LeanInfer.Proofs.AuditCore
 import LeanInfer.Proofs.Basic
 import LeanInfer.Proofs.SramProofs
 import LeanInfer.Proofs.VaBankProofs
@@ -50,9 +51,6 @@ def wave1PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.undeclaredExternHexagonMutant_rejected
   ]
 
-def allowedPureKernelPrinciples : List Name :=
-  [``propext, ``Classical.choice, ``Quot.sound]
-
 def wave2PureKernelTheorems : List Name :=
   [ ``LeanInfer.Proofs.sumFin_congr
   , ``LeanInfer.Proofs.sumFin_add
@@ -75,6 +73,7 @@ def wave2PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.multiSuperTileGemvEquiv_holds
   , ``LeanInfer.Proofs.multiSuperTileGemvHmx_eq_ref
   , ``LeanInfer.Proofs.zeroPadInert_holds
+  , ``LeanInfer.Proofs.hmxStorageRowDot_eq_ref
   , ``LeanInfer.Proofs.hq4_roundTrip
   , ``LeanInfer.Proofs.hq2_roundTrip
   , ``LeanInfer.Proofs.hq3_roundTrip
@@ -102,26 +101,6 @@ def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Un
       if !allowedPureKernelPrinciples.contains ax then
         throwError "[AxiomAudit] theorem {thm} depends on non-standard principle {ax}"
   logInfo m!"[AxiomAudit] Verified {thms.length} {label} pure-kernel theorems (only propext, Classical.choice, Quot.sound)"
-
-/-- Every constant **defined in a `LeanInfer.*` module** of the current environment, selected by its
-    defining module (not by name), so private (`_private.…`), compiler-generated (`.eq_N`, `proof_N`)
-    and out-of-namespace declarations are all included, as are definitions and opaques. -/
-def enumerateLeanInferConstants (env : Environment) : Array Name := Id.run do
-  let mut acc : Array Name := #[]
-  for (n, _) in env.constants.map₁.toList do
-    match env.getModuleIdxFor? n with
-    | some idx =>
-      match env.header.moduleNames[idx.toNat]? with
-      | some m => if (`LeanInfer).isPrefixOf m then acc := acc.push n
-      | none => pure ()
-    | none => pure ()
-  for (n, _) in env.constants.map₂.toList do
-    acc := acc.push n
-  return acc
-
-/-- Modules whose constants are enumerated: every imported `LeanInfer.*` module plus the current one. -/
-def leanInferModules (env : Environment) : Array Name :=
-  env.header.moduleNames.filter (fun m => (`LeanInfer).isPrefixOf m)
 
 elab "#verify_lean_infer_axioms" : command => do
   verifyPureKernelAxioms "Wave 1" wave1PureKernelTheorems
