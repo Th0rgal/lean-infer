@@ -48,4 +48,24 @@ elaboration-time metaprogramming could assemble a forbidden attribute from strin
 | **Audit modules locked** | `TRUSTED.md`, `runLintGates` | `AuditCore.lean` and `AxiomAudit.lean` (the only files allowed `elab` and `import Lean`) are line- and FNV-locked; lint fails if either is unlisted or stale. |
 
 - **Negative controls (lint fails):** each of `run_cmd`, `macro`, `syntax`, `initialize`, `elab`, `simproc` appended to `LeanInfer/Planner/DirectIo.lean`; `import Lean` in `LeanInfer/Cpu/TileRef.lean`; a one-line edit to `AuditCore.lean`.
+
+### Review `8b89ece6` (CHANGES): allowlists instead of token bans
+
+The token bans missed `@[init]` (prelude-only, runs IO at import) and `import Lean` written across
+lines, several per line, `public import`, or reached transitively (`AuditCore`, `LeanNative.IR.*`).
+
+| Property | Where | Statement |
+|---|---|---|
+| **Attribute allowlist** | `attributeNames`, `allowedAttributes` | Every `@[…]` / `attribute […]` item (comma-split, `local`/`scoped`/`-` stripped) must be a pure elaboration hint (`simp`, `inline`, `reducible`, `ext`, …). `init`, `builtin_init`, `export`, `csimp`, `command_elab`, … are rejected; `extern` only in `OdirectFfi.lean`; `default_target` only in `lakefile.lean`. |
+| **`#`-command allowlist** | `allowedHashTokens` | Only `#check`, `#print` and the `#verify_lean_infer_axioms*` audit commands; `#eval`, `#reduce`, `#guard`, … rejected. |
+| **Token-level import header** | `splitHeader` | Imports are read from the whole whitespace-token header (multi-line, multi-module, `public`/`meta`/`all`), ending at the first keyword or non-identifier token, as Lean's header parser does. |
+| **Import allowlist** | `checkLeanHygiene` | Outside the locked audit modules and `lakefile.lean`, imports must be `Init*`, `LeanInfer*`, `LeanNative.*` or `LeanSys.*`. `LeanInfer.Proofs.{AuditCore,AxiomAudit}`, `LeanInfer.Audit.*` and `LeanInferProofs` (which re-export `Lean`) only in the six audit roots. |
+| **Audit roots are inert** | `auditRootFiles` | Each audit root contains only imports and exactly one `#verify_lean_infer_axioms*` command. |
+| **External closure** | `runLintGates` 3c | The pinned `lean-native` / `lean-sys` sources imported by the repo are followed transitively; any path to a module outside `Init`, `LeanNative.*`, `LeanSys.*` (e.g. `Lean.Compiler.*`) fails lint. |
+
+- **Negative controls (lint fails), 13 cases:** `@[init]`, `@[  init  ]`, `@[simp, builtin_init x]`,
+  `attribute [local export foo]`, `@[csimp]`, `#guard`, `#reduce`, `import\n  Lean.Elab.Command`,
+  `import Init Lean.Elab.Command`, `public import Lean`, `import LeanInfer.Proofs.AuditCore`,
+  `import LeanNative.IR.LCNFIngest` (transitive `Lean.Compiler.*`), and an extra `def` in
+  `LeanInfer/Audit/Driver.lean`. `@[simp]` is accepted.
 - `linfer-host-test` cleanup now attempts removal of both temp files independently, and also when writing them fails.

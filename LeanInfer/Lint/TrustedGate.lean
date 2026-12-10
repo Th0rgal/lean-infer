@@ -127,12 +127,123 @@ def ffiBindingModule : String := "LeanInfer/Host/OdirectFfi.lean"
 /-- The trusted C file that must define exactly the symbols bound by `ffiBindingModule`. -/
 def ffiShimFile : String := "c/linfer_host_shim.c"
 
-/-- Imported module names of comment- and string-stripped Lean source. -/
-def parseImports (clean : String) : List String :=
-  (clean.splitOn "\n").filterMap fun l =>
-    match (l.splitOn " ").filter (!·.isEmpty) with
-    | ["import", m] => some m
-    | _ => none
+/-- Core Lean command keywords that can start the first command after the imports. Lean's header
+    grammar only accepts module names after `import`, so the header ends at the first keyword or
+    non-identifier token. Only genuine keywords are listed: a non-keyword word after `import` is
+    a module name to Lean and is therefore collected as one (the safe direction). -/
+def headerEndKeywords : List String :=
+  ["namespace", "section", "end", "open", "def", "theorem", "abbrev", "instance", "structure",
+   "class", "inductive", "set_option", "universe", "variable", "noncomputable", "private",
+   "protected", "partial", "opaque", "axiom", "example", "mutual", "export", "attribute",
+   "deriving", "notation", "infix", "infixl", "infixr", "prefix", "postfix", "macro",
+   "macro_rules", "syntax", "elab", "elab_rules", "initialize", "builtin_initialize", "local",
+   "scoped", "omit", "include", "unsafe", "run_cmd", "run_elab", "run_meta", "declare_syntax_cat",
+   "add_decl_doc", "termination_by", "decreasing_by", "where", "in"]
+
+/-- Whitespace-separated words of `s` (space, tab, CR, LF). -/
+def wsWords (s : String) : List String :=
+  (String.ofList (s.toList.map fun c => if c == '\n' || c == '\t' || c == '\r' then ' ' else c)).splitOn " "
+    |>.filter (!·.isEmpty)
+
+private def isModuleNameChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || c == '\'' || c == '.' || c == '«' || c == '»' || c == '!' || c == '?'
+
+/-- Imported module names of comment- and string-stripped Lean source: every module of the whole
+    whitespace-token header (`prelude`/`module`, then `import`, `public import`, `meta import`,
+    `import all`, any number of modules per `import`, arbitrary line breaks). The header ends at
+    the first keyword or non-identifier token, exactly where Lean's header parser stops. -/
+def splitHeader (clean : String) : List String × List String :=
+  let toks := wsWords clean
+  let rec go : List String → Bool → List String → List String × List String
+    | [], _, acc => (acc.reverse, [])
+    | t :: ts, inImport, acc =>
+      if t == "import" then go ts true acc
+      else if t == "prelude" || t == "module" then go ts inImport acc
+      else if (t == "public" || t == "meta") && ts.head? == some "import" then go ts inImport acc
+      else if t == "all" && inImport then go ts true acc
+      else if inImport && !headerEndKeywords.contains t && t.all isModuleNameChar &&
+          !t.startsWith "." then
+        go ts true (t :: acc)
+      else (acc.reverse, t :: ts)
+  go toks false []
+
+/-- Imported module names (see `splitHeader`). -/
+def parseImports (clean : String) : List String := (splitHeader clean).1
+
+/-- Attribute names applied by `@[…]` and `attribute […]` in comment- and string-stripped source
+    (bracket-nesting aware; `local`/`scoped`/`-` prefixes removed). -/
+def attributeNames (clean : String) : List String :=
+  let cs := clean.toList
+  let rec body : Nat → List Char → Nat → List Char → List Char
+    | 0, _, _, acc => acc.reverse
+    | _ + 1, [], _, acc => acc.reverse
+    | fuel + 1, c :: rest, depth, acc =>
+      if c == ']' then (if depth == 0 then acc.reverse else body fuel rest (depth - 1) (c :: acc))
+      else if c == '[' then body fuel rest (depth + 1) (c :: acc)
+      else body fuel rest depth (c :: acc)
+  let rec scan : Nat → List Char → List (List Char) → List (List Char)
+    | 0, _, acc => acc
+    | _ + 1, [], acc => acc
+    | fuel + 1, c :: rest, acc =>
+      match c, rest with
+      | '@', '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
+      | _, _ =>
+        if c == 'a' && (String.ofList (c :: rest.take 8)) == "attribute" then
+          let r := (rest.drop 8).dropWhile (fun x => x == ' ' || x == '\n' || x == '\t')
+          match r with
+          | '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
+          | _ => scan fuel rest acc
+        else scan fuel rest acc
+  let bodies := scan (cs.length + 1) cs []
+  bodies.flatMap fun b =>
+    -- split on top-level commas
+    let items := (b.foldl (fun (st : Nat × List (List Char)) ch =>
+        let (d, parts) := st
+        match parts with
+        | [] => (d, [])
+        | cur :: done =>
+          if ch == ',' && d == 0 then (d, [] :: cur :: done)
+          else if ch == '(' || ch == '[' then (d + 1, (ch :: cur) :: done)
+          else if ch == ')' || ch == ']' then (d - 1, (ch :: cur) :: done)
+          else (d, (ch :: cur) :: done)) (0, [[]])).2.map (fun p => String.ofList p.reverse)
+    items.filterMap fun item =>
+      let ws := (wsWords item).dropWhile (fun w => w == "local" || w == "scoped" || w == "-")
+      match ws with
+      | w :: _ => some (String.ofList (w.toList.dropWhile (· == '-')))
+      | [] => none
+
+/-- Attributes allowed anywhere: they only steer elaboration/simp/codegen of kernel-checked
+    declarations and cannot run user code. Everything else (`init`, `builtin_init`, `export`,
+    `csimp`, `command_elab`, `macro`, …) is rejected; `extern` only in `ffiBindingModule`. -/
+def allowedAttributes : List String :=
+  ["simp", "inline", "noinline", "reducible", "irreducible", "semireducible", "specialize",
+   "ext", "match_pattern", "elab_as_elim", "induction_eliminator", "cases_eliminator", "grind",
+   "instance", "default_instance", "refl", "symm", "trans", "congr", "always_inline",
+   "simp_all", "norm_cast"]
+
+/-- `#`-commands allowed outside the audit modules (pure kernel queries and the audit commands).
+    `#eval`, `#reduce`, `#guard` and every other `#`-command are rejected. -/
+def allowedHashTokens : List String :=
+  ["#", "#check", "#print", "#verify_lean_infer_axioms", "#verify_lean_infer_axioms_all",
+   "#verify_lean_infer_axioms_closure", "#verify_lean_infer_axioms_wave"]
+
+/-- Modules whose transitive imports reach `Lean` (the elaborator API). The audit modules may
+    import `Lean`; the audit roots may import them but contain nothing besides imports and one
+    audit command, so no code in a `Lean`-importing context escapes the `TRUSTED.md` lock. -/
+def auditRootFiles : List String :=
+  ["LeanInferProofs.lean", "LeanInfer/Audit/Driver.lean", "LeanInfer/Audit/Cpu.lean",
+   "LeanInfer/Audit/Hexagon.lean", "LeanInfer/Audit/Packer.lean", "LeanInfer/Audit/Host.lean"]
+
+/-- External (non-`LeanInfer`) module prefixes a repository Lean file may import. Their pinned
+    package sources are followed transitively by `runLintGates`, which rejects any path to `Lean`
+    or `Lake`. `Init` is the prelude. -/
+def allowedExternalPrefixes : List String := ["Init", "LeanNative.", "LeanSys."]
+
+/-- Package directory under `.lake/packages` holding an external module. -/
+def externalPackageDir (m : String) : Option String :=
+  if m.startsWith "LeanNative." then some "lean-native"
+  else if m.startsWith "LeanSys." then some "lean-sys"
+  else none
 
 /-- The only modules allowed to define `elab` commands (the axiom-audit commands). They must be
     line- and FNV-locked in `TRUSTED.md`, since they implement the audit itself. -/
@@ -184,14 +295,43 @@ def checkLeanHygiene (relPath content : String) : List String :=
     ("simproc", "forbidden user simproc (`simproc`)"),
     ("simproc_decl", "forbidden user simproc (`simproc_decl`)"),
     ("dsimproc", "forbidden user simproc (`dsimproc`)"),
-    ("dsimproc_decl", "forbidden user simproc (`dsimproc_decl`)")
+    ("dsimproc_decl", "forbidden user simproc (`dsimproc_decl`)"),
+    ("builtin_init", "forbidden module initializer (`builtin_init`)")
   ]
-  let leanImport :=
-    if auditElabModules.contains relPath then []
-    else if (parseImports clean).any (fun m => m == "Lean" || m.startsWith "Lean.") then
-      [s!"{relPath}: `import Lean` is allowed only in the axiom-audit modules"]
+  let isLakefile := relPath == "lakefile.lean"
+  let trustedMeta := auditElabModules.contains relPath || isLakefile
+  let imports := parseImports clean
+  let badImports :=
+    if trustedMeta then [] else
+    imports.filterMap fun m =>
+      if m.startsWith "LeanInfer" then
+        if (m == "LeanInfer.Proofs.AuditCore" || m == "LeanInfer.Proofs.AxiomAudit" ||
+            m.startsWith "LeanInfer.Audit." || m == "LeanInferProofs") &&
+            !auditRootFiles.contains relPath then
+          some s!"{relPath}: `import {m}` re-exports `Lean`; allowed only in the audit roots"
+        else none
+      else if allowedExternalPrefixes.any (fun p => m == p || m.startsWith p ||
+          m.startsWith (p ++ ".")) then none
+      else some s!"{relPath}: `import {m}` is outside the allowed import set (Init, LeanInfer*, LeanNative.*, LeanSys.*; `Lean` only in the locked audit modules)"
+  let badAttrs :=
+    if auditElabModules.contains relPath then [] else
+    (attributeNames clean).filterMap fun a =>
+      if allowedAttributes.contains a then none
+      else if a == "default_target" && isLakefile then none
+      else if a == "extern" && relPath == ffiBindingModule then none
+      else some s!"{relPath}: forbidden attribute `@[{a}]` (not in the allowed attribute set)"
+  let badHash :=
+    if auditElabModules.contains relPath then [] else
+    (toks.filter (fun t => t.startsWith "#" && !allowedHashTokens.contains t)).eraseDups.map
+      fun t => s!"{relPath}: forbidden elaboration-time command `{t}`"
+  let rootShape :=
+    if auditRootFiles.contains relPath then
+      match (splitHeader clean).2 with
+      | [c] => if c.startsWith "#verify_lean_infer_axioms" then [] else
+          [s!"{relPath}: audit root must contain only imports and one audit command"]
+      | _ => [s!"{relPath}: audit root must contain only imports and one audit command"]
     else []
-  leanImport ++ forbiddenTokens.filterMap fun (badTok, msg) =>
+  badImports ++ badAttrs ++ badHash ++ rootShape ++ forbiddenTokens.filterMap fun (badTok, msg) =>
     if toks.contains badTok then
       some s!"{relPath}: {msg} (`{badTok}`)"
     else
@@ -384,6 +524,36 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       (← IO.FS.readFile (repoRoot / ffiShimFile))
   else
     errors := errors ++ [s!"missing {ffiBindingModule} or {ffiShimFile}"]
+
+  -- 3c. External packages imported by the repository must not reach `Lean`/`Lake` transitively
+  let mut extQueue : List String := []
+  for rel in allFiles do
+    if rel.endsWith ".lean" && rel != "lakefile.lean" && !auditElabModules.contains rel then
+      let clean := stripLeanCommentsAndStrings (← IO.FS.readFile (repoRoot / rel))
+      extQueue := extQueue ++ (parseImports clean).filter (externalPackageDir · |>.isSome)
+  let mut extSeen : List String := []
+  let mut fuel := 10000
+  while fuel > 0 do
+    fuel := fuel - 1
+    match extQueue with
+    | [] => break
+    | m :: rest =>
+      extQueue := rest
+      if extSeen.contains m then continue
+      extSeen := m :: extSeen
+      match externalPackageDir m with
+      | none =>
+        if !(m == "Init" || m.startsWith "Init.") then
+          errors := errors ++ [s!"external import closure reaches `{m}` (only Init, LeanNative.*, LeanSys.* allowed)"]
+      | some pkg =>
+        let path := repoRoot / ".lake" / "packages" / pkg / ((m.replace "." "/") ++ ".lean")
+        if !(← path.pathExists) then
+          errors := errors ++ [s!"external module `{m}` not found at {path}"]
+        else
+          let clean := stripLeanCommentsAndStrings (← IO.FS.readFile path)
+          extQueue := extQueue ++ parseImports clean
+  if fuel == 0 then
+    errors := errors ++ ["external import closure exceeded fuel"]
 
   -- 4. Every proof module must be imported by `LeanInferProofs.lean`, which runs the enumerated audit
   let rootPath := repoRoot / "LeanInferProofs.lean"
