@@ -9,4 +9,5 @@ import LeanInfer.Contracts.Wave2
 import LeanInfer.Contracts.LinferManifest
 import LeanInfer.Contracts.Doorbell
 import LeanInfer.Contracts.VtcmMoe
+import LeanInfer.Contracts.DeltaNet
 import LeanInfer.Lint.TrustedGate

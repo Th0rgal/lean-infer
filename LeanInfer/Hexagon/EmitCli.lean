@@ -1,6 +1,7 @@
 import LeanInfer.Targets.TargetProfile
 import LeanInfer.Planner.SramArena
 import LeanInfer.Contracts.VtcmMoe
+import LeanInfer.Contracts.DeltaNet
 import LeanInfer.Hexagon.Lower
 import LeanNative.Backend.LLVMAst.PP
 
@@ -49,6 +50,36 @@ def qwen4MoeHidden : Nat := 2048
 
 def qwen4MoeInterm : Nat := 512
 
+/-- Qwen4 Gated DeltaNet: 30 layers, 32 value heads, 16 QK heads, `headDim = 128`,
+    1 MB pinned state. Matches `DeltaNetProofs.qwen4DeltaNetCfg`. -/
+def qwen4DeltaNetCfg : DeltaNetVtcmConfig :=
+  { vtcmTotalBytes := 8 * 1024 * 1024
+    stateBase := 0
+    stateBytes := 1024 * 1024
+    convStateBase := 1024 * 1024
+    convStateBytes := 64 * 1024
+    qkvScratchBase := 1024 * 1024 + 64 * 1024
+    qkvScratchBytes := 64 * 1024
+    attnOutBase := 1024 * 1024 + 128 * 1024
+    attnOutBytes := 64 * 1024
+    numLayers := 30
+    numValHeads := 32
+    numQkHeads := 16
+    headDim := 128
+    maxChunkTokens := 512
+    convKernelSize := 4 }
+
+/-- `M = 4` MTP tree: tokens 1 and 2 branch from 0, token 3 continues from 2. -/
+def qwen4DeltaNetParents : List Nat := [0, 0, 0, 2]
+
+def renderQwen4DeltaNetLL : Option String := do
+  let mod ← lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 0
+    qwen4DeltaNetParents
+  if !isFreestandingHexagonModule TargetProfile.sm8750HexagonV79 cdspLeafExterns mod then
+    none
+  else
+    pure (ppModule mod)
+
 def renderQwen4MoePingPongLL : Option String := do
   let mod ← lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
     qwen4MoeHidden qwen4MoeInterm
@@ -61,6 +92,14 @@ end LeanInfer.Hexagon
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["deltanet"] =>
+    match LeanInfer.Hexagon.renderQwen4DeltaNetLL with
+    | some ll =>
+      IO.println ll
+      return 0
+    | none =>
+      IO.eprintln "[linfer hexagon-emit] DeltaNet chunk lowering failed the freestanding gate"
+      return 1
   | ["moe"] =>
     match LeanInfer.Hexagon.renderQwen4MoePingPongLL with
     | some ll =>
@@ -78,5 +117,5 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln "[linfer hexagon-emit] lowerFusedLayerModule failed closed"
       return 1
   | _ =>
-    IO.eprintln "Usage: linfer-hexagon-emit [moe]"
+    IO.eprintln "Usage: linfer-hexagon-emit [moe | deltanet]"
     return 1
