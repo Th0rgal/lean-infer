@@ -97,15 +97,22 @@ where
         | _, _ =>
           go fuel cs 0 false (c :: acc)
 
+/-- Identifier characters. `'#'` is not one: a hash always starts a new directive token
+    (`trivial#eval` is `trivial` then `#eval`, never one identifier). -/
 private def isIdentChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_' || c == '\'' || c == '#'
+  c.isAlphanum || c == '_' || c == '\''
 
-/-- Extract identifier/directive tokens from comment- and string-stripped Lean code. -/
+/-- Extract identifier/directive tokens from comment- and string-stripped Lean code.
+    `'#'` always ends the token in progress and starts a new token, so `#eval` cannot hide
+    inside an identifier (`trivial#eval`, `foo#reduce`). -/
 def tokenizeCleanLean (clean : String) : List String :=
   let rec loop : List Char → List Char → List String → List String
     | [], cur, acc =>
       let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
       acc'.reverse
+    | '#' :: cs, cur, acc =>
+      let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
+      loop cs ['#'] acc'
     | c :: cs, cur, acc =>
       if isIdentChar c then
         loop cs (c :: cur) acc
@@ -115,6 +122,7 @@ def tokenizeCleanLean (clean : String) : List String :=
   let unquoted := (clean.toList.foldl (fun (st : Bool × List Char) c =>
       let (inQuote, out) := st
       if c == '«' || c == '»' then (c == '«', ' ' :: out)
+      else if c == '#' then (inQuote, '#' :: out)
       else if inQuote && !isIdentChar c then (inQuote, '_' :: out)
       else (inQuote, c :: out)) (false, [])).2.reverse
   loop unquoted [] []
@@ -140,9 +148,10 @@ def headerEndKeywords : List String :=
    "scoped", "omit", "include", "unsafe", "run_cmd", "run_elab", "run_meta", "declare_syntax_cat",
    "add_decl_doc", "termination_by", "decreasing_by", "where", "in"]
 
-/-- Whitespace-separated words of `s` (space, tab, CR, LF). -/
+/-- Whitespace-separated words of `s`. Every `Char.isWhitespace` (space, tab, CR, LF, VT, FF, …)
+    is normalized to `' '` so a CR-only or mixed break cannot glue two tokens. -/
 def wsWords (s : String) : List String :=
-  (String.ofList (s.toList.map fun c => if c == '\n' || c == '\t' || c == '\r' then ' ' else c)).splitOn " "
+  (String.ofList (s.toList.map fun c => if c.isWhitespace then ' ' else c)).splitOn " "
     |>.filter (!·.isEmpty)
 
 private def isModuleNameChar (c : Char) : Bool :=
@@ -186,10 +195,15 @@ def attributeNames (clean : String) : List String :=
     | _ + 1, [], acc => acc
     | fuel + 1, c :: rest, acc =>
       match c, rest with
-      | '@', '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
+      | '@', _ =>
+        -- `@` then any whitespace then `[` (`@\r\n[init]`, `@ [init]`).
+        let r := rest.dropWhile (·.isWhitespace)
+        match r with
+        | '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
+        | _ => scan fuel rest acc
       | _, _ =>
         if c == 'a' && (String.ofList (c :: rest.take 8)) == "attribute" then
-          let r := (rest.drop 8).dropWhile (fun x => x == ' ' || x == '\n' || x == '\t')
+          let r := (rest.drop 8).dropWhile (·.isWhitespace)
           match r with
           | '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
           | _ => scan fuel rest acc
@@ -427,7 +441,7 @@ def checkCoreLayering (relPath content : String) : List String :=
   else
     let clean := stripLeanCommentsAndStrings content
     clean.splitOn "\n" |>.filterMap fun raw =>
-      let words := (raw.splitOn " " |>.flatMap (·.splitOn "\t")).filter (!·.isEmpty)
+      let words := wsWords raw
       let words' := words.dropWhile (fun w => w == "public" || w == "private" || w == "meta")
       match words' with
       | "import" :: modName :: _ =>
@@ -561,7 +575,7 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
     errors := errors ++ ["Missing LeanInferProofs.lean (axiom-audit root)"]
   else
     let rootTxt := stripLeanCommentsAndStrings (← IO.FS.readFile rootPath)
-    let rootLines := rootTxt.splitOn "\n" |>.map (fun l => (l.splitOn " ").filter (!·.isEmpty))
+    let rootLines := rootTxt.splitOn "\n" |>.map wsWords
     if !(rootLines.any (fun ws => ws == ["#verify_lean_infer_axioms_all"])) then
       errors := errors ++ ["LeanInferProofs.lean does not run #verify_lean_infer_axioms_all"]
     for rel in allFiles do
@@ -585,7 +599,7 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       if r != "LeanInferProofs" then
         let rel := (r.replace "." "/") ++ ".lean"
         let txt := stripLeanCommentsAndStrings (← IO.FS.readFile (repoRoot / rel))
-        let ls := txt.splitOn "\n" |>.map (fun l => (l.splitOn " ").filter (!·.isEmpty))
+        let ls := txt.splitOn "\n" |>.map wsWords
         if !(ls.any (fun ws => ws == ["#verify_lean_infer_axioms_closure"])) then
           errors := errors ++ [s!"{rel} does not run #verify_lean_infer_axioms_closure"]
   let audited := importClosure importsOf auditRoots

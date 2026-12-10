@@ -69,3 +69,17 @@ lines, several per line, `public import`, or reached transitively (`AuditCore`, 
   `import LeanNative.IR.LCNFIngest` (transitive `Lean.Compiler.*`), and an extra `def` in
   `LeanInfer/Audit/Driver.lean`. `@[simp]` is accepted.
 - `linfer-host-test` cleanup now attempts removal of both temp files independently, and also when writing them fails.
+
+### Review `70b91300` (CHANGES): whitespace and mid-identifier `#`
+
+`attributeNames` skipped only space/LF/tab after `attribute`, so Lean's `attribute\r\n[init f] x`
+was invisible. `isIdentChar` included `'#'`, so `trivial#eval` / `trivial#reduce` were one token
+that did not start with `#` and missed `allowedHashTokens`.
+
+| Property | Where | Statement |
+|---|---|---|
+| **All whitespace after `attribute` / `@`** | `attributeNames` | After `attribute` and after `@`, every `Char.isWhitespace` (including `'\r'`) is skipped before `[`, so `attribute\r\n[init f]` and `@ \r\n[init]` are allowlist-checked. |
+| **Uniform word split** | `wsWords` | Every `Char.isWhitespace` becomes `' '` before splitting. Import header, attribute items, Core layering, and the audit-root command checks all go through `wsWords`. |
+| **`#` always starts a token** | `tokenizeCleanLean` | `'#'` is not an identifier character. It ends any token in progress and starts a new token beginning with `'#'` (`trivial#eval` → `trivial`, `#eval`). `checkLeanHygiene`'s `#`-command allowlist reads these tokens, not a `wsWords`-only scan. |
+
+- **Negative controls (lint fails):** `attribute\r\n[init f] x`, `@ \r\n[init f]`, `trivial#eval IO.println "PWN"`, `trivial#reduce 1`.
