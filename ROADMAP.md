@@ -1,6 +1,6 @@
 # lean-infer roadmap
 
-Status against `origin/main` at `7004d79` (Wave 3 part 3, PR #5). Waves 1–2 are done. Wave 3 parts 1–3 are merged; the on-device remainder and Waves 4–6 stay blocked on weights, the Hexagon simulator, and Razr hardware.
+Status against `origin/main` at `59d104f` (Wave 3 part 4, PR #7). Waves 1–2 are done. Wave 3 parts 1–4 are merged; part 5 (VTCM-fused MoE) is on `feat/w3-vtcm-moe`. The on-device remainder and Waves 4–6 stay blocked on weights, the Hexagon simulator, and Razr hardware.
 
 ## Wave 1 — Done
 
@@ -23,8 +23,10 @@ PR #2, `9d32eb4`.
 - **Part 1 merged** (PR #3, `2911b4b`): whole-tree axiom audit (`LeanInferAudit`), token-level native lint, total `verify`, `LinferManifestSound`.
 - **Part 2 merged** (PR #4, `07a6285`): host `O_DIRECT` shim (`c/linfer_host_shim.c`), async `EngramIo` prefetcher, closed FFI gate & `TRUSTED.md` lock on `OdirectFfi.lean`.
 - **Part 3 merged** (PR #5, `7004d79`): elaboration-time code execution ban, attribute/`#`-command/import allowlists, guillemet-safe header/attribute scanning, `TRUSTED.md`-locked audit modules.
+- **Part 4 merged** (PR #7, `59d104f`): persistent CDSP `rpcmem` doorbell (one command in flight, shutdown drain, split VA-bank bounds).
+- **Part 5 in review** (`feat/w3-vtcm-moe`): VTCM-fused MoE schedule (`2x2 MB` user-DMA ping-pong + HVX FWHT + HMX gate/up/down + SwiGLU + weighted residual), kernel proofs, CPU differential, freestanding Hexagon lowering.
 
-**Remaining:** persistent CDSP `rpcmem` doorbell + VTCM-fused MoE (`2x2 MB` user-DMA ping-pong + HVX FWHT + HMX) + on-device folded Razr gate (0 MB page-cache growth, 0 `lmkd`/`adsp_ssr`, `>= 22 tok/s` raw decode). On-device/sim gates blocked on Motorola Razr 60 Ultra (`SM8750`), Hexagon SDK (`hexagon-sim`), and Qwen4 weights.
+**Remaining:** on-device folded Razr gate (0 MB page-cache growth, 0 `lmkd`/`adsp_ssr`, `>= 22 tok/s` raw decode). On-device/sim gates blocked on Motorola Razr 60 Ultra (`SM8750`), Hexagon SDK (`hexagon-sim`), and Qwen4 weights.
 
 ## Wave 4 — Blocked
 

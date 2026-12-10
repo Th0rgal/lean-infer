@@ -8,4 +8,5 @@ import LeanInfer.Spec
 import LeanInfer.Contracts.Wave2
 import LeanInfer.Contracts.LinferManifest
 import LeanInfer.Contracts.Doorbell
+import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Lint.TrustedGate

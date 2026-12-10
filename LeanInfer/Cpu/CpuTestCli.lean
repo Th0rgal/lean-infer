@@ -1,5 +1,6 @@
 import LeanInfer.Cpu.TileRef
 import LeanInfer.Cpu.SwizzleParity
+import LeanInfer.Cpu.MoePingPongRef
 
 /-- Entry point for the `linfer-cpu-test` executable (root-namespace `main` required by `lean_exe`). -/
 def main (args : List String) : IO UInt32 := do
@@ -8,7 +9,8 @@ def main (args : List String) : IO UInt32 := do
     let tiles ← LeanInfer.Cpu.runCpuTileSelfTests
     let swizzle ← LeanInfer.Cpu.testSwizzleScheduleParity
     let codec ← LeanInfer.Cpu.testCodecDifferential
-    if tiles && swizzle && codec then
+    let moe := !LeanInfer.Cpu.moePingPongDiffers
+    if tiles && swizzle && codec && moe then
       IO.println "[linfer-cpu-test] PASS"
       return 0
     else

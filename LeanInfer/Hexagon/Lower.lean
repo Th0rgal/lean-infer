@@ -3,6 +3,7 @@ import LeanInfer.Targets.TargetProfile
 import LeanInfer.Planner.SramArena
 import LeanInfer.Planner.VaBanks
 import LeanInfer.Spec
+import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Hexagon.ABI
 import LeanNative.Backend.LLVMAst
 
@@ -12,6 +13,7 @@ open LeanInfer.IR
 open LeanInfer.Targets
 open LeanInfer.Planner
 open LeanInfer.Spec
+open LeanInfer.Contracts
 open LeanNative.Backend.TargetIR
 open LeanNative.Backend.LLVMAst
 
@@ -203,5 +205,129 @@ def lowerFusedLayerModule
         ]
         fns        := [fn]
       }
+
+def moeExterns : List LLVMExtern := [
+  cdspLeafExterns[2]!,
+  cdspLeafExterns[7]!,
+  cdspLeafExterns[0]!,
+  cdspLeafExterns[1]!,
+  cdspLeafExterns[3]!,
+  cdspLeafExterns[4]!
+]
+
+def moeSlotReg (cfg : MoePingPongConfig) (slot : MoeRegion) : String :=
+  if slot == cfg.slotA then "slot_a" else "slot_b"
+
+def emitMoeDma (cfg : MoePingPongConfig) (step : MoeScheduleStep) : List LLVMInstr :=
+  match step.compute?, step.prefetch? with
+  | none, some _ =>
+    [.call none .void "linfer_vtcm_dma_transfer" [
+      (.ptr 0, .reg (moeSlotReg cfg step.prefetchSlot)), (.ptr 0, .reg "bank_base"),
+      (.int .i32, i32Op 0), (.int .i32, i32Op step.prefetchSlot.len),
+      (.int .i32, i32Op 0), (.int .i32, i32Op step.submitChannel), (.int .i32, i32NegOne)
+    ] .ccc]
+  | some _, some _ =>
+    [.call none .void "linfer_vtcm_dma_transfer" [
+      (.ptr 0, .reg (moeSlotReg cfg step.prefetchSlot)), (.ptr 0, .reg "bank_base"),
+      (.int .i32, i32Op step.prefetchSlot.base), (.int .i32, i32Op step.prefetchSlot.len),
+      (.int .i32, i32Op 0), (.int .i32, i32Op step.submitChannel),
+      (.int .i32, i32Op step.waitChannel)
+    ] .ccc]
+  | some _, none =>
+    [.call none .void "linfer_vtcm_dma_transfer" [
+      (.ptr 0, .reg (moeSlotReg cfg step.computeSlot)), (.ptr 0, .reg "bank_base"),
+      (.int .i32, i32Op 0), (.int .i32, i32Op 0),
+      (.int .i32, i32Op 0), (.int .i32, i32NegOne), (.int .i32, i32Op step.waitChannel)
+    ] .ccc]
+  | none, none => []
+
+def emitMoeCompute (hiddenDim intermDim : Nat) (weights : String) (compute? : Option Nat) :
+    List LLVMInstr :=
+  match compute? with
+  | none => []
+  | some _ =>
+    [ .call none .void "linfer_hvx_rmsnorm_fwht" [
+        (.ptr 0, .reg "act"), (.ptr 0, .reg "scratch"), (.ptr 0, .reg "norm_w"),
+        (.ptr 0, .reg "scratch"), (.int .i32, i32Op 1), (.int .i32, i32Op hiddenDim),
+        (.int .i32, i32Op 1), (.int .i32, i32Op 3)
+      ] .ccc
+    , .call none .void "linfer_hmx_gemm_qtile" [
+        (.ptr 0, .reg "scratch"), (.ptr 0, .reg weights), (.ptr 0, .reg "gate"),
+        (.int .i32, i32Op 1), (.int .i32, i32Op intermDim), (.int .i32, i32Op hiddenDim),
+        (.int .i32, i32Op intermDim), (.int .i32, i32Op 2), (.int .i32, i32Op 0)
+      ] .ccc
+    , .call none .void "linfer_hmx_gemm_qtile" [
+        (.ptr 0, .reg "scratch"), (.ptr 0, .reg weights), (.ptr 0, .reg "up"),
+        (.int .i32, i32Op 1), (.int .i32, i32Op intermDim), (.int .i32, i32Op hiddenDim),
+        (.int .i32, i32Op intermDim), (.int .i32, i32Op 2), (.int .i32, i32Op 0)
+      ] .ccc
+    , .call none .void "linfer_hvx_swiglu_fwht" [
+        (.ptr 0, .reg "gate"), (.ptr 0, .reg "up"), (.ptr 0, .reg "scratch"),
+        (.ptr 0, .reg "scratch"), (.int .i32, i32Op 1), (.int .i32, i32Op intermDim),
+        (.int .i32, i32Op 1)
+      ] .ccc
+    , .call none .void "linfer_hmx_gemm_qtile" [
+        (.ptr 0, .reg "scratch"), (.ptr 0, .reg weights), (.ptr 0, .reg "down"),
+        (.int .i32, i32Op 1), (.int .i32, i32Op hiddenDim), (.int .i32, i32Op intermDim),
+        (.int .i32, i32Op hiddenDim), (.int .i32, i32Op 2), (.int .i32, i32Op 0)
+      ] .ccc
+    , .call none .void "linfer_hvx_hc_weighted_accum" [
+        (.ptr 0, .reg "act"), (.ptr 0, .reg "down"), (.ptr 0, .reg "router_w"),
+        (.int .i32, i32Op 1), (.int .i32, i32Op hiddenDim), (.int .i32, i32Op 1)
+      ] .ccc]
+
+def emitMoeStep (cfg : MoePingPongConfig) (hiddenDim intermDim : Nat) (step : MoeScheduleStep) :
+    List LLVMInstr :=
+  emitMoeDma cfg step ++
+    emitMoeCompute hiddenDim intermDim (moeSlotReg cfg step.computeSlot) step.compute?
+
+def moePingPongFn (cfg : MoePingPongConfig) (steps : List MoeScheduleStep)
+    (hiddenDim intermDim : Nat) : LLVMFn :=
+  { name := "linfer_cdsp_moe_pingpong"
+    retTy := .int .i32
+    params := [
+      { name := "vtcm_base", ty := .ptr 0 },
+      { name := "bank_base", ty := .ptr 0 },
+      { name := "norm_w", ty := .ptr 0 },
+      { name := "router_w", ty := .ptr 0 }
+    ]
+    blocks := [{
+      label := "entry"
+      body := [
+        .getelementptr "slot_a" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.slotABase)] 0,
+        .getelementptr "slot_b" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.slotBBase)] 0,
+        .getelementptr "act" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.actScratchBase)] 0,
+        .getelementptr "scratch" true (.int .i8) (.reg "act") [(.i32, i32Op hiddenDim)] 0,
+        .getelementptr "gate" true (.int .i8) (.reg "scratch") [(.i32, i32Op intermDim)] 0,
+        .getelementptr "up" true (.int .i8) (.reg "gate") [(.i32, i32Op intermDim)] 0,
+        .getelementptr "down" true (.int .i8) (.reg "up") [(.i32, i32Op hiddenDim)] 0,
+        .call none (.int .i32) "linfer_hvx_moe_route_topk" [
+          (.ptr 0, .reg "act"), (.ptr 0, .reg "scratch"), (.ptr 0, .reg "router_w"),
+          (.int .i32, i32Op 1), (.int .i32, i32Op cfg.numExperts),
+          (.int .i32, i32Op cfg.topK), (.int .i32, i32Op 1)
+        ] .ccc
+      ] ++ steps.flatMap (emitMoeStep cfg hiddenDim intermDim)
+      term := .ret (some (.int .i32, i32Op 0))
+    }] }
+
+/-- Lower a validated ping-pong schedule to freestanding calls of the closed 8-kernel ABI.
+    One function, no `alloca`, no globals. Refused when the schedule is empty or a region
+    escapes the 8 MB VTCM or the signed-`i32` range. -/
+def lowerMoePingPongModule (target : TargetProfile) (cfg : MoePingPongConfig)
+    (steps : List MoeScheduleStep) (hiddenDim intermDim : Nat) : Option LLVMModule :=
+  let i32Max := 2147483647
+  if steps.isEmpty || hiddenDim == 0 || intermDim == 0 ||
+      cfg.vtcmTotalBytes > i32Max ||
+      cfg.slotA.endOff > cfg.vtcmTotalBytes || cfg.slotB.endOff > cfg.vtcmTotalBytes ||
+      cfg.actScratch.endOff > cfg.vtcmTotalBytes then
+    none
+  else
+    some {
+      dataLayout := target.llvmDataLayout
+      triple := target.llvmTriple
+      globals := []
+      externs := moeExterns
+      fns := [moePingPongFn cfg steps hiddenDim intermDim]
+    }
 
 end LeanInfer.Hexagon
