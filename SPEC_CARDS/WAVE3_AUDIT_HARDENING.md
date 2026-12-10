@@ -78,8 +78,23 @@ that did not start with `#` and missed `allowedHashTokens`.
 
 | Property | Where | Statement |
 |---|---|---|
-| **All whitespace after `attribute` / `@`** | `attributeNames` | After `attribute` and after `@`, every `Char.isWhitespace` (including `'\r'`) is skipped before `[`, so `attribute\r\n[init f]` and `@ \r\n[init]` are allowlist-checked. |
+| **All whitespace after `attribute`** | `attributeNames` | After `attribute`, every `Char.isWhitespace` (including `'\r'`) is skipped before `[`, so `attribute\r\n[init f]` is allowlist-checked. `@[` is matched as one token (see review `ff7ae95e`). |
 | **Uniform word split** | `wsWords` | Every `Char.isWhitespace` becomes `' '` before splitting. Import header, attribute items, Core layering, and the audit-root command checks all go through `wsWords`. |
 | **`#` always starts a token** | `tokenizeCleanLean` | `'#'` is not an identifier character. It ends any token in progress and starts a new token beginning with `'#'` (`trivial#eval` → `trivial`, `#eval`). `checkLeanHygiene`'s `#`-command allowlist reads these tokens, not a `wsWords`-only scan. |
 
-- **Negative controls (lint fails):** `attribute\r\n[init f] x`, `@ \r\n[init f]`, `trivial#eval IO.println "PWN"`, `trivial#reduce 1`.
+- **Negative controls (lint fails):** `attribute\r\n[init f] x`, `trivial#eval IO.println "PWN"`, `trivial#reduce 1`.
+
+### Review `ff7ae95e` (CHANGES): guillemets, one-line imports, `@[` token
+
+Lean 4.36 rejects `@ [init f]` (`unexpected token '@'`): `@[` is one token, so skipping whitespace
+between `@` and `[` is not needed and falsely flags as-patterns (`xs @ [a, b]`). `Char.isWhitespace`
+is `' '`, `'\t'`, `'\n'`, `'\r'` only (not VT/FF).
+
+| Property | Where | Statement |
+|---|---|---|
+| **Guillemets hide brackets and commas** | `attributeNames` | `body` and the top-level comma splitter track `inGuillemet` (`«` sets it, `»` clears it) and ignore `[`, `]`, `(`, `)`, `,` while it is set, so `@[simp «]», init evil]` still sees `init`. |
+| **`@[` is one token** | `attributeNames` | `@` opens an attribute only when the next character is `[`. |
+| **`attribute` word boundary** | `attributeNames` | `attribute` matches only when the preceding character (if any) is not an identifier character and the following one is not either, so `def my_attribute [Inhabited α]` is not an attribute. |
+| **Core layering uses the import header** | `checkCoreLayering` | Forbidden Core imports are read from `parseImports` (the whole token-level header), not the first `import` of each line, so `import LeanInfer.IR.BlockGraph import LeanInfer.Host.EngramIo` and `import\n  LeanInfer.Host.EngramIo` are both caught. |
+
+- **Negative controls (lint fails):** `@[simp «]», init evil]`, `import LeanInfer.IR.BlockGraph import LeanInfer.Host.EngramIo`, `import\n  LeanInfer.Host.EngramIo`, `attribute\r\n[init f] x`, `trivial#eval IO.println "PWN"`. `xs @ [a, b]` and `def my_attribute [Inhabited α]` raise no attribute error.

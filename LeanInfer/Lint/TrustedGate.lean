@@ -148,8 +148,9 @@ def headerEndKeywords : List String :=
    "scoped", "omit", "include", "unsafe", "run_cmd", "run_elab", "run_meta", "declare_syntax_cat",
    "add_decl_doc", "termination_by", "decreasing_by", "where", "in"]
 
-/-- Whitespace-separated words of `s`. Every `Char.isWhitespace` (space, tab, CR, LF, VT, FF, …)
-    is normalized to `' '` so a CR-only or mixed break cannot glue two tokens. -/
+/-- Whitespace-separated words of `s`. Lean 4's `Char.isWhitespace` is `' '`, `'\t'`, `'\n'`
+    and `'\r'` (not VT or FF). Each of those is normalized to `' '` so a CR-only or mixed
+    break cannot glue two tokens. -/
 def wsWords (s : String) : List String :=
   (String.ofList (s.toList.map fun c => if c.isWhitespace then ' ' else c)).splitOn " "
     |>.filter (!·.isEmpty)
@@ -180,46 +181,55 @@ def splitHeader (clean : String) : List String × List String :=
 def parseImports (clean : String) : List String := (splitHeader clean).1
 
 /-- Attribute names applied by `@[…]` and `attribute […]` in comment- and string-stripped source
-    (bracket-nesting aware; `local`/`scoped`/`-` prefixes removed). -/
+    (bracket-nesting aware; `local`/`scoped`/`-` prefixes removed). Lean 4.36 lexes `@[` as one
+    token, so `@` matches only when the next character is `[` (an as-pattern `xs @ [a, b]` is not
+    an attribute). `attribute` must start at an identifier boundary. Guillemets (`«` … `»`) hide
+    `[`, `]`, `(`, `)` and `,`, so `@[simp «]», init evil]` still sees `init`. -/
 def attributeNames (clean : String) : List String :=
   let cs := clean.toList
-  let rec body : Nat → List Char → Nat → List Char → List Char
-    | 0, _, _, acc => acc.reverse
-    | _ + 1, [], _, acc => acc.reverse
-    | fuel + 1, c :: rest, depth, acc =>
-      if c == ']' then (if depth == 0 then acc.reverse else body fuel rest (depth - 1) (c :: acc))
-      else if c == '[' then body fuel rest (depth + 1) (c :: acc)
-      else body fuel rest depth (c :: acc)
-  let rec scan : Nat → List Char → List (List Char) → List (List Char)
-    | 0, _, acc => acc
-    | _ + 1, [], acc => acc
-    | fuel + 1, c :: rest, acc =>
-      match c, rest with
-      | '@', _ =>
-        -- `@` then any whitespace then `[` (`@\r\n[init]`, `@ [init]`).
-        let r := rest.dropWhile (·.isWhitespace)
+  let rec body : Nat → List Char → Nat → Bool → List Char → List Char
+    | 0, _, _, _, acc => acc.reverse
+    | _ + 1, [], _, _, acc => acc.reverse
+    | fuel + 1, c :: rest, depth, inGuillemet, acc =>
+      if c == '«' then body fuel rest depth true (c :: acc)
+      else if c == '»' then body fuel rest depth false (c :: acc)
+      else if inGuillemet then body fuel rest depth true (c :: acc)
+      else if c == ']' then
+        if depth == 0 then acc.reverse else body fuel rest (depth - 1) false (c :: acc)
+      else if c == '[' then body fuel rest (depth + 1) false (c :: acc)
+      else body fuel rest depth false (c :: acc)
+  let rec scan : Nat → List Char → Bool → List (List Char) → List (List Char)
+    | 0, _, _, acc => acc
+    | _ + 1, [], _, acc => acc
+    | fuel + 1, c :: rest, prevIdent, acc =>
+      let prev' := isIdentChar c
+      if c == '@' && rest.head? == some '[' then
+        let r2 := rest.tail!
+        scan fuel r2 false (body (r2.length + 1) r2 0 false [] :: acc)
+      else if !prevIdent && c == 'a' && (String.ofList (c :: rest.take 8)) == "attribute" &&
+          match rest.drop 8 with
+          | [] => true
+          | d :: _ => !isIdentChar d then
+        let r := (rest.drop 8).dropWhile (·.isWhitespace)
         match r with
-        | '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
-        | _ => scan fuel rest acc
-      | _, _ =>
-        if c == 'a' && (String.ofList (c :: rest.take 8)) == "attribute" then
-          let r := (rest.drop 8).dropWhile (·.isWhitespace)
-          match r with
-          | '[' :: r2 => scan fuel r2 (body (r2.length + 1) r2 0 [] :: acc)
-          | _ => scan fuel rest acc
-        else scan fuel rest acc
-  let bodies := scan (cs.length + 1) cs []
+        | '[' :: r2 => scan fuel r2 false (body (r2.length + 1) r2 0 false [] :: acc)
+        | _ => scan fuel rest prev' acc
+      else scan fuel rest prev' acc
+  let bodies := scan (cs.length + 1) cs false []
   bodies.flatMap fun b =>
-    -- split on top-level commas
-    let items := (b.foldl (fun (st : Nat × List (List Char)) ch =>
-        let (d, parts) := st
+    -- split on top-level commas, ignoring `,` `(` `)` `[` `]` inside `«»`
+    let items := (b.foldl (fun (st : Nat × Bool × List (List Char)) ch =>
+        let (d, inGuillemet, parts) := st
         match parts with
-        | [] => (d, [])
+        | [] => (d, inGuillemet, [])
         | cur :: done =>
-          if ch == ',' && d == 0 then (d, [] :: cur :: done)
-          else if ch == '(' || ch == '[' then (d + 1, (ch :: cur) :: done)
-          else if ch == ')' || ch == ']' then (d - 1, (ch :: cur) :: done)
-          else (d, (ch :: cur) :: done)) (0, [[]])).2.map (fun p => String.ofList p.reverse)
+          if ch == '«' then (d, true, (ch :: cur) :: done)
+          else if ch == '»' then (d, false, (ch :: cur) :: done)
+          else if inGuillemet then (d, true, (ch :: cur) :: done)
+          else if ch == ',' && d == 0 then (d, false, [] :: cur :: done)
+          else if ch == '(' || ch == '[' then (d + 1, false, (ch :: cur) :: done)
+          else if ch == ')' || ch == ']' then (d - 1, false, (ch :: cur) :: done)
+          else (d, false, (ch :: cur) :: done)) (0, false, [[]])).2.2.map (fun p => String.ofList p.reverse)
     items.filterMap fun item =>
       let ws := (wsWords item).dropWhile (fun w => w == "local" || w == "scoped" || w == "-")
       match ws with
@@ -423,7 +433,8 @@ def importClosure (graph : List (String × List String)) (roots : List String) :
       else go fuel (((graph.lookup m).getD []) ++ rest) (m :: seen)
   go (graph.foldl (fun n (_, is) => n + is.length + 1) (roots.length + 1)) roots []
 
-/-- Whitespace-normalized Core `LeanInfer/` import layering check. -/
+/-- Core `LeanInfer/` import layering check. Uses the token-level header (`parseImports`), so a
+    second `import` on the same line and a module name broken onto the next line are both seen. -/
 def checkCoreLayering (relPath content : String) : List String :=
   let isCore :=
     relPath == "LeanInfer.lean" ||
@@ -440,23 +451,18 @@ def checkCoreLayering (relPath content : String) : List String :=
     []
   else
     let clean := stripLeanCommentsAndStrings content
-    clean.splitOn "\n" |>.filterMap fun raw =>
-      let words := wsWords raw
-      let words' := words.dropWhile (fun w => w == "public" || w == "private" || w == "meta")
-      match words' with
-      | "import" :: modName :: _ =>
-        if modName == "Lean" || modName.startsWith "Lean." ||
-           modName.startsWith "LeanInfer.Proofs" || modName == "LeanInferProofs" ||
-           modName.startsWith "LeanInfer.Hexagon" || modName == "LeanInferHexagon" ||
-           modName.startsWith "LeanInfer.Cpu" || modName == "LeanInferCpu" ||
-           modName.startsWith "LeanInfer.Metal" || modName == "LeanInferMetal" ||
-           modName.startsWith "LeanInfer.Cuda" || modName == "LeanInferCuda" ||
-           modName.startsWith "LeanInfer.Host" || modName == "LeanInferHost" ||
-           modName.startsWith "LeanSys" then
-          some s!"{relPath}: Core layering violation (`import {modName}`)"
-        else
-          none
-      | _ => none
+    (parseImports clean).filterMap fun modName =>
+      if modName == "Lean" || modName.startsWith "Lean." ||
+         modName.startsWith "LeanInfer.Proofs" || modName == "LeanInferProofs" ||
+         modName.startsWith "LeanInfer.Hexagon" || modName == "LeanInferHexagon" ||
+         modName.startsWith "LeanInfer.Cpu" || modName == "LeanInferCpu" ||
+         modName.startsWith "LeanInfer.Metal" || modName == "LeanInferMetal" ||
+         modName.startsWith "LeanInfer.Cuda" || modName == "LeanInferCuda" ||
+         modName.startsWith "LeanInfer.Host" || modName == "LeanInferHost" ||
+         modName.startsWith "LeanSys" then
+        some s!"{relPath}: Core layering violation (`import {modName}`)"
+      else
+        none
 
 private def isNativeTcbArtifact (relPath : String) : Bool :=
   relPath.startsWith "c/" ||
