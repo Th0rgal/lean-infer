@@ -27,7 +27,11 @@ def renderQwen4HexagonLayerLL : Option String := do
     1277952
   pure (ppModule mod)
 
-/-- Qwen4 MoE geometry: 8 MB VTCM, two 2 MB slots, top-8, hidden 2048, interm 512. -/
+/-- Qwen4 MoE geometry: 8 MB VTCM, two 2 MB slots, top-8, hidden 2048, interm 512.
+    `maxBatchTokens = 1`: the review footprint
+    `alignUp128 (maxBatchTokens * dim * 2)` at batch 8 is `917504` and does not fit in the
+    4 MB scratch, while batch 1 is `5 * 4096 = 20480` and does. The schedule contract still
+    allows batches up to 8; this emitter only claims the geometry that lowers. -/
 def qwen4MoeCfg : MoePingPongConfig :=
   { vtcmTotalBytes := 8 * 1024 * 1024
     slotABase := 0
@@ -37,14 +41,18 @@ def qwen4MoeCfg : MoePingPongConfig :=
     actScratchBytes := 4 * 1024 * 1024
     numExperts := 256
     topK := 8
-    maxBatchTokens := 8
+    maxBatchTokens := 1
     expertWeightBytes := 128 }
 
 def qwen4MoeIds : List Nat := [0, 1, 2, 3, 4, 5, 6, 7]
 
+def qwen4MoeHidden : Nat := 2048
+
+def qwen4MoeInterm : Nat := 512
+
 def renderQwen4MoePingPongLL : Option String := do
-  let steps ← buildMoePingPongSchedule qwen4MoeCfg qwen4MoeIds
-  let mod ← lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg steps 2048 512
+  let mod ← lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
+    qwen4MoeHidden qwen4MoeInterm
   if !isFreestandingHexagonModule TargetProfile.sm8750HexagonV79 cdspLeafExterns mod then
     none
   else

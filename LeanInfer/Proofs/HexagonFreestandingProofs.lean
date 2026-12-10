@@ -165,9 +165,7 @@ private theorem moeExtern_nodup : (moeExterns.map (·.name)).Nodup := by
   decide
 
 private def moeAbi : List (String × LLVMType × List LLVMType) :=
-  [ ("linfer_hvx_moe_route_topk", .int .i32,
-      [.ptr 0, .ptr 0, .ptr 0, .int .i32, .int .i32, .int .i32, .int .i32])
-  , ("linfer_vtcm_dma_transfer", .void,
+  [ ("linfer_vtcm_dma_transfer", .void,
       [.ptr 0, .ptr 0, .int .i32, .int .i32, .int .i32, .int .i32, .int .i32])
   , ("linfer_hvx_rmsnorm_fwht", .void,
       [.ptr 0, .ptr 0, .ptr 0, .ptr 0, .int .i32, .int .i32, .int .i32, .int .i32])
@@ -183,8 +181,7 @@ private theorem moeAbi_in_externs (name : String) (ret : LLVMType) (params : Lis
     ∃ ext ∈ moeExterns, ext.name = name ∧ ext.retTy = ret ∧ ext.paramTys = params := by
   simp only [moeAbi, List.mem_cons, List.not_mem_nil, or_false, Prod.mk.injEq] at h
   rcases h with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ |
-      ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
-  · exact ⟨cdspLeafExterns[2]!, by simp [moeExterns], rfl, rfl, rfl⟩
+      ⟨rfl, rfl, rfl⟩
   · exact ⟨cdspLeafExterns[7]!, by simp [moeExterns], rfl, rfl, rfl⟩
   · exact ⟨cdspLeafExterns[0]!, by simp [moeExterns], rfl, rfl, rfl⟩
   · exact ⟨cdspLeafExterns[1]!, by simp [moeExterns], rfl, rfl, rfl⟩
@@ -200,61 +197,63 @@ private theorem moe_call_allowed (m : LLVMModule) (hExt : m.externs = moeExterns
   simpa [hExt] using hIn
 
 theorem lowerMoePingPongModule_sound
-    (target : TargetProfile) (cfg : MoePingPongConfig) (steps : List MoeScheduleStep)
+    (target : TargetProfile) (cfg : MoePingPongConfig) (expertIds : List Nat)
     (hidden interm : Nat) (m : LLVMModule)
-    (h : lowerMoePingPongModule target cfg steps hidden interm = some m) :
+    (h : lowerMoePingPongModule target cfg expertIds hidden interm = some m) :
     FreestandingCDSPModuleSound target cdspLeafExterns m := by
   unfold lowerMoePingPongModule at h
   dsimp only at h
   split at h
   · cases h
-  · injection h with hm
-    subst hm
-    refine ⟨rfl, rfl, rfl, moeExtern_nodup, ?_, ?_⟩
-    · intro ext hmem
-      exact moeExtern_allowed ext hmem
-    · intro fn hFn blk hBlk ins hIns
-      have hFn' : fn = moePingPongFn cfg steps hidden interm := by
-        simpa [List.mem_singleton] using hFn
-      subst hFn'
-      have hBlk' : blk ∈ (moePingPongFn cfg steps hidden interm).blocks := hBlk
-      simp only [moePingPongFn, List.mem_singleton] at hBlk'
-      subst hBlk'
-      simp only [List.mem_append, List.mem_flatMap] at hIns
-      rcases hIns with hHdr | ⟨step, _, hStep⟩
-      · simp only [List.mem_cons, List.not_mem_nil, or_false] at hHdr
-        rcases hHdr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-        · trivial
-        · trivial
-        · trivial
-        · trivial
-        · trivial
-        · trivial
-        · trivial
-        · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-      · rw [emitMoeStep, List.mem_append] at hStep
-        rcases hStep with hDma | hCompute
-        · cases hc : step.compute? <;> cases hp : step.prefetch?
-          · simp [emitMoeDma, hc, hp] at hDma
-          · simp [emitMoeDma, hc, hp, List.mem_singleton] at hDma
-            subst hDma
-            exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-          · simp [emitMoeDma, hc, hp, List.mem_singleton] at hDma
-            subst hDma
-            exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-          · simp [emitMoeDma, hc, hp, List.mem_singleton] at hDma
-            subst hDma
-            exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-        · cases hcomp : step.compute?
-          · simp [emitMoeCompute, hcomp] at hCompute
-          · simp [emitMoeCompute, hcomp, List.mem_cons, List.not_mem_nil, or_false] at hCompute
-            rcases hCompute with rfl | rfl | rfl | rfl | rfl | rfl
-            · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-            · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-            · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-            · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-            · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
-            · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+  · rename_i steps hSched
+    split at h
+    · cases h
+    · injection h with hm
+      subst hm
+      refine ⟨rfl, rfl, rfl, moeExtern_nodup, ?_, ?_⟩
+      · intro ext hmem
+        exact moeExtern_allowed ext hmem
+      · intro fn hFn blk hBlk ins hIns
+        have hFn' : fn = moePingPongFn cfg steps hidden interm := by
+          simpa [List.mem_singleton] using hFn
+        subst hFn'
+        have hBlk' : blk ∈ (moePingPongFn cfg steps hidden interm).blocks := hBlk
+        simp only [moePingPongFn, List.mem_singleton] at hBlk'
+        subst hBlk'
+        simp only [List.mem_append, List.mem_flatMap] at hIns
+        rcases hIns with hHdr | ⟨step, _, hStep⟩
+        · simp only [List.mem_cons, List.not_mem_nil, or_false] at hHdr
+          rcases hHdr with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+          · trivial
+          · trivial
+          · trivial
+          · trivial
+          · trivial
+          · trivial
+          · trivial
+        · rw [emitMoeStep, List.mem_append] at hStep
+          rcases hStep with hDma | hCompute
+          · cases hc : step.compute? <;> cases hp : step.prefetch?
+            · simp [emitMoeDma, hc, hp] at hDma
+            · simp [emitMoeDma, hc, hp] at hDma
+              subst hDma
+              exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+            · simp [emitMoeDma, hc, hp] at hDma
+              subst hDma
+              exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+            · simp [emitMoeDma, hc, hp] at hDma
+              subst hDma
+              exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+          · cases hcomp : step.compute?
+            · simp [emitMoeCompute, hcomp] at hCompute
+            · simp [emitMoeCompute, hcomp, List.mem_cons, List.not_mem_nil, or_false] at hCompute
+              rcases hCompute with rfl | rfl | rfl | rfl | rfl | rfl
+              · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+              · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+              · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+              · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+              · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
+              · exact moe_call_allowed _ rfl _ _ _ (by simp [moeAbi])
 
 /-- Kernel-checked non-vacuity witness: canonical Qwen4 Hexagon VTCM arena lowers cleanly
     to a freestanding `hexagon-unknown-none-elf` `LLVMModule` satisfying `FreestandingCDSPModuleSound`. -/
@@ -275,5 +274,58 @@ theorem qwen4HexagonLower_nonvacuous :
       decide
     | some m =>
       exact ⟨arena, m, rfl, hLow, lowerFusedLayerModule_sound _ _ _ _ _ _ _ _ hLow⟩
+
+/-- `qwen4MoeCfg` (batch 1, hidden 2048, interm 512, distinct top-8) lowers. -/
+theorem qwen4MoeLower_nonvacuous :
+    ∃ m, lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
+        qwen4MoeHidden qwen4MoeInterm = some m ∧
+      FreestandingCDSPModuleSound TargetProfile.sm8750HexagonV79 cdspLeafExterns m := by
+  cases hLow : lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
+      qwen4MoeHidden qwen4MoeInterm with
+  | none =>
+    exfalso
+    revert hLow
+    decide
+  | some m =>
+    exact ⟨m, rfl, lowerMoePingPongModule_sound _ _ _ _ _ _ hLow⟩
+
+/-- Slot B starts inside slot A. Same geometry as `VtcmMoeProofs.overlappingSlotsMutant`,
+    on the emitter's batch-1 config. -/
+def lowerOverlappingSlotsMutant : MoePingPongConfig :=
+  { qwen4MoeCfg with slotBBase := 1024 * 1024 }
+
+/-- Overlapping slots never produce a module: the scheduler rejects `cfg`. -/
+theorem overlappingSlots_lower_none :
+    lowerMoePingPongModule TargetProfile.sm8750HexagonV79 lowerOverlappingSlotsMutant qwen4MoeIds
+      qwen4MoeHidden qwen4MoeInterm = none := by
+  decide
+
+/-- Packed expert weights do not fit in one 2 MB slot. -/
+def lowerOverweightExpertMutant : MoePingPongConfig :=
+  { qwen4MoeCfg with expertWeightBytes := 2 * 1024 * 1024 + 128 }
+
+/-- An expert heavier than one slot never produces a module. -/
+theorem overweightExpert_lower_none :
+    lowerMoePingPongModule TargetProfile.sm8750HexagonV79 lowerOverweightExpertMutant qwen4MoeIds
+      qwen4MoeHidden qwen4MoeInterm = none := by
+  decide
+
+/-- A repeated expert id never produces a module. -/
+theorem duplicateExpertIds_lower_none :
+    lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg
+      [0, 0, 2, 3, 4, 5, 6, 7] qwen4MoeHidden qwen4MoeInterm = none := by
+  decide
+
+/-- Scratch smaller than the five BF16 buffers never produces a module.
+    8 KiB is 128 B aligned and still inside VTCM, so `cfg.valid` holds. The five BF16
+    buffers are `4096 + 4096 + 1024 + 1024 + 4096 = 14336` bytes, and `14336 > 8192` is
+    what the footprint check refuses. -/
+def tightScratchMutant : MoePingPongConfig :=
+  { qwen4MoeCfg with actScratchBytes := 8 * 1024 }
+
+theorem tightScratch_lower_none :
+    lowerMoePingPongModule TargetProfile.sm8750HexagonV79 tightScratchMutant qwen4MoeIds
+      qwen4MoeHidden qwen4MoeInterm = none := by
+  decide
 
 end LeanInfer.Proofs

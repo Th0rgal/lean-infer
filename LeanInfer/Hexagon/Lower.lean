@@ -206,8 +206,10 @@ def lowerFusedLayerModule
         fns        := [fn]
       }
 
+/-- Closed ABI of the pre-routed ping-pong kernel. `linfer_hvx_moe_route_topk` is not among
+    them: expert ids arrive as a static schedule, and a discarded router return code would
+    not be that schedule. -/
 def moeExterns : List LLVMExtern := [
-  cdspLeafExterns[2]!,
   cdspLeafExterns[7]!,
   cdspLeafExterns[0]!,
   cdspLeafExterns[1]!,
@@ -215,21 +217,42 @@ def moeExterns : List LLVMExtern := [
   cdspLeafExterns[4]!
 ]
 
+/-- Round `n` up to the next multiple of 128 (HVX / VTCM alignment). -/
+def alignUp128 (n : Nat) : Nat :=
+  ((n + 127) / 128) * 128
+
+/-- BF16 byte footprints, scaled by `cfg.maxBatchTokens` and rounded up to 128 B.
+    `elemBytes = 2`. -/
+def moeActFootprint (cfg : MoePingPongConfig) (hiddenDim intermDim : Nat) : Nat × Nat × Nat × Nat × Nat :=
+  let elemBytes : Nat := 2
+  let actBytes := alignUp128 (cfg.maxBatchTokens * hiddenDim * elemBytes)
+  let scratchBytes := alignUp128 (cfg.maxBatchTokens * max hiddenDim intermDim * elemBytes)
+  let gateBytes := alignUp128 (cfg.maxBatchTokens * intermDim * elemBytes)
+  let upBytes := alignUp128 (cfg.maxBatchTokens * intermDim * elemBytes)
+  let downBytes := alignUp128 (cfg.maxBatchTokens * hiddenDim * elemBytes)
+  (actBytes, scratchBytes, gateBytes, upBytes, downBytes)
+
 def moeSlotReg (cfg : MoePingPongConfig) (slot : MoeRegion) : String :=
   if slot == cfg.slotA then "slot_a" else "slot_b"
 
+/-- DDR bank of expert `e` starts at `e * expertWeightBytes` and is `expertWeightBytes` long.
+    `linfer_vtcm_dma_transfer` must finish `wait_channel` before returning: the following
+    `emitMoeCompute` reads `computeSlot` and that wait is what makes the slot ready.
+    Epilogue (`some _, none`) is wait-only: `byte_len = 0`, `submit_channel = -1`. -/
 def emitMoeDma (cfg : MoePingPongConfig) (step : MoeScheduleStep) : List LLVMInstr :=
   match step.compute?, step.prefetch? with
-  | none, some _ =>
+  | none, some expert0 =>
     [.call none .void "linfer_vtcm_dma_transfer" [
       (.ptr 0, .reg (moeSlotReg cfg step.prefetchSlot)), (.ptr 0, .reg "bank_base"),
-      (.int .i32, i32Op 0), (.int .i32, i32Op step.prefetchSlot.len),
+      (.int .i32, i32Op (expert0 * cfg.expertWeightBytes)),
+      (.int .i32, i32Op cfg.expertWeightBytes),
       (.int .i32, i32Op 0), (.int .i32, i32Op step.submitChannel), (.int .i32, i32NegOne)
     ] .ccc]
-  | some _, some _ =>
+  | some _, some expertNext =>
     [.call none .void "linfer_vtcm_dma_transfer" [
       (.ptr 0, .reg (moeSlotReg cfg step.prefetchSlot)), (.ptr 0, .reg "bank_base"),
-      (.int .i32, i32Op step.prefetchSlot.base), (.int .i32, i32Op step.prefetchSlot.len),
+      (.int .i32, i32Op (expertNext * cfg.expertWeightBytes)),
+      (.int .i32, i32Op cfg.expertWeightBytes),
       (.int .i32, i32Op 0), (.int .i32, i32Op step.submitChannel),
       (.int .i32, i32Op step.waitChannel)
     ] .ccc]
@@ -281,15 +304,19 @@ def emitMoeStep (cfg : MoePingPongConfig) (hiddenDim intermDim : Nat) (step : Mo
   emitMoeDma cfg step ++
     emitMoeCompute hiddenDim intermDim (moeSlotReg cfg step.computeSlot) step.compute?
 
+/-- Pre-routed ping-pong body. Expert ids are the schedule; this function does not call
+    `linfer_hvx_moe_route_topk` and does not take a router-weight pointer.
+    Scratch GEPs are byte offsets (`i8`), 128 B aligned, scaled by `cfg.maxBatchTokens`:
+    `act`, then `scratch`, `gate`, `up`, `down`. -/
 def moePingPongFn (cfg : MoePingPongConfig) (steps : List MoeScheduleStep)
     (hiddenDim intermDim : Nat) : LLVMFn :=
+  let (actBytes, scratchBytes, gateBytes, upBytes, _) := moeActFootprint cfg hiddenDim intermDim
   { name := "linfer_cdsp_moe_pingpong"
     retTy := .int .i32
     params := [
       { name := "vtcm_base", ty := .ptr 0 },
       { name := "bank_base", ty := .ptr 0 },
-      { name := "norm_w", ty := .ptr 0 },
-      { name := "router_w", ty := .ptr 0 }
+      { name := "norm_w", ty := .ptr 0 }
     ]
     blocks := [{
       label := "entry"
@@ -297,37 +324,40 @@ def moePingPongFn (cfg : MoePingPongConfig) (steps : List MoeScheduleStep)
         .getelementptr "slot_a" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.slotABase)] 0,
         .getelementptr "slot_b" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.slotBBase)] 0,
         .getelementptr "act" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.actScratchBase)] 0,
-        .getelementptr "scratch" true (.int .i8) (.reg "act") [(.i32, i32Op hiddenDim)] 0,
-        .getelementptr "gate" true (.int .i8) (.reg "scratch") [(.i32, i32Op intermDim)] 0,
-        .getelementptr "up" true (.int .i8) (.reg "gate") [(.i32, i32Op intermDim)] 0,
-        .getelementptr "down" true (.int .i8) (.reg "up") [(.i32, i32Op hiddenDim)] 0,
-        .call none (.int .i32) "linfer_hvx_moe_route_topk" [
-          (.ptr 0, .reg "act"), (.ptr 0, .reg "scratch"), (.ptr 0, .reg "router_w"),
-          (.int .i32, i32Op 1), (.int .i32, i32Op cfg.numExperts),
-          (.int .i32, i32Op cfg.topK), (.int .i32, i32Op 1)
-        ] .ccc
+        .getelementptr "scratch" true (.int .i8) (.reg "act") [(.i32, i32Op actBytes)] 0,
+        .getelementptr "gate" true (.int .i8) (.reg "scratch") [(.i32, i32Op scratchBytes)] 0,
+        .getelementptr "up" true (.int .i8) (.reg "gate") [(.i32, i32Op gateBytes)] 0,
+        .getelementptr "down" true (.int .i8) (.reg "up") [(.i32, i32Op upBytes)] 0
       ] ++ steps.flatMap (emitMoeStep cfg hiddenDim intermDim)
       term := .ret (some (.int .i32, i32Op 0))
     }] }
 
-/-- Lower a validated ping-pong schedule to freestanding calls of the closed 8-kernel ABI.
-    One function, no `alloca`, no globals. Refused when the schedule is empty or a region
-    escapes the 8 MB VTCM or the signed-`i32` range. -/
+/-- Lower a validated ping-pong schedule to freestanding calls of the closed CDSP ABI.
+    Builds the schedule itself, so an unvalidated `cfg` or an unvalidated id list cannot be
+    lowered. Refuses empty schedules, non-positive dims, signed-`i32` overflow of a dim or of
+    `numExperts * expertWeightBytes` (the DDR bank offset), and a BF16 scratch footprint that
+    does not fit in `cfg.actScratchBytes`. One function, no `alloca`, no globals. -/
 def lowerMoePingPongModule (target : TargetProfile) (cfg : MoePingPongConfig)
-    (steps : List MoeScheduleStep) (hiddenDim intermDim : Nat) : Option LLVMModule :=
-  let i32Max := 2147483647
-  if steps.isEmpty || hiddenDim == 0 || intermDim == 0 ||
-      cfg.vtcmTotalBytes > i32Max ||
-      cfg.slotA.endOff > cfg.vtcmTotalBytes || cfg.slotB.endOff > cfg.vtcmTotalBytes ||
-      cfg.actScratch.endOff > cfg.vtcmTotalBytes then
-    none
-  else
-    some {
-      dataLayout := target.llvmDataLayout
-      triple := target.llvmTriple
-      globals := []
-      externs := moeExterns
-      fns := [moePingPongFn cfg steps hiddenDim intermDim]
-    }
+    (expertIds : List Nat) (hiddenDim intermDim : Nat) : Option LLVMModule :=
+  match buildMoePingPongSchedule cfg expertIds with
+  | none => none
+  | some steps =>
+    let i32Max := 2147483647
+    let (actBytes, scratchBytes, gateBytes, upBytes, downBytes) :=
+      moeActFootprint cfg hiddenDim intermDim
+    let scratchSum := actBytes + scratchBytes + gateBytes + upBytes + downBytes
+    if steps.isEmpty || !decide cfg.valid || hiddenDim == 0 || intermDim == 0 ||
+        hiddenDim > i32Max || intermDim > i32Max ||
+        cfg.numExperts * cfg.expertWeightBytes > i32Max ||
+        scratchSum > cfg.actScratchBytes then
+      none
+    else
+      some {
+        dataLayout := target.llvmDataLayout
+        triple := target.llvmTriple
+        globals := []
+        externs := moeExterns
+        fns := [moePingPongFn cfg steps hiddenDim intermDim]
+      }
 
 end LeanInfer.Hexagon

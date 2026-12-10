@@ -174,14 +174,21 @@ def epilogue (cfg : MoePingPongConfig) (k expertK : Nat) : MoeScheduleStep :=
 
 end MoeScheduleStep
 
+/-- `true` iff no expert id is repeated. A duplicate would DMA one expert over another
+    while the schedule still claims each listed id is computed once. -/
+def expertIdsDistinct (expertIds : List Nat) : Bool :=
+  expertIds.eraseDups.length == expertIds.length
+
 /-- Build the ping-pong schedule for `expertIds`.
-    Returns `none` unless `cfg` is valid, `expertIds` has length `topK`, and every id is `< numExperts`.
+    Returns `none` unless `cfg` is valid, `expertIds` has length `topK`, every id is `< numExperts`,
+    and the ids are pairwise distinct (`expertIdsDistinct`).
     The result is prologue DMA of expert 0, then steady DMA(`k+1`)+compute(`k`) for `k < topK - 1`,
     then epilogue compute(`topK - 1`) with no DMA past the last expert. -/
 def buildMoePingPongSchedule (cfg : MoePingPongConfig) (expertIds : List Nat) :
     Option (List MoeScheduleStep) :=
   if decide cfg.valid && expertIds.length == cfg.topK &&
-      expertIds.all (fun e => decide (e < cfg.numExperts)) then
+      expertIds.all (fun e => decide (e < cfg.numExperts)) &&
+      expertIdsDistinct expertIds then
     match expertIds with
     | [] => none
     | e0 :: _ =>

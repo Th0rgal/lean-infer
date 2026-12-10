@@ -135,7 +135,7 @@ private theorem schedule_shape (cfg : MoePingPongConfig) (ids : List Nat)
     | cons e0 rest =>
       simp only [List.length_cons] at hok
       cases h
-      exact ⟨hok.1.1, by simp, e0, rest, rfl, rfl⟩
+      exact ⟨hok.1.1.1, by simp, e0, rest, rfl, rfl⟩
   · cases h
 
 /-- Every overlapped step computes from one slot and prefetches into the other. -/
@@ -251,6 +251,11 @@ def batchNineMutant : MoePingPongConfig :=
   { qwen4MoeCfg with maxBatchTokens := 9 }
 
 theorem batchNineMutant_refuted : ¬batchNineMutant.valid := by
+  decide
+
+/-- The same expert twice is not a schedule, even when `cfg` is valid and the length is `topK`. -/
+theorem duplicateExpertIds_refuted :
+    buildMoePingPongSchedule qwen4MoeCfg [0, 0, 2, 3, 4, 5, 6, 7] = none := by
   decide
 
 end LeanInfer.Proofs
