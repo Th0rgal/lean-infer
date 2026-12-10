@@ -9,6 +9,11 @@ Reads `HQ_PAGE` Engram rows with one 4 KB `O_DIRECT` `pread` per row, using the 
 `LeanInfer.Planner.planEngramPageRead` (proved sound in `planEngramPageRead_sound`). No page cache
 is filled, and a row is returned only when the whole page was read. Batches are prefetched on
 worker threads with `LeanSys.Par.parMapWave`, either blocking or as a background `Task`.
+
+Usage rules (not enforced by types): build shards only with `EngramShard.openPath`, read only
+through `readRow` / `prefetch` / `prefetchAsync`, and call `close` only after every
+`prefetchAsync` task on the shard has been awaited (the descriptor number could otherwise be
+reused). The C shim still bounds every read (alignment, size, EOF) independently.
 -/
 
 namespace LeanInfer.Host

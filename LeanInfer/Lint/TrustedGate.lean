@@ -119,7 +119,9 @@ def tokenizeCleanLean (clean : String) : List String :=
       else (inQuote, c :: out)) (false, [])).2.reverse
   loop unquoted [] []
 
-/-- The single module allowed to declare `@[extern]` FFI bindings. -/
+/-- The single module allowed to declare `@[extern]` FFI bindings. It must be line- and
+    FNV-locked in `TRUSTED.md` (the structural checks of `checkFfiBindings` read raw source and are
+    not a complete parser, so the lock is what pins the exact binding text). -/
 def ffiBindingModule : String := "LeanInfer/Host/OdirectFfi.lean"
 
 /-- The trusted C file that must define exactly the symbols bound by `ffiBindingModule`. -/
@@ -339,6 +341,8 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       errors := errors ++ checkCoreLayering rel txt
 
   -- 3b. The only FFI bindings are those of `ffiBindingModule`, matching the shim's exports exactly
+  if !(manifest.any (·.relPath == ffiBindingModule)) then
+    errors := errors ++ [s!"{ffiBindingModule}: FFI binding module must be locked in TRUSTED.md"]
   if (← (repoRoot / ffiBindingModule).pathExists) && (← (repoRoot / ffiShimFile).pathExists) then
     errors := errors ++ checkFfiBindings (← IO.FS.readFile (repoRoot / ffiBindingModule))
       (← IO.FS.readFile (repoRoot / ffiShimFile))

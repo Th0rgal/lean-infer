@@ -48,13 +48,9 @@ def check (name : String) (ok : Bool) : IO Bool := do
   IO.println s!"  [{if ok then "ok" else "FAIL"}] {name}"
   return ok
 
-def run (dir : System.FilePath) : IO Bool := do
-  let path := dir / "engram_test.bin"
-  let shortPath := dir / "engram_short.bin"
-  IO.FS.writeBinFile path shardImage
-  IO.FS.writeBinFile shortPath (shardImage.extract 0 (2 * 4096))
+/-- Checks on an open shard (rows, prefetch, raw-read rejections). -/
+def shardChecks (sh : EngramShard) : IO (Array Bool) := do
   let mut results : Array Bool := #[]
-  let sh ← EngramShard.openPath testHook path.toString
   results := results.push (← check s!"open O_DIRECT shard ({sh.fileBytes} B)" (sh.fileBytes == pageCount * 4096))
   let mut allRows := true
   for r in [0:testHook.numRows] do
@@ -81,14 +77,29 @@ def run (dir : System.FilePath) : IO Bool := do
   results := results.push (← check "read straddling EOF rejected" (← fails (odirectPread sh.fd ((pageCount - 1) * 4096).toUInt64 8192)))
   results := results.push (← check "row out of range rejected" (← fails (sh.readRow 0 testHook.numRows)))
   results := results.push (← check "head out of range rejected" (← fails (sh.readRow testHook.numHashHeads 0)))
-  sh.close
+  return results
+
+/-- All checks; the shard descriptor is closed even when a check throws. -/
+def runOn (dir path shortPath : System.FilePath) : IO Bool := do
+  let sh ← EngramShard.openPath testHook path.toString
+  let mut results ← try shardChecks sh finally sh.close
   results := results.push (← check "short shard rejected at open" (← fails (EngramShard.openPath testHook shortPath.toString)))
   results := results.push (← check "missing file rejected" (← fails (EngramShard.openPath testHook (dir / "missing.bin").toString)))
-  IO.FS.removeFile path
-  IO.FS.removeFile shortPath
   let passed := results.filter id |>.size
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"
   return passed == results.size
+
+/-- Write the synthetic shards to `dir`, run every check, and always remove the files. -/
+def run (dir : System.FilePath) : IO Bool := do
+  let path := dir / "engram_test.bin"
+  let shortPath := dir / "engram_short.bin"
+  IO.FS.writeBinFile path shardImage
+  IO.FS.writeBinFile shortPath (shardImage.extract 0 (2 * 4096))
+  try
+    runOn dir path shortPath
+  finally
+    IO.FS.removeFile path
+    IO.FS.removeFile shortPath
 
 end LeanInfer.Host.Test
 

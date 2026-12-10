@@ -9,6 +9,7 @@
 #ifndef __APPLE__
 #define _GNU_SOURCE
 #endif
+#define _FILE_OFFSET_BITS 64
 #include <lean/lean.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +30,8 @@ static lean_obj_res linfer_err(const char *what, int e) {
 
 /* Open `path` read-only with O_DIRECT (no page-cache fill). Fails closed where O_DIRECT is absent. */
 LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path) {
+    if (strlen(lean_string_cstr(path)) + 1 != lean_string_size(path))
+        return linfer_err("path contains a NUL byte", EINVAL);
 #ifdef O_DIRECT
     int fd = open(lean_string_cstr(path), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (fd < 0) return linfer_err("open(O_DIRECT) failed", errno);
