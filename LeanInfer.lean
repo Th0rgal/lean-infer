@@ -10,4 +10,5 @@ import LeanInfer.Contracts.LinferManifest
 import LeanInfer.Contracts.Doorbell
 import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Contracts.DeltaNet
+import LeanInfer.Contracts.QsaFlash
 import LeanInfer.Lint.TrustedGate

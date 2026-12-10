@@ -1,6 +1,6 @@
 # lean-infer roadmap
 
-Status against `origin/main` at `13432a5` (Wave 3 part 5, PR #8). Waves 1–2 are done. Wave 3 parts 1–5 are merged. Wave 4 part 1 (VTCM-pinned Gated DeltaNet) is in review on `feat/w4-deltanet`. The on-device remainder and Waves 4–6 stay blocked on weights, the Hexagon simulator, and Razr hardware.
+Status against `origin/main` at `c49888d` (Wave 4 part 1, PR #9). Waves 1–2 are done. Wave 3 parts 1–5 are merged. Wave 4 part 1 (VTCM-pinned Gated DeltaNet) is merged. Wave 4 part 2 (block-4 QSA FlashAttention) is in review on `feat/w4-qsa-flash`. The on-device remainder stays blocked on weights, the Hexagon simulator, and Razr hardware.
 
 ## Wave 1 — Done
 
@@ -28,11 +28,12 @@ PR #2, `9d32eb4`.
 
 **Remaining:** on-device folded Razr gate (0 MB page-cache growth, 0 `lmkd`/`adsp_ssr`, `>= 22 tok/s` raw decode). On-device/sim gates blocked on Motorola Razr 60 Ultra (`SM8750`), Hexagon SDK (`hexagon-sim`), and Qwen4 weights.
 
-## Wave 4 — Part 1 in review
+## Wave 4 — Part 2 in review
 
-- **Part 1 in review** (`feat/w4-deltanet`): VTCM-pinned 1 MB HMX chunked WY Gated DeltaNet (30L), causal MTP tree chunk plan, kernel proofs, CPU recurrent-vs-WY differential, freestanding Hexagon lowering.
+- **Part 1 merged** (PR #9, `c49888d`): VTCM-pinned 1 MB HMX chunked WY Gated DeltaNet (30L), causal MTP tree chunk plan, kernel proofs, CPU recurrent-vs-WY differential, freestanding Hexagon lowering.
+- **Part 2 in review** (`feat/w4-qsa-flash`): VTCM block-4 top-512 causal QSA FlashAttention (10L), RoPE-64 / QK-Norm / sigmoid gate, causal MTP tree mask, kernel proofs, CPU dense-vs-online-softmax differential, freestanding Hexagon lowering.
 
-**Remaining:** VTCM block-4 QSA FlashAttention (10L) and the on-device `>= 350 tok/s` `pp512` prefill gate. Blocked on Razr, the Hexagon simulator, and Qwen4 weights. Wave 2 parity/PPL stays open on the same blockers.
+**Remaining:** the on-device `>= 350 tok/s` `pp512` prefill gate. Blocked on Razr, the Hexagon simulator, and Qwen4 weights. Wave 2 parity/PPL stays open on the same blockers.
 
 ## Wave 5 — Blocked
 

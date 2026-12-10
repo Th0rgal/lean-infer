@@ -2,6 +2,7 @@ import LeanInfer.Targets.TargetProfile
 import LeanInfer.Planner.SramArena
 import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Contracts.DeltaNet
+import LeanInfer.Contracts.QsaFlash
 import LeanInfer.Hexagon.Lower
 import LeanNative.Backend.LLVMAst.PP
 
@@ -80,6 +81,44 @@ def renderQwen4DeltaNetLL : Option String := do
   else
     pure (ppModule mod)
 
+/-- Qwen4 QSA: 10 layers, 16 Q heads, 2 KV heads, `headDim = 256`, `ropeDim = 64`,
+    block-4, top-512. Matches `QsaFlashProofs.qwen4QsaCfg`. -/
+def qwen4QsaCfg : QsaVtcmConfig :=
+  { vtcmTotalBytes := 8 * 1024 * 1024
+    qAndGateBase := 0
+    qAndGateBytes := 1024 * 1024
+    kvNewBase := 1024 * 1024
+    kvNewBytes := 128 * 1024
+    scratchBase := 1024 * 1024 + 128 * 1024
+    scratchBytes := 2 * 1024 * 1024
+    attnOutBase := 3 * 1024 * 1024 + 128 * 1024
+    attnOutBytes := 512 * 1024
+    numLayers := 10
+    numQHeads := 16
+    numKvHeads := 2
+    headDim := 256
+    ropeDim := 64
+    blockSize := 4
+    maxActiveBlocks := 128
+    maxBatchTokens := 64
+    maxKvSeqLen := 1048576 }
+
+/-- One 64-token prefill tile over the full top-512 selection.
+    The host validates `planQsaStep` and fills `active_blocks` and `tree_mask`. -/
+def qwen4QsaBatchTokens : Nat := 64
+
+def qwen4QsaKvSeqLen : Nat := 512
+
+def qwen4QsaActiveBlocks : Nat := 128
+
+def renderQwen4QsaLL : Option String := do
+  let mod ← lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+    qwen4QsaBatchTokens qwen4QsaKvSeqLen qwen4QsaActiveBlocks
+  if !isFreestandingHexagonModule TargetProfile.sm8750HexagonV79 cdspLeafExterns mod then
+    none
+  else
+    pure (ppModule mod)
+
 def renderQwen4MoePingPongLL : Option String := do
   let mod ← lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
     qwen4MoeHidden qwen4MoeInterm
@@ -92,6 +131,14 @@ end LeanInfer.Hexagon
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["qsa"] =>
+    match LeanInfer.Hexagon.renderQwen4QsaLL with
+    | some ll =>
+      IO.println ll
+      return 0
+    | none =>
+      IO.eprintln "[linfer hexagon-emit] QSA flash lowering failed the freestanding gate"
+      return 1
   | ["deltanet"] =>
     match LeanInfer.Hexagon.renderQwen4DeltaNetLL with
     | some ll =>
@@ -117,5 +164,5 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln "[linfer hexagon-emit] lowerFusedLayerModule failed closed"
       return 1
   | _ =>
-    IO.eprintln "Usage: linfer-hexagon-emit [moe | deltanet]"
+    IO.eprintln "Usage: linfer-hexagon-emit [moe | deltanet | qsa]"
     return 1
