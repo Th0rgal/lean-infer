@@ -497,6 +497,64 @@ private def testWeightedQuantizer : IO Bool := do
 
 private def selftestPath : System.FilePath := "/tmp/linfer-pack-selftest.linfer"
 
+/-- Qwen4 HC bridge `hc_down_inject [8192, 260]` (`hq8Tile`, 82 tensors model-wide): the true
+    shape is recorded, the payload is zero-padded to `[8192, 320]` = `128 x 5` super-tiles, and the
+    padded columns dequantize to exactly zero. -/
+private def testHcDownInject : IO Bool := do
+  let target := TargetProfile.sm8750HexagonV79
+  let rows := 8192
+  let cols := 260
+  let mut ok := true
+  ok := (← check "tiledBytes hq8 [8192, 260] = 128 x 5 super-tiles = 2703360 B"
+    (QuantFormat.hq8Tile.tiledBytes rows cols == 2703360)
+    s!"{QuantFormat.hq8Tile.tiledBytes rows cols} B") && ok
+  ok := (← check "tiledBytes counts true 2 x 2 super-tiles for odd 32-tile counts"
+    (QuantFormat.hq4Tile.tiledBytes 96 96 == 4 * 2176 &&
+     QuantFormat.hq4Tile.tiledBytes 32 32 == 2176 &&
+     QuantFormat.hq4Tile.tiledBytes 64 64 == 2176)) && ok
+  let entries : Array PackLayoutEntry := #[
+    { name := "blk.0.hc_attn_down_inject", layerIdx := 0, fmt := .hq8Tile, hadBlock := 0,
+      rows := rows, cols := cols },
+    { name := "blk.0.hc_ffn_down_inject", layerIdx := 0, fmt := .hq8Tile, hadBlock := 0,
+      rows := rows, cols := cols } ]
+  match planLinferLayout? target entries with
+  | none => ok := (← check "hc_down_inject [8192, 260] layout plans" false) && ok
+  | some layout =>
+    ok := (← check "hc_down_inject [8192, 260] layout plans with the true shape recorded"
+      (layout.manifest.tensors.all fun t =>
+        t.rows == rows && t.cols == cols && t.byteLen == 2703360)) && ok
+    let w := gaussians 260 (rows * cols)
+    let hw := Array.replicate (rows * cols) 1.0
+    let packed? := quantizeTilePadded? .hq8 w hw rows cols 0
+    match packed? with
+    | none => ok := (← check "hc_down_inject [8192, 260] packs" false) && ok
+    | some t =>
+      ok := (← check "hc_down_inject payload is exactly tiledBytes"
+        (t.bytes.size == 2703360 && t.rows == 8192 && t.cols == 320) s!"{t.bytes.size} B") && ok
+      match t.dequantizeOriginal? with
+      | none => ok := (← check "hc_down_inject dequantizes" false) && ok
+      | some deq =>
+        let padZero := (List.range rows).all fun r =>
+          (List.range 60).all fun j => deq[r * 320 + 260 + j]! == 0.0
+        ok := (← check "hc_down_inject padded columns dequantize to zero" padZero) && ok
+        let cos := cosineSim (cropMatrix deq 320 rows cols) w
+        ok := (← check "hc_down_inject cropped HQ8 cosine ≥ 0.999" (cos ≥ 0.999) s!"cos={cos}") && ok
+    let gen (e : PackLayoutEntry) : IO ByteArray := do
+      match packed? with
+      | some t => pure t.bytes
+      | none => throw (IO.userError s!"selftest: hc pack failed for `{e.name}`")
+    let path : System.FilePath := "/tmp/linfer-pack-selftest-hc.linfer"
+    let _ ← emitLinferFile target path layout gen
+    let fileBytes ← IO.FS.readBinFile path
+    match decodeAndValidateLinferDirectory? target fileBytes with
+    | none => ok := (← check "hc_down_inject container decodes + validates" false) && ok
+    | some m =>
+      ok := (← check "hc_down_inject container decodes + validates + CRCs verify"
+        (verifyLinferPayloadsBool m fileBytes &&
+         m.tensors.all fun t => t.rows == rows && t.cols == cols)) && ok
+    IO.FS.removeFile path
+  return ok
+
 private def testEmit : IO Bool := do
   let target := TargetProfile.sm8750HexagonV79
   let entries : Array PackLayoutEntry := #[
@@ -542,7 +600,7 @@ private def testEmit : IO Bool := do
             for c in [0:e.cols] do
               out := out.push hess[c % hess.size]!
           return out
-        match quantizeTileWeighted? tf w hw e.rows e.cols e.hadBlock with
+        match quantizeTilePadded? tf w hw e.rows e.cols e.hadBlock with
         | some t => pure t.bytes
         | none => throw (IO.userError s!"selftest: tile quantization failed for `{e.name}`")
     let manifest ← emitLinferFile target selftestPath layout gen
@@ -579,9 +637,10 @@ private def testEmit : IO Bool := do
     let badHad : Array PackLayoutEntry := #[{ entries[1]! with hadBlock := 32 }]
     ok := (← check "layout rejects non-power-of-two hadBlock"
       (planLinferLayout? target badHad).isNone) && ok
-    let badShape : Array PackLayoutEntry := #[{ entries[0]! with cols := 96 }]
-    ok := (← check "layout rejects non-super-tiled shapes"
-      (planLinferLayout? target badShape).isNone) && ok
+    let badRot : Array PackLayoutEntry := #[{ entries[1]! with cols := 96 }]
+    ok := (← check "layout rejects rotated shapes whose cols are not a hadBlock multiple"
+      (planLinferLayout? target badRot).isNone) && ok
+  ok := (← testHcDownInject) && ok
   return ok
 
 /-! ## Commands -/
@@ -693,7 +752,7 @@ plan selects expert {k}")
         match tileFmtOfQuantFormat? e.fmt with
         | some t => pure t
         | none => throw (IO.userError s!"linfer-pack: unsupported format for `{e.name}`")
-      match quantizeTileWeighted? tf w hw e.rows e.cols e.hadBlock with
+      match quantizeTilePadded? tf w hw e.rows e.cols e.hadBlock with
       | some t => pure t.bytes
       | none => throw (IO.userError s!"linfer-pack: tile quantization failed for `{e.name}`")
   let manifest ← emitLinferFile target outPath layout gen
@@ -808,14 +867,15 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
         match tileFmtOfQuantFormat? pe.fmt with
         | some t => pure t
         | none => throw (IO.userError s!"linfer-pack: unsupported format for `{pe.name}`")
-      let want := tf.superTileTotalBytes * (pe.rows / 64) * (pe.cols / 64)
+      let want := pe.fmt.tiledBytes pe.rows pe.cols
       if payload.size != want then
         throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
-      let tile : PackedTile := { fmt := tf, rows := pe.rows, cols := pe.cols, hadBlock := pe.hadBlock,
-                                 bytes := payload }
+      let pc := QuantFormat.padTo64 pe.cols
+      let tile : PackedTile := { fmt := tf, rows := QuantFormat.padTo64 pe.rows, cols := pc,
+                                 hadBlock := pe.hadBlock, bytes := payload }
       let deq ←
         match tile.dequantizeOriginal? with
-        | some v => pure v
+        | some v => pure (cropMatrix v pc pe.rows pe.cols)
         | none => throw (IO.userError s!"linfer-pack: `{pe.name}` dequantization failed")
       let cos := cosineSim deq src
       if cos < worst then worst := cos

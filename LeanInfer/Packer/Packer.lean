@@ -239,6 +239,31 @@ def quantizeTileWeighted? (fmt : TileFmt) (w : Array Float) (hw : Array Float) (
           return (s, codes)
   return packTileWith? fmt rows cols hadBlock group
 
+/-- Zero-pad a row-major `[rows, cols]` matrix to `[prows, pcols]` (`prows ≥ rows`, `pcols ≥ cols`). -/
+def padMatrix (w : Array Float) (rows cols prows pcols : Nat) : Array Float :=
+  Array.ofFn (n := prows * pcols) fun i =>
+    let r := i.val / pcols
+    let c := i.val % pcols
+    if r < rows && c < cols then w[r * cols + c]! else 0.0
+
+/-- Crop a row-major `[prows, pcols]` matrix back to its leading `[rows, cols]` block. -/
+def cropMatrix (w : Array Float) (pcols rows cols : Nat) : Array Float :=
+  Array.ofFn (n := rows * cols) fun i => w[(i.val / cols) * pcols + i.val % cols]!
+
+/-- Super-tile payload for an arbitrary true shape `[rows, cols]`: weights are zero-padded to
+    `[padTo64 rows, padTo64 cols]` (padding carries zero importance) and packed with
+    `quantizeTileWeighted?`, giving exactly `QuantFormat.tiledBytes rows cols` bytes. Rotated
+    formats still require `hadBlock ∣ cols`, so their padding is always empty. -/
+def quantizeTilePadded? (fmt : TileFmt) (w hw : Array Float) (rows cols : Nat)
+    (hadBlock : Nat := 64) : Option PackedTile :=
+  if rows == 0 || cols == 0 || w.size != rows * cols || hw.size != rows * cols then none
+  else
+    let pr := QuantFormat.padTo64 rows
+    let pc := QuantFormat.padTo64 cols
+    if fmt.rotated && pc != cols then none
+    else quantizeTileWeighted? fmt (padMatrix w rows cols pr pc) (padMatrix hw rows cols pr pc)
+      pr pc hadBlock
+
 /-! ## Scalar (`bf16` / `f32`) payloads -/
 
 /-- Round-to-nearest encode of a finite `Float` to bfloat16 bits (the high 16 bits of binary32). -/
@@ -459,7 +484,6 @@ def layoutEntryOk (e : PackLayoutEntry) : Bool :=
   decide (0 < e.rows) &&
   decide (0 < e.cols) &&
   decide (0 < e.fmt.tiledBytes e.rows e.cols) &&
-  (if isSuperTiledQuant e.fmt then decide (e.rows % 64 == 0 ∧ e.cols % 64 == 0) else true) &&
   (if isHadamardRotatedQuant e.fmt then
      ModelArchSpec.isPowerOfTwo e.hadBlock && decide (64 ≤ e.hadBlock ∧ e.cols % e.hadBlock == 0)
    else

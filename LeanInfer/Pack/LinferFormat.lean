@@ -36,8 +36,8 @@ Binary layout (little-endian):
   * `[68..70)`  `quantFmtTag  : UInt16` (`0..6`)
   * `[70..72)`  `reserved16   : UInt16` (`0`)
   * `[72..76)`  `hadBlock     : UInt32` (`0` when unrotated; power-of-two `>= 64` dividing `cols` when rotated)
-  * `[76..80)`  `rows         : UInt32`
-  * `[80..84)`  `cols         : UInt32`
+  * `[76..80)`  `rows         : UInt32` (true logical shape; tiled payloads are zero-padded to `64`)
+  * `[80..84)`  `cols         : UInt32` (true logical shape; tiled payloads are zero-padded to `64`)
   * `[84..88)`  `bankId       : UInt32`
   * `[88..96)`  `inBankOffset : UInt64` (128-byte aligned)
   * `[96..104)` `byteLen      : UInt64` (`== fmt.tiledBytes rows cols`)
@@ -202,7 +202,6 @@ def validTensorEntryForTargetBool (target : TargetProfile) (banks : List VaBank)
   decide (0 < t.cols) &&
   decide (t.byteLen == t.fmt.tiledBytes t.rows t.cols) &&
   decide (0 < t.byteLen) &&
-  (if isSuperTiledQuant t.fmt then decide (t.rows % 64 == 0 ∧ t.cols % 64 == 0) else true) &&
   (if isHadamardRotatedQuant t.fmt then
      ModelArchSpec.isPowerOfTwo t.hadBlock && decide (64 ≤ t.hadBlock ∧ t.cols % t.hadBlock == 0)
    else

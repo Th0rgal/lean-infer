@@ -30,19 +30,20 @@ def superTileBytes : QuantFormat → Nat
   | .bf16     => 2
   | .f32      => 4
 
-/-- Exact 128-byte-aligned 2D packed byte count for a `[rows, cols]` matrix padded to
-    32x32 HMX tiles and grouped into 4-tile super-tiles (`0` bytes iff `rows = 0` or `cols = 0`). -/
+/-- Round `n` up to the next multiple of the `64 x 64` super-tile edge. -/
+def padTo64 (n : Nat) : Nat := ((n + 63) / 64) * 64
+
+/-- Exact 128-byte-aligned 2D packed byte count for a `[rows, cols]` matrix (`0` bytes iff
+    `rows = 0` or `cols = 0`). Tiled formats zero-pad both dimensions to multiples of `64` and
+    store one `64 x 64` super-tile (a true `2 x 2` block of `32 x 32` HMX tiles) per
+    `(rowBlock, colBlock)` pair, so a `[8192, 260]` matrix occupies `128 x 5` super-tiles. -/
 def tiledBytes (fmt : QuantFormat) (rows cols : Nat) : Nat :=
   if rows == 0 || cols == 0 then
     0
   else
     match fmt with
     | .hq2Had | .hq3Had | .hq4Tile | .hq8Tile =>
-      let tilesR := (rows + 31) / 32
-      let tilesC := (cols + 31) / 32
-      let numTiles := tilesR * tilesC
-      let numSuperTiles := (numTiles + 3) / 4
-      numSuperTiles * fmt.superTileBytes
+      (padTo64 rows / 64) * (padTo64 cols / 64) * fmt.superTileBytes
     | .hqPage4K =>
       let rowSlots := (cols + 127) / 128
       let pages := (rows * rowSlots + 59) / 60
