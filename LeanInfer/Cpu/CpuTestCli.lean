@@ -12,7 +12,7 @@ def main (args : List String) : IO UInt32 := do
     let codec ← LeanInfer.Cpu.testCodecDifferential
     let moe := !LeanInfer.Cpu.moePingPongDiffers
     let deltanet := LeanInfer.Cpu.deltaNetAgrees && LeanInfer.Cpu.deltaNetBranchDiffers &&
-      LeanInfer.Cpu.deltaNetFutureRefused
+      LeanInfer.Cpu.deltaNetFutureRefused && LeanInfer.Cpu.deltaNetFinite
     if tiles && swizzle && codec && moe && deltanet then
       IO.println "[linfer-cpu-test] PASS"
       return 0

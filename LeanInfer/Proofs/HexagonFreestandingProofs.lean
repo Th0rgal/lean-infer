@@ -356,68 +356,74 @@ private theorem deltaNet_call_allowed (m : LLVMModule) (hExt : m.externs = delta
   simpa [hExt] using hIn
 
 theorem lowerDeltaNetChunkModule_sound
-    (target : TargetProfile) (cfg : DeltaNetVtcmConfig) (layerIdx : Nat) (parents : List Nat)
+    (target : TargetProfile) (cfg : DeltaNetVtcmConfig) (chunkTokens : Nat)
     (m : LLVMModule)
-    (h : lowerDeltaNetChunkModule target cfg layerIdx parents = some m) :
+    (h : lowerDeltaNetChunkModule target cfg chunkTokens = some m) :
     FreestandingCDSPModuleSound target cdspLeafExterns m := by
   unfold lowerDeltaNetChunkModule at h
   dsimp only at h
   split at h
   · cases h
-  · rename_i plan hPlan
-    split at h
-    · cases h
-    · injection h with hm
-      subst hm
-      refine ⟨rfl, rfl, rfl, deltaNetExtern_nodup, ?_, ?_⟩
-      · intro ext hmem
-        exact deltaNetExtern_allowed ext hmem
-      · intro fn hFn blk hBlk ins hIns
-        have hFn' : fn = deltaNetChunkFn cfg plan := by
-          simpa [List.mem_singleton] using hFn
-        subst hFn'
-        have hBlk' : blk ∈ (deltaNetChunkFn cfg plan).blocks := hBlk
-        simp only [deltaNetChunkFn, List.mem_singleton] at hBlk'
-        subst hBlk'
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hIns
-        rcases hIns with rfl | rfl | rfl | rfl | rfl
-        · trivial
-        · trivial
-        · trivial
-        · trivial
-        · exact deltaNet_call_allowed _ rfl _ _ _ (by simp [deltaNetAbi])
+  · injection h with hm
+    subst hm
+    refine ⟨rfl, rfl, rfl, deltaNetExtern_nodup, ?_, ?_⟩
+    · intro ext hmem
+      exact deltaNetExtern_allowed ext hmem
+    · intro fn hFn blk hBlk ins hIns
+      have hFn' : fn = deltaNetChunkFn cfg chunkTokens := by
+        simpa [List.mem_singleton] using hFn
+      subst hFn'
+      have hBlk' : blk ∈ (deltaNetChunkFn cfg chunkTokens).blocks := hBlk
+      simp only [deltaNetChunkFn, List.mem_singleton] at hBlk'
+      subst hBlk'
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hIns
+      rcases hIns with rfl | rfl | rfl | rfl | rfl
+      · trivial
+      · trivial
+      · trivial
+      · trivial
+      · exact deltaNet_call_allowed _ rfl _ _ _ (by simp [deltaNetAbi])
 
-/-- `qwen4DeltaNetCfg`, layer 0, `M = 4` MTP parents `[0, 0, 0, 2]` lowers. -/
+/-- `qwen4DeltaNetCfg` lowers a 64-token chunk. The host, not this module, validates the MTP tree. -/
 theorem qwen4DeltaNetLower_nonvacuous :
-    ∃ m, lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 0
-        qwen4DeltaNetParents = some m ∧
+    ∃ m, lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg
+        qwen4DeltaNetChunkTokens = some m ∧
       FreestandingCDSPModuleSound TargetProfile.sm8750HexagonV79 cdspLeafExterns m := by
-  cases hLow : lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 0
-      qwen4DeltaNetParents with
+  cases hLow : lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg
+      qwen4DeltaNetChunkTokens with
   | none =>
     exfalso
     revert hLow
     decide
   | some m =>
-    exact ⟨m, rfl, lowerDeltaNetChunkModule_sound _ _ _ _ _ hLow⟩
+    exact ⟨m, rfl, lowerDeltaNetChunkModule_sound _ _ _ _ hLow⟩
 
 /-- `conv_state` starts inside the pinned state. -/
 def lowerOverlappingDeltaNetMutant : DeltaNetVtcmConfig :=
   { qwen4DeltaNetCfg with convStateBase := 512 * 1024 }
 
 theorem overlappingDeltaNet_lower_none :
-    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 lowerOverlappingDeltaNetMutant 0
-      qwen4DeltaNetParents = none := by
+    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 lowerOverlappingDeltaNetMutant
+      qwen4DeltaNetChunkTokens = none := by
   decide
 
-/-- Token 1 names parent 2. -/
-theorem futureParent_lower_none :
-    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 0 [0, 2] = none := by
+/-- A zero-length chunk is not a schedule. -/
+theorem zeroChunk_lower_none :
+    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 0 = none := by
   decide
 
-/-- Layer 30 is past the 30 Gated DeltaNet layers. -/
-theorem layerPastEnd_lower_none :
-    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 30 [0] = none := by
+/-- 65 tokens is past `maxChunkTokens = 64`. -/
+theorem chunkOverMax_lower_none :
+    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 qwen4DeltaNetCfg 65 = none := by
+  decide
+
+/-- `qkv_z_ab` is 1 MB, under `64 * 24704`. -/
+def lowerUndersizedQkvMutant : DeltaNetVtcmConfig :=
+  { qwen4DeltaNetCfg with qkvScratchBytes := 1024 * 1024 }
+
+theorem undersizedQkv_lower_none :
+    lowerDeltaNetChunkModule TargetProfile.sm8750HexagonV79 lowerUndersizedQkvMutant
+      qwen4DeltaNetChunkTokens = none := by
   decide
 
 end LeanInfer.Proofs

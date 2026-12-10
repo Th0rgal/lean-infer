@@ -28,10 +28,11 @@ def endOff (r : DeltaNetRegion) : Nat :=
 def disjoint (a b : DeltaNetRegion) : Prop :=
   a.endOff ≤ b.base ∨ b.endOff ≤ a.base
 
-/-- 128-byte aligned, non-empty, and ending strictly before `limit` (`< 2^31` is checked on the
-    config, so a region that fits is a legal signed-`i32` GEP). -/
+/-- 128-byte aligned, non-empty, and ending at or before `limit`. `endOff` is exclusive, so a
+    region that ends exactly on `limit` is inside the VTCM. `< 2^31` is checked on the config, so
+    a region that fits is a legal signed-`i32` GEP. -/
 def fits (r : DeltaNetRegion) (limit : Nat) : Prop :=
-  0 < r.len ∧ r.base % deltaNetHvxAlign = 0 ∧ r.len % deltaNetHvxAlign = 0 ∧ r.endOff < limit
+  0 < r.len ∧ r.base % deltaNetHvxAlign = 0 ∧ r.len % deltaNetHvxAlign = 0 ∧ r.endOff ≤ limit
 
 end DeltaNetRegion
 
@@ -89,8 +90,30 @@ def attnOut (cfg : DeltaNetVtcmConfig) : DeltaNetRegion :=
 
 end DeltaNetVtcmConfig
 
+/-- BF16 element (`elemBytes = 2`). -/
+def deltaNetElemBytes : Nat := 2
+
+/-- BF16 bytes of the `conv1d` rings: one length-`(convKernelSize - 1)` history per Q, K, and V head. -/
+def convStateMinBytes (cfg : DeltaNetVtcmConfig) : Nat :=
+  (2 * cfg.numQkHeads + cfg.numValHeads) * cfg.headDim * (cfg.convKernelSize - 1) * deltaNetElemBytes
+
+/-- BF16 bytes of one chunk of packed Q, K, V, Z, and the two per-value-head scalars (decay, beta). -/
+def qkvScratchMinBytes (cfg : DeltaNetVtcmConfig) : Nat :=
+  cfg.maxChunkTokens *
+    ((2 * cfg.numQkHeads + 2 * cfg.numValHeads) * cfg.headDim + 2 * cfg.numValHeads) *
+    deltaNetElemBytes
+
+/-- BF16 bytes of one chunk of value-head attention output. -/
+def attnOutMinBytes (cfg : DeltaNetVtcmConfig) : Nat :=
+  cfg.maxChunkTokens * cfg.numValHeads * cfg.headDim * deltaNetElemBytes
+
+/-- BF16 bytes of the per-value-head `headDim × headDim` recurrent state. -/
+def stateMinBytes (cfg : DeltaNetVtcmConfig) : Nat :=
+  cfg.numValHeads * cfg.headDim * cfg.headDim * deltaNetElemBytes
+
 /-- `true` iff the four VTCM regions are pairwise disjoint, 128-byte aligned, non-empty, and
-    strictly inside `vtcmTotalBytes` (`< 2^31`), and the Gated DeltaNet shape fits the 1 MB state. -/
+    inside `vtcmTotalBytes` (`endOff` exclusive, `vtcmTotalBytes < 2^31`), and each region is at
+    least its BF16 footprint (`state`, `conv_state`, `qkv_z_ab`, `attn_out`). -/
 def DeltaNetVtcmConfig.valid (cfg : DeltaNetVtcmConfig) : Prop :=
   cfg.vtcmTotalBytes = 8 * 1024 * 1024 ∧
   cfg.vtcmTotalBytes < 2 ^ 31 ∧
@@ -114,7 +137,10 @@ def DeltaNetVtcmConfig.valid (cfg : DeltaNetVtcmConfig) : Prop :=
   1 ≤ cfg.maxChunkTokens ∧
   cfg.maxChunkTokens ≤ 512 ∧
   cfg.convKernelSize = 4 ∧
-  cfg.stateBytes ≥ cfg.numValHeads * cfg.headDim * cfg.headDim * 2
+  cfg.stateBytes ≥ stateMinBytes cfg ∧
+  cfg.convStateBytes ≥ convStateMinBytes cfg ∧
+  cfg.qkvScratchBytes ≥ qkvScratchMinBytes cfg ∧
+  cfg.attnOutBytes ≥ attnOutMinBytes cfg
 
 instance instDecidableDeltaNetValid : DecidablePred DeltaNetVtcmConfig.valid := fun cfg => by
   unfold DeltaNetVtcmConfig.valid

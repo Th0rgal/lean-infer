@@ -10,15 +10,18 @@ open LeanInfer.Contracts
 One head of width `d` stores `S ∈ ℝ^{d×d}` row-major.
 
 ```
-S_t = decay_t * S_{t-1} + beta_t * (v_t - S_{t-1} k_t) k_tᵀ
+S_t = decay_t * S_{t-1} * (I - beta_t * k_t * k_tᵀ) + beta_t * v_t * k_tᵀ
+    = decay_t * S_{t-1} + beta_t * (v_t - decay_t * (S_{t-1} * k_t)) * k_tᵀ
 o_t = S_t q_t
 ```
 
+`decay_t = 0` is a hard memory reset (`S_t = beta_t * v_t * k_tᵀ`), not a singularity.
 `evalDeltaNetRecurrent` applies that one token at a time. `evalDeltaNetChunked` applies the same
-update as one WY product per chunk of `chunkSize` (`I - V T Vᵀ`, with the intra-chunk decay folded
-into `T`) and carries the chunk-end state into the next chunk. `evalDeltaNetTree` restarts token
-`i` from the state written by `treeParentIdx[i]` when `treeParentIdx[i] < i`, and from the state
-carried into the chunk when `treeParentIdx[i] = i` (a sequential token, whose parent is itself).
+update as one WY product per chunk of `chunkSize`. The transition of token `j` is
+`decay_j * (I - beta_j k_j k_jᵀ)`, so `∏ decay` factors out in front of `Q = I - Kᵀ T K` with
+`Tⱼⱼ = betaⱼ` and no division by `decayⱼ`. `evalDeltaNetTree` restarts token `i` from the state
+written by `treeParentIdx[i]` when `treeParentIdx[i] < i`, and from the state carried into the
+chunk when `treeParentIdx[i] = i` (a sequential token, whose parent is itself).
 -/
 
 /-- One token of one head: query, key, value, decay, and the delta gate `beta`. -/
@@ -75,13 +78,14 @@ def dOuter (beta : Float) (u k : Array Float) (d : Nat) : Array Float := Id.run 
       out := out.push (beta * u[i]! * k[j]!)
   return out
 
-/-- One gated step. `none` unless `S` is `d*d` and `q`, `k`, `v` are length `d`. -/
+/-- One gated step. `none` unless `S` is `d*d` and `q`, `k`, `v` are length `d`.
+    `decay = 0` resets memory: `S' = beta * v * kᵀ`. -/
 def deltaStep? (s : Array Float) (tok : DeltaTok) (d : Nat) : Option (Array Float × Array Float) :=
-  if s.size != d * d || tok.q.size != d || tok.k.size != d || tok.v.size != d || tok.decay == 0.0 then
+  if s.size != d * d || tok.q.size != d || tok.k.size != d || tok.v.size != d then
     none
   else
     let sk := dMatVec s tok.k d
-    let u := dSub tok.v sk
+    let u := dSub tok.v (dScale tok.decay sk)
     let s' := dAdd (dScale tok.decay s) (dOuter tok.beta u tok.k d)
     some (s', dMatVec s' tok.q d)
 
@@ -98,10 +102,10 @@ def evalDeltaNetRecurrent? (toks : Array DeltaTok) (d : Nat) : Option (Array (Ar
     outs := outs.push step.2
   pure outs
 
-/-- `Q = I - V T Vᵀ` for one WY chunk.
-    `T` is upper triangular with `Tⱼⱼ = betaⱼ / decayⱼ` and
-    `Tᵢⱼ = -(betaⱼ / decayⱼ) Σₖ<ⱼ Tᵢₖ (kₖ · kⱼ)`. -/
-def wyFactor (ks : Array (Array Float)) (gammas : Array Float) (d : Nat) : Array Float := Id.run do
+/-- `Q = I - Kᵀ T K` for one WY chunk.
+    `T` is upper triangular with `Tⱼⱼ = betaⱼ` and
+    `Tᵣⱼ = -betaⱼ Σₖ<ⱼ Tᵣₖ (kₖ · kⱼ)`. No division by `decayⱼ`. -/
+def wyFactor (ks : Array (Array Float)) (betas : Array Float) (d : Nat) : Array Float := Id.run do
   let c := ks.size
   let mut t : Array (Array Float) := Array.replicate c (Array.replicate c 0.0)
   for j in [0:c] do
@@ -110,9 +114,9 @@ def wyFactor (ks : Array (Array Float)) (gammas : Array Float) (d : Nat) : Array
       let mut acc := 0.0
       for k in [0:j] do
         acc := acc + col[r]![k]! * dDot ks[k]! ks[j]!
-      let row := col[r]!.set! j (-gammas[j]! * acc)
+      let row := col[r]!.set! j (-betas[j]! * acc)
       col := col.set! r row
-    let diag := col[j]!.set! j gammas[j]!
+    let diag := col[j]!.set! j betas[j]!
     t := col.set! j diag
   let mut vt : Array (Array Float) := Array.replicate d (Array.replicate c 0.0)
   for i in [0:d] do
@@ -133,17 +137,17 @@ def wyFactor (ks : Array (Array Float)) (gammas : Array Float) (d : Nat) : Array
   return dSub (dEye d) prod
 
 /-- State after token `t` of a chunk that started at `s0`, as one WY product.
-    `S = (Π decay) S₀ Q + Σⱼ βⱼ vⱼ kⱼᵀ · tailⱼ`, where `tailⱼ` is the WY factor of the suffix. -/
+    `S = (Π decay) S₀ Q + Σⱼ (βⱼ vⱼ kⱼᵀ) (∏_{i>j} decayᵢ) Q_{>j}`, with `Tⱼⱼ = betaⱼ`. -/
 def wyStateAt (s0 : Array Float) (chunk : Array DeltaTok) (t d : Nat) : Array Float := Id.run do
   let mut ks : Array (Array Float) := #[]
-  let mut gammas : Array Float := #[]
+  let mut betas : Array Float := #[]
   let mut scale := 1.0
   for i in [0:t + 1] do
     let tok := chunk[i]!
     ks := ks.push tok.k
-    gammas := gammas.push (tok.beta / tok.decay)
+    betas := betas.push tok.beta
     scale := scale * tok.decay
-  let mut s := dMatMul s0 (dScale scale (wyFactor ks gammas d)) d
+  let mut s := dMatMul s0 (dScale scale (wyFactor ks betas d)) d
   for j in [0:t + 1] do
     let tok := chunk[j]!
     let a := dOuter tok.beta tok.v tok.k d
@@ -151,14 +155,14 @@ def wyStateAt (s0 : Array Float) (chunk : Array DeltaTok) (t d : Nat) : Array Fl
       s := dAdd s a
     else
       let mut ksTail : Array (Array Float) := #[]
-      let mut gTail : Array Float := #[]
+      let mut bTail : Array Float := #[]
       let mut stail := 1.0
       for i in [j + 1:t + 1] do
         let tokI := chunk[i]!
         ksTail := ksTail.push tokI.k
-        gTail := gTail.push (tokI.beta / tokI.decay)
+        bTail := bTail.push tokI.beta
         stail := stail * tokI.decay
-      s := dAdd s (dMatMul a (dScale stail (wyFactor ksTail gTail d)) d)
+      s := dAdd s (dMatMul a (dScale stail (wyFactor ksTail bTail d)) d)
   return s
 
 /-- One WY chunk. Returns the state after the last token and one output per token. -/
@@ -166,7 +170,7 @@ def evalWyChunk? (s0 : Array Float) (chunk : Array DeltaTok) (d : Nat) :
     Option (Array Float × Array (Array Float)) := do
   if chunk.isEmpty || s0.size != d * d then
     none
-  else if chunk.any fun tok => tok.q.size != d || tok.k.size != d || tok.v.size != d || tok.decay == 0.0 then
+  else if chunk.any fun tok => tok.q.size != d || tok.k.size != d || tok.v.size != d then
     none
   else
     let mut outs : Array (Array Float) := #[]
@@ -233,12 +237,19 @@ def maxAbsDiffRows (a b : Array (Array Float)) : Float := Id.run do
       if ad > m then m := ad
   return m
 
-/-- Four tokens, `d = 2`. Decays are non-zero dyadics, so the WY form is defined. -/
+/-- Four tokens, `d = 2`. Includes a hard reset (`decay = 0`) and a near-zero decay (`1e-6`). -/
 def deltaRefToks : Array DeltaTok :=
-  #[ { q := #[1.0, 0.0], k := #[0.5, 0.0], v := #[1.0, 0.0], decay := 0.5, beta := 0.5 }
-   , { q := #[0.0, 1.0], k := #[0.0, 0.5], v := #[0.0, 1.0], decay := 0.5, beta := 0.5 }
+  #[ { q := #[1.0, 0.0], k := #[0.5, 0.0], v := #[1.0, 0.0], decay := 0.0, beta := 0.5 }
+   , { q := #[0.0, 1.0], k := #[0.0, 0.5], v := #[0.0, 1.0], decay := 1e-6, beta := 0.5 }
    , { q := #[1.0, 1.0], k := #[0.25, 0.25], v := #[1.0, -1.0], decay := 1.0, beta := 0.25 }
    , { q := #[0.5, -0.5], k := #[0.5, -0.25], v := #[0.0, 0.5], decay := 0.5, beta := 0.5 } ]
+
+/-- Second trace: the reset is in the middle, after a non-zero decay has written state. -/
+def deltaRefZeroDecayToks : Array DeltaTok :=
+  #[ { q := #[1.0, 0.0], k := #[0.5, 0.25], v := #[1.0, 0.5], decay := 0.5, beta := 0.5 }
+   , { q := #[0.0, 1.0], k := #[0.25, 0.5], v := #[-1.0, 1.0], decay := 0.0, beta := 1.0 }
+   , { q := #[1.0, 1.0], k := #[0.5, 0.0], v := #[0.5, 0.5], decay := 1e-6, beta := 0.25 }
+   , { q := #[0.5, -0.5], k := #[0.0, 0.5], v := #[0.0, 1.0], decay := 0.25, beta := 0.5 } ]
 
 /-- Sequential parents: each token reads the state just written (`treeParentIdx[i] = i`). -/
 def deltaRefSeqParents : List Nat := [0, 1, 2, 3]
@@ -246,13 +257,16 @@ def deltaRefSeqParents : List Nat := [0, 1, 2, 3]
 /-- MTP branch: tokens 1 and 3 both fork from the state written by token 0. -/
 def deltaRefBranchParents : List Nat := [0, 0, 1, 0]
 
-def deltaNetAgrees : Bool :=
-  match evalDeltaNetRecurrent? deltaRefToks 2,
-      evalDeltaNetChunked? deltaRefToks 2 4,
-      evalDeltaNetTree? deltaRefToks deltaRefSeqParents 2 with
+def deltaTraceAgrees (toks : Array DeltaTok) : Bool :=
+  match evalDeltaNetRecurrent? toks 2,
+      evalDeltaNetChunked? toks 2 4,
+      evalDeltaNetTree? toks deltaRefSeqParents 2 with
   | some rec, some chunked, some tree =>
     maxAbsDiffRows rec chunked < 1e-5 && maxAbsDiffRows rec tree < 1e-5
   | _, _, _ => false
+
+def deltaNetAgrees : Bool :=
+  deltaTraceAgrees deltaRefToks && deltaTraceAgrees deltaRefZeroDecayToks
 
 /-- The branch `[0, 0, 1, 0]` is accepted, and it is not the sequential trace:
     token 3 forked from token 0, so its output differs from the sequential output. -/
@@ -266,5 +280,18 @@ def deltaNetBranchDiffers : Bool :=
 /-- A future parent (`treeParentIdx[1] = 2`) is refused. -/
 def deltaNetFutureRefused : Bool :=
   (evalDeltaNetTree? deltaRefToks [0, 2, 1, 2] 2).isNone
+
+def rowsFinite (rows : Array (Array Float)) : Bool :=
+  rows.all fun row => row.all fun x => x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0
+
+/-- Both traces (hard reset and `decay = 1e-6`) stay finite on every form. -/
+def deltaNetFinite : Bool :=
+  match evalDeltaNetRecurrent? deltaRefToks 2, evalDeltaNetChunked? deltaRefToks 2 2,
+      evalDeltaNetTree? deltaRefToks deltaRefSeqParents 2,
+      evalDeltaNetRecurrent? deltaRefZeroDecayToks 2, evalDeltaNetChunked? deltaRefZeroDecayToks 2 2,
+      evalDeltaNetTree? deltaRefZeroDecayToks deltaRefSeqParents 2 with
+  | some a, some b, some c, some d, some e, some f =>
+    rowsFinite a && rowsFinite b && rowsFinite c && rowsFinite d && rowsFinite e && rowsFinite f
+  | _, _, _, _, _, _ => false
 
 end LeanInfer.Cpu
