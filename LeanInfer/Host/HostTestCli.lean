@@ -83,12 +83,65 @@ def shardChecks (sh : EngramShard) : IO (Array Bool) := do
 
 /-- Loopback doorbell config: the same bounds the proofs use (`doorbellCfgOk`). -/
 def testDoorbellCfg : DoorbellConfig :=
-  { numVaBanks := 4, bankByteCap := 64 * 1024 * 1024, engramStagingBase := 4096,
+  { numLayers := 40, numVaBanks := 4, bankByteCap := 64 * 1024 * 1024, engramStagingBase := 4096,
     engramStagingBytes := 1024 * 1024, maxBatchTokens := 8 }
 
 def testStepCmd : StepCmd :=
   { layerStart := 0, layerCount := 1, batchTokens := 1, vaBankIdx := 0, vaBankOffset := 0,
-    engramByteLen := 4096 }
+    vaBankByteLen := 4096, engramByteLen := 4096 }
+
+/-- Loopback whose completion always reports `status` and zero tokens. -/
+def mkFixedStatusTransport (status : Nat) : IO DoorbellTransport := do
+  let posted : IO.Ref (Option Nat) ← IO.mkRef none
+  let stopped : IO.Ref Bool ← IO.mkRef false
+  return {
+    submit := fun _ seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      posted.set (some seq)
+    complete := fun seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      match ← posted.get with
+      | some postedSeq =>
+        if postedSeq != seq then
+          throw (doorbellError s!"loopback seq {postedSeq} ≠ {seq}")
+        posted.set none
+        return { seq := seq, status := status, tokensEmitted := 0 }
+      | none => throw (doorbellError "loopback has nothing posted")
+    shutdown := do
+      posted.set none
+      stopped.set true
+  }
+
+/-- Loopback whose first `shutdown` throws and whose second one stops. -/
+def mkFlakyShutdownTransport : IO DoorbellTransport := do
+  let posted : IO.Ref (Option (StepCmd × Nat)) ← IO.mkRef none
+  let stopped : IO.Ref Bool ← IO.mkRef false
+  let attempts : IO.Ref Nat ← IO.mkRef 0
+  return {
+    submit := fun cmd seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      posted.set (some (cmd, seq))
+    complete := fun seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
+      match ← posted.get with
+      | some (cmd, postedSeq) =>
+        if postedSeq != seq then
+          throw (doorbellError s!"loopback seq {postedSeq} ≠ {seq}")
+        posted.set none
+        return { seq := seq, status := 0, tokensEmitted := cmd.batchTokens }
+      | none => throw (doorbellError "loopback has nothing posted")
+    shutdown := do
+      let n ← attempts.get
+      attempts.set (n + 1)
+      if n == 0 then
+        throw (doorbellError "shutdown failed once")
+      posted.set none
+      stopped.set true
+  }
 
 def testStepCmdZero : StepCmd := { testStepCmd with batchTokens := 0 }
 
@@ -114,6 +167,30 @@ def doorbellChecks (sh : EngramShard) : IO (Array Bool) := do
   let closed ← sess.close
   results := results.push (← check "clean shutdown" (closed.phase == .stopped))
   results := results.push (← check "submit after close rejected" (← fails (sess.submitStep testStepCmd)))
+  let reaped ← DoorbellSession.open testDoorbellCfg (← mkLoopbackTransport)
+  let prefetchFailed ← fails (reaped.runStepWithEngramPrefetch sh #[(0, testHook.numRows)] 1 testStepCmd)
+  let reapedState ← reaped.read
+  results := results.push (← check "prefetch failure reaped to idle"
+    (prefetchFailed && reapedState.phase == .idle && reapedState.hostSeq == reapedState.cdspSeq &&
+      reapedState.lastCmd?.isNone))
+  let dsp ← DoorbellSession.open testDoorbellCfg (← mkFixedStatusTransport 7)
+  discard <| dsp.submitStep testStepCmd
+  let statusFailed ← fails dsp.awaitStep
+  let dspState ← dsp.read
+  results := results.push (← check "dsp status throws and returns idle"
+    (statusFailed && dspState.phase == .idle && dspState.hostSeq == 1 && dspState.cdspSeq == 1 &&
+      dspState.lastCmd?.isNone))
+  let inflight ← DoorbellSession.open testDoorbellCfg (← mkLoopbackTransport)
+  discard <| inflight.submitStep testStepCmd
+  let drained ← inflight.close
+  results := results.push (← check "close while in flight drains and stops"
+    (drained.phase == .stopped && drained.hostSeq == 1 && drained.cdspSeq == 1 && drained.lastCmd?.isNone))
+  let flaky ← DoorbellSession.open testDoorbellCfg (← mkFlakyShutdownTransport)
+  let shutdownFailed ← fails flaky.close
+  let retryable ← flaky.read
+  let retried ← flaky.close
+  results := results.push (← check "failed transport shutdown stays idle and retries"
+    (shutdownFailed && retryable.phase == .idle && retried.phase == .stopped))
   return results
 
 /-- All checks; the shard descriptor is closed even when a check throws. -/

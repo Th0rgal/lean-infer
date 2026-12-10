@@ -22,13 +22,15 @@ def doorbellMaxBatchCap : Nat := 8
 /-- Shared-slot configuration. Every field is part of the invariant, so a bad config cannot be
     "fixed" by a later transition. -/
 structure DoorbellConfig where
+  /-- Number of model layers a step may cover. -/
+  numLayers : Nat
   /-- Number of VA banks the command may index. -/
   numVaBanks : Nat
-  /-- Per-bank byte budget, `≤ 1920 MiB` and `< 2^31` (signed-`i32` safe). -/
+  /-- Per-bank byte budget, `> 0`, `≤ 1920 MiB` and `< 2^31` (signed-`i32` safe). -/
   bankByteCap : Nat
   /-- Byte offset of the Engram staging window inside the pinned mapping. -/
   engramStagingBase : Nat
-  /-- Byte length of the Engram staging window. -/
+  /-- Byte length of the Engram staging window (`> 0`, and `base + length < 2^31`). -/
   engramStagingBytes : Nat
   /-- Maximum tokens one step may request (`≤ 8`). -/
   maxBatchTokens : Nat
@@ -36,11 +38,15 @@ structure DoorbellConfig where
 
 /-- `true` iff every numeric bound of `cfg` holds. -/
 def DoorbellConfig.valid (cfg : DoorbellConfig) : Prop :=
+  0 < cfg.numLayers ∧
   0 < cfg.numVaBanks ∧
+  0 < cfg.bankByteCap ∧
   cfg.bankByteCap ≤ 1920 * 1024 * 1024 ∧
   cfg.bankByteCap < doorbellI32Bound ∧
   cfg.engramStagingBase % doorbellPageAlign = 0 ∧
   cfg.engramStagingBytes % doorbellPageAlign = 0 ∧
+  0 < cfg.engramStagingBytes ∧
+  cfg.engramStagingBase + cfg.engramStagingBytes < doorbellI32Bound ∧
   0 < cfg.maxBatchTokens ∧
   cfg.maxBatchTokens ≤ doorbellMaxBatchCap
 
@@ -63,6 +69,8 @@ structure StepCmd where
   batchTokens : Nat
   vaBankIdx : Nat
   vaBankOffset : Nat
+  /-- Bytes of the selected VA bank this step may touch. Independent of `engramByteLen`. -/
+  vaBankByteLen : Nat
   engramByteLen : Nat
   deriving Repr, DecidableEq, Inhabited
 
@@ -94,11 +102,12 @@ end DoorbellState
 /-- Command bounds required of a posted step. -/
 def StepCmd.bounded (cfg : DoorbellConfig) (cmd : StepCmd) : Prop :=
   0 < cmd.layerCount ∧
+  cmd.layerStart + cmd.layerCount ≤ cfg.numLayers ∧
   1 ≤ cmd.batchTokens ∧
   cmd.batchTokens ≤ cfg.maxBatchTokens ∧
   cmd.vaBankIdx < cfg.numVaBanks ∧
   cmd.vaBankOffset < doorbellI32Bound ∧
-  cmd.vaBankOffset + cmd.engramByteLen ≤ cfg.bankByteCap ∧
+  cmd.vaBankOffset + cmd.vaBankByteLen ≤ cfg.bankByteCap ∧
   cmd.engramByteLen ≤ cfg.engramStagingBytes
 
 instance (cfg : DoorbellConfig) (cmd : StepCmd) : Decidable (StepCmd.bounded cfg cmd) := by
@@ -139,9 +148,11 @@ instance (cfg : DoorbellConfig) (s : DoorbellState) : Decidable (DoorbellInvaria
 def hostCanWrite (s : DoorbellState) : Prop :=
   s.phase = .idle
 
-/-- CDSP may write the slot only while a command is in flight. -/
+/-- CDSP may write the slot while a step is in flight, or while shutdown is draining and that
+    step is still unretired (`hostSeq = cdspSeq + 1`). `idle` is neither, so the host's write
+    window stays disjoint. -/
 def cdspCanWrite (s : DoorbellState) : Prop :=
-  s.phase = .inFlight
+  s.phase = .inFlight ∨ (s.phase = .draining ∧ s.hostSeq = s.cdspSeq + 1)
 
 /-- Post `cmd`. Refused unless the slot is idle and `cmd` is in bounds. -/
 def submitStep (cfg : DoorbellConfig) (s : DoorbellState) (cmd : StepCmd) : Option DoorbellState :=
@@ -160,17 +171,28 @@ def submitStep (cfg : DoorbellConfig) (s : DoorbellState) (cmd : StepCmd) : Opti
   | .draining => none
   | .stopped => none
 
-/-- Retire the in-flight step. Refused unless the slot is in flight and `done.seq = hostSeq`. -/
+/-- Retire the outstanding step. Legal in `inFlight` (returns to `idle`) and in `draining` when
+    `hostSeq = cdspSeq + 1` (stays `draining`, advances `cdspSeq`). Refused unless `done.seq` is
+    `hostSeq`, the posted command is still there, `tokensEmitted ≤ batchTokens`, and a non-zero
+    `status` reports zero tokens. -/
 def completeStep (s : DoorbellState) (done : StepCompletion) : Option DoorbellState :=
-  match s.phase with
-  | .inFlight =>
-    if done.seq = s.hostSeq then
-      some { phase := .idle, hostSeq := s.hostSeq, cdspSeq := s.cdspSeq + 1, lastCmd? := none }
+  match s.lastCmd? with
+  | none => none
+  | some cmd =>
+    if done.seq = s.hostSeq ∧ done.tokensEmitted ≤ cmd.batchTokens ∧
+        (done.status = 0 ∨ done.tokensEmitted = 0) then
+      match s.phase with
+      | .inFlight =>
+        some { phase := .idle, hostSeq := s.hostSeq, cdspSeq := s.cdspSeq + 1, lastCmd? := none }
+      | .draining =>
+        if s.hostSeq = s.cdspSeq + 1 then
+          some { phase := .draining, hostSeq := s.hostSeq, cdspSeq := s.cdspSeq + 1, lastCmd? := none }
+        else
+          none
+      | .idle => none
+      | .stopped => none
     else
       none
-  | .idle => none
-  | .draining => none
-  | .stopped => none
 
 /-- Host requests shutdown. Legal from `idle` (nothing outstanding → `stopped` immediately) or
     `inFlight` (the outstanding step must still be retired → `draining`). -/
@@ -181,12 +203,16 @@ def requestShutdown (s : DoorbellState) : Option DoorbellState :=
   | .draining => none
   | .stopped => none
 
-/-- CDSP acknowledges shutdown. From `draining` with a step still outstanding, the acknowledgement
-    retires that step. From `stopped` it is a no-op success. -/
+/-- CDSP acknowledges shutdown. From `draining` only once the outstanding step has already been
+    retired (`hostSeq = cdspSeq` and no posted command); an unretired step must go through
+    `completeStep` first. From `stopped` it is a no-op success. -/
 def ackShutdown (s : DoorbellState) : Option DoorbellState :=
   match s.phase with
   | .draining =>
-      some { phase := .stopped, hostSeq := s.hostSeq, cdspSeq := s.hostSeq, lastCmd? := none }
+    if s.hostSeq = s.cdspSeq ∧ s.lastCmd? = none then
+      some { phase := .stopped, hostSeq := s.hostSeq, cdspSeq := s.cdspSeq, lastCmd? := none }
+    else
+      none
   | .stopped => some s
   | .idle => none
   | .inFlight => none

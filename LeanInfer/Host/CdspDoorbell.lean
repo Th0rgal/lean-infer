@@ -23,7 +23,10 @@ structure DoorbellTransport where
   complete : Nat → IO StepCompletion
   shutdown : IO Unit
 
-/-- Session: fixed config, the slot, and the transport behind it. -/
+/-- Session: fixed config, the slot, and the transport behind it.
+
+    Single-owner and non-reentrant: one thread calls `submitStep`, `awaitStep`,
+    `runStepWithEngramPrefetch` and `close`. Overlapping calls race on `state`. -/
 structure DoorbellSession where
   cfg       : DoorbellConfig
   state     : IO.Ref DoorbellState
@@ -60,17 +63,23 @@ def DoorbellSession.submitStep (sess : DoorbellSession) (cmd : StepCmd) : IO Doo
       sess.state.set s
       throw e
 
-/-- Block until the CDSP replies to the in-flight step, then retire it. A reply whose `seq` is not
-    `hostSeq` is refused by `completeStep` and the slot stays `inFlight`. -/
+/-- Block until the CDSP replies to the outstanding step, then retire it.
+
+    Legal in `.inFlight`, and in `.draining` while `hostSeq = cdspSeq + 1`. `completeStep` is
+    committed before a non-zero `status` is reported, so a DSP error still retires the slot.
+    A reply `completeStep` refuses leaves the slot unchanged. -/
 def DoorbellSession.awaitStep (sess : DoorbellSession) : IO (StepCompletion × DoorbellState) := do
   let s ← sess.state.get
-  if s.phase != .inFlight then
+  let awaiting := s.phase == .inFlight || (s.phase == .draining && s.hostSeq == s.cdspSeq + 1)
+  if !awaiting then
     throw (doorbellError "await with nothing in flight")
   let done ← sess.transport.complete s.hostSeq
   match LeanInfer.Contracts.completeStep s done with
   | none => throw (doorbellError s!"completion seq {done.seq} rejected")
   | some s' =>
     sess.state.set s'
+    if done.status != 0 then
+      throw (doorbellError s!"CDSP step failed (status {done.status})")
     return (done, s')
 
 /-- Overlap one Engram prefetch with one doorbell step.
@@ -89,26 +98,60 @@ def DoorbellSession.runStepWithEngramPrefetch (sess : DoorbellSession) (sh : Eng
     throw e
   let rows ← match ← IO.wait task with
     | .ok rs => pure rs
-    | .error e => throw e
+    | .error e =>
+      try
+        discard <| sess.awaitStep
+      catch _ =>
+        pure ()
+      throw e
   let (done, _) ← sess.awaitStep
   return (rows, done)
 
-/-- Stop the session: request shutdown, let the CDSP acknowledge, and leave the slot `stopped`. -/
+/-- Stop the session.
+
+    `.inFlight` moves to `.draining`, retires the outstanding step, then shuts the transport down.
+    `.draining` retires a still-open step the same way. `.idle` shuts the transport down with the
+    slot untouched. `.stopped` is committed only after `transport.shutdown` returns, so a failed
+    shutdown leaves `.idle` or a quiescent `.draining` and can be retried. -/
 def DoorbellSession.close (sess : DoorbellSession) : IO DoorbellState := do
   let s ← sess.state.get
-  match LeanInfer.Contracts.requestShutdown s with
-  | none => throw (doorbellError "shutdown rejected")
-  | some s' =>
-    sess.state.set s'
-    match LeanInfer.Contracts.ackShutdown s' with
-    | none => throw (doorbellError "shutdown ack rejected")
-    | some s'' =>
+  match s.phase with
+  | .inFlight =>
+    match LeanInfer.Contracts.requestShutdown s with
+    | none => throw (doorbellError "shutdown rejected")
+    | some sDrain =>
+      sess.state.set sDrain
+      discard <| sess.awaitStep
       sess.transport.shutdown
-      sess.state.set s''
-      return s''
+      let sAfter ← sess.state.get
+      match LeanInfer.Contracts.ackShutdown sAfter with
+      | none => throw (doorbellError "shutdown ack rejected")
+      | some sStop =>
+        sess.state.set sStop
+        return sStop
+  | .idle =>
+    sess.transport.shutdown
+    let sNow ← sess.state.get
+    match LeanInfer.Contracts.requestShutdown sNow with
+    | none => throw (doorbellError "shutdown rejected")
+    | some sStop =>
+      sess.state.set sStop
+      return sStop
+  | .draining =>
+    if s.hostSeq == s.cdspSeq + 1 then
+      discard <| sess.awaitStep
+    sess.transport.shutdown
+    let sAfter ← sess.state.get
+    match LeanInfer.Contracts.ackShutdown sAfter with
+    | none => throw (doorbellError "shutdown ack rejected")
+    | some sStop =>
+      sess.state.set sStop
+      return sStop
+  | .stopped => throw (doorbellError "shutdown rejected")
 
 /-- In-memory transport. `submit` records the command; `complete` replies with that command's
-    sequence and `status = 0`; `shutdown` only flips a flag. No FastRPC, no C. -/
+    sequence and `status = 0` unless shutdown has already run, in which case it refuses.
+    `shutdown` drops the posted command and marks the transport stopped. No FastRPC, no C. -/
 def mkLoopbackTransport : IO DoorbellTransport := do
   let posted : IO.Ref (Option (StepCmd × Nat)) ← IO.mkRef none
   let stopped : IO.Ref Bool ← IO.mkRef false
@@ -118,6 +161,8 @@ def mkLoopbackTransport : IO DoorbellTransport := do
         throw (doorbellError "loopback is shut down")
       posted.set (some (cmd, seq))
     complete := fun seq => do
+      if (← stopped.get) then
+        throw (doorbellError "loopback is shut down")
       match (← posted.get) with
       | some (cmd, postedSeq) =>
         if postedSeq != seq then
@@ -125,7 +170,9 @@ def mkLoopbackTransport : IO DoorbellTransport := do
         posted.set none
         return { seq := seq, status := 0, tokensEmitted := cmd.batchTokens }
       | none => throw (doorbellError "loopback has nothing posted")
-    shutdown := stopped.set true
+    shutdown := do
+      posted.set none
+      stopped.set true
   }
 
 end LeanInfer.Host
