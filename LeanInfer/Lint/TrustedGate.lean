@@ -133,17 +133,33 @@ def checkLeanHygiene (relPath content : String) : List String :=
     ("ofReduceNat", "forbidden Lean.ofReduceNat"),
     ("trustCompiler", "forbidden Lean.trustCompiler")
   ]
-  forbiddenTokens.filterMap fun (badTok, msg) =>
+  let squashed := String.ofList (clean.toList.filter (fun c => !c.isWhitespace))
+  let nat := "nat" ++ "ive"
+  let plusHit := ((squashed.splitOn ("+" ++ nat)).drop 1).any fun rest =>
+    match rest.toList.head? with
+    | some c => !isIdentChar c
+    | none => true
+  let assignHit := ((squashed.splitOn (nat ++ ":=")).dropLast).any fun before =>
+    match before.toList.getLast? with
+    | some c => !isIdentChar c
+    | none => true
+  let nativeOpt :=
+    if plusHit || assignHit then
+      [relPath ++ ": forbidden native-evaluation decide option (Lean.ofReduceBool TCB)"]
+    else []
+  (forbiddenTokens.filterMap fun (badTok, msg) =>
     if toks.contains badTok then
       some s!"{relPath}: {msg} (`{badTok}`)"
     else
-      none
+      none) ++ nativeOpt
 
 /-- Whitespace-normalized Core `LeanInfer/` import layering check. -/
 def checkCoreLayering (relPath content : String) : List String :=
   let isCore :=
     relPath == "LeanInfer.lean" ||
     relPath == "LeanInfer/Spec.lean" ||
+    relPath.startsWith "LeanInfer/Contracts/" ||
+    relPath.startsWith "LeanInfer/Pack/" ||
     relPath.startsWith "LeanInfer/IR/" ||
     relPath.startsWith "LeanInfer/Targets/" ||
     relPath.startsWith "LeanInfer/Planner/" ||
@@ -238,6 +254,21 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       let txt ← IO.FS.readFile (repoRoot / rel)
       errors := errors ++ checkLeanHygiene rel txt
       errors := errors ++ checkCoreLayering rel txt
+
+  -- 4. Every proof module must be imported by `LeanInferProofs.lean`, which runs the enumerated audit
+  let rootPath := repoRoot / "LeanInferProofs.lean"
+  if !(← rootPath.pathExists) then
+    errors := errors ++ ["Missing LeanInferProofs.lean (axiom-audit root)"]
+  else
+    let rootTxt := stripLeanCommentsAndStrings (← IO.FS.readFile rootPath)
+    let rootLines := rootTxt.splitOn "\n" |>.map (fun l => (l.splitOn " ").filter (!·.isEmpty))
+    if !(rootLines.any (fun ws => ws == ["#verify_lean_infer_axioms_all"])) then
+      errors := errors ++ ["LeanInferProofs.lean does not run #verify_lean_infer_axioms_all"]
+    for rel in allFiles do
+      if rel.startsWith "LeanInfer/Proofs/" && rel.endsWith ".lean" then
+        let modName := ((String.ofList (rel.toList.take (rel.length - 5))).replace "/" ".")
+        if !(rootLines.any (fun ws => ws == ["import", modName])) then
+          errors := errors ++ [s!"{rel}: proof module not imported by LeanInferProofs.lean (escapes the axiom audit)"]
 
   return errors
 

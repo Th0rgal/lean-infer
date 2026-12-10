@@ -22,9 +22,11 @@ lean_lib «LeanInfer» where
   globs := #[
     .one `LeanInfer,
     .one `LeanInfer.Spec,
+    .submodules `LeanInfer.Contracts,
     .submodules `LeanInfer.IR,
     .submodules `LeanInfer.Targets,
     .submodules `LeanInfer.Planner,
+    .submodules `LeanInfer.Pack,
     .submodules `LeanInfer.Models,
     .submodules `LeanInfer.Lint,
     .submodules `LeanInfer.Driver
@@ -55,6 +57,13 @@ lean_lib «LeanInferProofs» where
   roots := #[`LeanInferProofs]
   globs := #[.one `LeanInferProofs, .submodules `LeanInfer.Proofs]
 
+/-- Opt-in Wave 2 offline packer (`BF16 + Hessian → .linfer`) with `safetensors` / importance-matrix
+    readers, Hessian-aware group-64 quantization, and a memory-bounded container emitter
+    (`lake build LeanInferPacker`). -/
+lean_lib «LeanInferPacker» where
+  roots := #[`LeanInfer.Packer]
+  globs := #[.submodules `LeanInfer.Packer]
+
 @[default_target]
 lean_exe «linfer» where
   root := `LeanInfer.Driver.Main
@@ -65,5 +74,10 @@ lean_exe «linfer-hexagon-emit» where
   supportInterpreter := false
 
 lean_exe «linfer-cpu-test» where
-  root := `LeanInfer.Cpu.TileRef
+  root := `LeanInfer.Cpu.CpuTestCli
+  supportInterpreter := false
+
+/-- Opt-in Wave 2 offline packer CLI (`linfer-pack selftest | pack | inspect`). -/
+lean_exe «linfer-pack» where
+  root := `LeanInfer.Packer.PackCli
   supportInterpreter := false

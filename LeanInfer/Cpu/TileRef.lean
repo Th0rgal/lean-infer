@@ -22,8 +22,9 @@ Super-tile geometry (`BlockGraph.lean` canonical Wave 2 `.linfer` layout):
   * `[0, superTilePlaneBytes)`: `64` packed groups (`2048 / 1536 / 1024 B`, 128-byte aligned),
   * `[superTilePlaneBytes, superTileBytes)`: `64` little-endian IEEE-754 binary16 scales (`128 B`,
     one exact 1024-bit HVX vector).
-- Every `Qwen4-35B-A3B` 2D projection dimension (`64, 128, 256, 512, 2048, 4096, 8192, 12288, 248320`)
-  is an exact multiple of `64` (`0%` padding waste).
+- Most `Qwen4-35B-A3B` 2D projection dimensions (`64, 128, 256, 512, 2048, 4096, 8192, 12288, 248320`)
+  are exact multiples of `64`; the HC bridge `hc_down_inject [8192, 260]` is not and is zero-padded
+  to `[8192, 320]` by `LeanInfer.Packer.padMatrix` (`QuantFormat.tiledBytes` uses `padTo64`).
 -/
 
 namespace LeanInfer.Cpu
@@ -212,6 +213,7 @@ def superTileScaleBytes : Nat := 128  -- 64 x 2 B IEEE binary16 scales
 /-- Reference HMX super-tile weight formats. -/
 inductive TileFmt where
   | hq4
+  | hq8
   | hq3Had
   | hq2Had
   deriving Repr, DecidableEq, Inhabited, BEq
@@ -220,21 +222,25 @@ namespace TileFmt
 
 def name : TileFmt → String
   | .hq4 => "HQ4"
+  | .hq8 => "HQ8"
   | .hq3Had => "HQ3_HAD"
   | .hq2Had => "HQ2_HAD"
 
 def bits : TileFmt → Nat
   | .hq4 => 4
+  | .hq8 => 8
   | .hq3Had => 3
   | .hq2Had => 2
 
 def grid : TileFmt → QuantGrid
-  | .hq4    => { levels := 16, offset := -8.0, symmetric := false }  -- [-8, 7]
-  | .hq3Had => { levels := 8,  offset := -4.0, symmetric := false }  -- [-4, 3]
-  | .hq2Had => { levels := 4,  offset := -1.5, symmetric := true }   -- {±0.5, ±1.5}
+  | .hq4    => { levels := 16,  offset := -8.0,  symmetric := false }  -- [-8, 7]
+  | .hq8    => { levels := 256, offset := -128.0, symmetric := false } -- [-128, 127]
+  | .hq3Had => { levels := 8,  offset := -4.0,  symmetric := false }  -- [-4, 3]
+  | .hq2Had => { levels := 4,  offset := -1.5,  symmetric := true }   -- {±0.5, ±1.5}
 
 def rotated : TileFmt → Bool
   | .hq4 => false
+  | .hq8 => false
   | _ => true
 
 /-- Packed code bytes of one 64-weight group (`32 / 24 / 16 B`). -/
@@ -243,11 +249,12 @@ def groupBytes (f : TileFmt) : Nat := 8 * f.bits
 /-- Packed code bytes of one `64 x 64` super-tile (`64` groups = `2048 / 1536 / 1024 B`). -/
 def superTilePlaneBytes (f : TileFmt) : Nat := superTileGroups * f.groupBytes
 
-/-- Complete on-disk byte size of one `64 x 64` super-tile (`planes + 128 B` inline FP16 scales = `2176 / 1664 / 1152 B`). -/
+/-- Complete on-disk byte size of one `64 x 64` super-tile (`planes + 128 B` of IEEE binary16 group-64 scales = `2176 / 1664 / 1152 B`). -/
 def superTileTotalBytes (f : TileFmt) : Nat := f.superTilePlaneBytes + superTileScaleBytes
 
 def toQuantFormat : TileFmt → QuantFormat
   | .hq4 => .hq4Tile
+  | .hq8 => .hq8Tile
   | .hq3Had => .hq3Had
   | .hq2Had => .hq2Had
 
@@ -347,7 +354,7 @@ def superTileShapeOk (rows cols : Nat) : Bool :=
   rows > 0 && cols > 0 && rows % superTileRows == 0 && cols % superTileCols == 0
 
 /-- Quantize + pack a row-major `[rows, cols]` matrix into self-contained `64 x 64` super-tile bytes
-    with inline FP16 scales (`128 B` per super-tile). -/
+    with IEEE binary16 group-64 scales (`128 B` per super-tile). -/
 def quantizeTile? (fmt : TileFmt) (w : Array Float) (rows cols : Nat)
     (hadBlock : Nat := 64) : Option PackedTile := do
   if !superTileShapeOk rows cols || w.size != rows * cols then none
@@ -661,12 +668,14 @@ def runCpuTileSelfTests : IO Bool := do
   ok := (← testPage) && ok
   return ok
 
-end LeanInfer.Cpu
-
-def main : IO UInt32 := do
-  if ← LeanInfer.Cpu.runCpuTileSelfTests then
+/-- `linfer-cpu-test` entry point (root-namespace `main` lives in `LeanInfer.Cpu.CpuTestCli` so
+    modules that import this reference can define their own entry point). -/
+def cpuTestCli : IO UInt32 := do
+  if ← runCpuTileSelfTests then
     IO.println "[linfer-cpu-test] PASS"
     return 0
   else
     IO.println "[linfer-cpu-test] FAIL"
     return 1
+
+end LeanInfer.Cpu

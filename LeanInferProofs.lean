@@ -4,4 +4,8 @@ import LeanInfer.Proofs.VaBankProofs
 import LeanInfer.Proofs.DirectIoProofs
 import LeanInfer.Proofs.HexagonFreestandingProofs
 import LeanInfer.Proofs.Mutants
+import LeanInfer.Proofs.SwizzleProofs
+import LeanInfer.Proofs.Wave2Proofs
 import LeanInfer.Proofs.AxiomAudit
+
+#verify_lean_infer_axioms_all

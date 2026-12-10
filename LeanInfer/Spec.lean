@@ -3,6 +3,7 @@ import LeanInfer.Targets.TargetProfile
 import LeanInfer.Planner.SramArena
 import LeanInfer.Planner.VaBanks
 import LeanInfer.Planner.DirectIo
+import LeanInfer.Pack.SwizzleMath
 import LeanNative.Backend.LLVMAst
 
 /-!
@@ -22,6 +23,7 @@ namespace LeanInfer.Spec
 open LeanInfer.IR
 open LeanInfer.Targets
 open LeanInfer.Planner
+open LeanInfer.Pack
 open LeanNative.Backend.LLVMAst
 
 /-- Two SRAM byte intervals `[a.offset, a.endOffset)` and `[b.offset, b.endOffset)` do not overlap. -/
@@ -188,5 +190,30 @@ def FreestandingCDSPModuleSound
   (m.externs.map (·.name)).Nodup ∧
   (∀ ext ∈ m.externs, ext ∈ allowedExterns) ∧
   (∀ fn ∈ m.fns, ∀ blk ∈ fn.blocks, ∀ ins ∈ blk.body, AllowedCDSPInstr m ins)
+
+/-! ## Wave 2 — Clean-Slate `.linfer` Tile-Swizzle & Walsh-Hadamard Contracts -/
+
+/-- Top-level HMX Super-Tile Swizzle Contract:
+    for every row `r` of a `64 x 64` 4-tile super-tile, the HMX `2 x 2` crouton schedule
+    (`4 x 32x32` sub-tiles accumulated in depth-4 K-chunks, inline FP16 row scales) computes
+    exactly the row-major scaled integer dot product. -/
+def TileSwizzleEquiv
+    (level : Fin 64 → Fin 64 → Int)
+    (scale : Fin 64 → Int)
+    (x : Fin 64 → Int)
+    (r : Fin 64) : Prop :=
+  hmxFourSubtileRowDot level scale x r = superTileRowDot level scale x r
+
+/-- Top-level Walsh-Hadamard Rotation Contract (part 1):
+    the unnormalized integer Fast Walsh-Hadamard Transform is an involution up to `2^k`. -/
+def FwhtInvolution (k : Nat) (v : HVec k) : Prop :=
+  HVec.fwht (HVec.fwht v) = HVec.scale (pow2 k) v
+
+/-- Top-level Walsh-Hadamard Rotation Contract (part 2):
+    rotating both operands preserves the inner product up to the `2^k` scale factor, so the
+    `HQ2_HAD` / `HQ3_HAD` rotated-domain dot product equals the original-domain dot product
+    after the single `1 / 2^k` normalization applied at pack time and at activation time. -/
+def FwhtInnerProductInvariant (k : Nat) (w x : HVec k) : Prop :=
+  HVec.dot (HVec.fwht w) (HVec.fwht x) = pow2 k * HVec.dot w x
 
 end LeanInfer.Spec
