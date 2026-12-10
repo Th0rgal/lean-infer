@@ -1,7 +1,7 @@
 # Spec Card — Wave 3 (part 2): Host `O_DIRECT` Shim & Engram Row I/O
 
 - **Files**
-  - `c/linfer_host_shim.c` (new trusted C, 80 lines, locked in `TRUSTED.md`)
+  - `c/linfer_host_shim.c` (new trusted C, 77 lines, locked in `TRUSTED.md`)
   - `LeanInfer/Host/OdirectFfi.lean` (new: the only `@[extern]` module in the tree)
   - `LeanInfer/Host/EngramIo.lean` (new: `EngramShard.{openPath, readRow, prefetch, prefetchAsync}`)
   - `LeanInfer/Host/HostTestCli.lean` (new `linfer-host-test` executable)
@@ -15,7 +15,7 @@
 | **Planned reads only** | `EngramShard.readRow` | Every read is the `DirectIoReadReq` from `planEngramPageRead` (proved sound in `planEngramPageRead_sound`): one 4096 B page at a page-aligned offset inside the file, then the row's slot of that page. |
 | **Fail closed** | `linfer_odirect_pread` | Exactly `len` bytes or an IO error. Rejects non-4096-multiple offsets and lengths, `len = 0`, `len > 1 MiB`, offset overflow and EOF. Never returns partial data or falls back to buffered I/O. |
 | **No page cache** | `linfer_odirect_open` | `O_RDONLY \| O_DIRECT \| O_CLOEXEC` (confirmed by `strace`), through a 4096-aligned bounce buffer. |
-| **Closed FFI surface** | `linfer lint` (`checkFfiBindings`) | `extern` may appear only in `LeanInfer/Host/OdirectFfi.lean`; there every `extern` token is an `@[extern "sym"]` attribute, no symbol is bound twice, and the bound symbols equal the shim's `LEAN_EXPORT` symbols. |
+| **Closed FFI surface** | `linfer lint` (`checkFfiBindings`) | `extern` may appear only in `LeanInfer/Host/OdirectFfi.lean`; there every `extern` token is an `@[extern "sym"]` attribute, no symbol is bound twice, the bound symbols equal the shim's `LEAN_EXPORT` symbols, and each export's C parameter count equals its Lean binder count. |
 | **Layering** | `checkCoreLayering` | Core never imports `LeanInfer.Host`, `LeanInferHost` or `LeanSys`. |
 | **Axiom audit** | `LeanInfer/Audit/Host.lean` | Every constant of the `linfer-host-test` closure depends only on `propext`, `Classical.choice`, `Quot.sound`. |
 
@@ -24,7 +24,7 @@
 - **Build:** 14 targets, 179 jobs, 0 warnings.
 - **Audits:** `LeanInferProofs` `1752` constants (`740` theorems, `25` modules); `Driver` `1324` / `15`; `Cpu` `888` / `10`; `Hexagon` `1081` / `11`; `Packer` `1675` / `11`; `Host` `544` / `6`.
 - **`linfer-host-test`:** `15/15`. A synthetic 3-page shard (130 rows, last page partly filled) is read back row by row through `O_DIRECT` and matches exactly. Also checked: parallel prefetch (4 workers, input order), async prefetch task, raw 4096 B page; and rejection of misaligned offset and length, zero length, `> 1 MiB`, past-EOF and EOF-straddling reads, out-of-range row and head, short and missing files.
-- **Negative controls (lint fails):** an `@[extern]` in `EngramIo.lean`; binding a symbol the shim does not export (and leaving an export unbound); `@[inline, extern "…"]` attribute-list form; `import LeanInfer.Host.EngramIo` from `LeanInfer/Planner/DirectIo.lean`.
+- **Negative controls (lint fails):** an `@[extern]` in `EngramIo.lean`; binding a symbol the shim does not export (and leaving an export unbound); `@[inline, extern "…"]` attribute-list form; a C export with an extra `IO` world parameter (arity mismatch); `import LeanInfer.Host.EngramIo` from `LeanInfer/Planner/DirectIo.lean`.
 - `linfer lint`, `linfer-cpu-test` (`71`), `linfer-pack selftest` (`66`) pass.
 
 ## Not covered

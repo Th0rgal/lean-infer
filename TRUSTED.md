@@ -28,12 +28,13 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim
 
-`c/linfer_host_shim.c`, 80 lines, fnv1a64=0x75a820f4708066e2
+`c/linfer_host_shim.c`, 77 lines, fnv1a64=0x58d480e86b2fbc48
 
 - **Does:** Four Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_size`,
   `linfer_odirect_pread`, `linfer_odirect_close`) bound by `LeanInfer/Host/OdirectFfi.lean`, the
   only module allowed to declare `@[extern]`. `linfer lint` checks that the bound symbols equal the
-  shim's `LEAN_EXPORT` symbols and that every `extern` token there is an `@[extern "sym"]` attribute.
+  shim's `LEAN_EXPORT` symbols, that every `extern` token there is an `@[extern "sym"]` attribute, and
+  that each export takes as many C parameters as its Lean binding has binders (no `IO` world argument).
   Built with `-Wall -Wextra -Werror` into `liblinfer_host_shim.a`.
 - **Trusted:** Files are opened `O_RDONLY | O_DIRECT | O_CLOEXEC` (no page-cache fill; the open fails
   where `O_DIRECT` is unavailable, never silently falling back to buffered I/O). `pread` returns a

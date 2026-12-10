@@ -4,6 +4,7 @@
  * Every read is page-aligned (offset and length multiples of 4096), bounded by LINFER_MAX_READ,
  * staged through a 4096-aligned bounce buffer (O_DIRECT user-buffer rule) and must be complete:
  * short reads (EOF) and misaligned requests fail closed with an IO error, never partial data.
+ * Signatures follow the Lean v4.36 `IO` FFI convention: no world argument, scalars unboxed.
  */
 #ifndef __APPLE__
 #define _GNU_SOURCE
@@ -27,8 +28,7 @@ static lean_obj_res linfer_err(const char *what, int e) {
 }
 
 /* Open `path` read-only with O_DIRECT (no page-cache fill). Fails closed where O_DIRECT is absent. */
-LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path, lean_obj_arg w) {
-    (void)w;
+LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path) {
 #ifdef O_DIRECT
     int fd = open(lean_string_cstr(path), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (fd < 0) return linfer_err("open(O_DIRECT) failed", errno);
@@ -40,8 +40,7 @@ LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path, lean_obj_arg w
 }
 
 /* Size in bytes of the open file `fd` (fstat). */
-LEAN_EXPORT lean_obj_res linfer_odirect_size(uint32_t fd, lean_obj_arg w) {
-    (void)w;
+LEAN_EXPORT lean_obj_res linfer_odirect_size(uint32_t fd) {
     struct stat st;
     if (fstat((int)fd, &st) != 0) return linfer_err("fstat failed", errno);
     if (st.st_size < 0) return linfer_err("negative file size", EINVAL);
@@ -50,8 +49,7 @@ LEAN_EXPORT lean_obj_res linfer_odirect_size(uint32_t fd, lean_obj_arg w) {
 
 /* Read exactly `len` bytes at `off` into a fresh ByteArray. Requires off % 4096 == 0,
  * len % 4096 == 0 and 0 < len <= LINFER_MAX_READ; any short read is an error. */
-LEAN_EXPORT lean_obj_res linfer_odirect_pread(uint32_t fd, uint64_t off, size_t len, lean_obj_arg w) {
-    (void)w;
+LEAN_EXPORT lean_obj_res linfer_odirect_pread(uint32_t fd, uint64_t off, size_t len) {
     if (len == 0 || len > LINFER_MAX_READ || len % LINFER_PAGE != 0 || off % LINFER_PAGE != 0)
         return linfer_err("misaligned or oversized O_DIRECT read", EINVAL);
     if (off > (uint64_t)INT64_MAX - len) return linfer_err("offset overflow", EOVERFLOW);
@@ -73,8 +71,7 @@ LEAN_EXPORT lean_obj_res linfer_odirect_pread(uint32_t fd, uint64_t off, size_t 
 }
 
 /* Close `fd`. */
-LEAN_EXPORT lean_obj_res linfer_odirect_close(uint32_t fd, lean_obj_arg w) {
-    (void)w;
+LEAN_EXPORT lean_obj_res linfer_odirect_close(uint32_t fd) {
     if (close((int)fd) != 0) return linfer_err("close failed", errno);
     return lean_io_result_mk_ok(lean_box(0));
 }

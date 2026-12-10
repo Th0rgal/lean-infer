@@ -169,8 +169,30 @@ def cExportSymbols (content : String) : List String :=
     | sym :: _ :: _ => some sym
     | _ => none
 
+/-- `(symbol, arity)` of each `@[extern "sym"] opaque name binders : IO T` declaration: the number of
+    binder names before ` : IO` (Lean v4.36 passes no world argument to `IO` externs). -/
+def leanExternArities (content : String) : List (String × Nat) :=
+  ((content.splitOn "@[extern \"").drop 1).filterMap fun part =>
+    match part.splitOn "\"]" with
+    | sym :: rest :: _ =>
+      let decl := ((rest.splitOn " : IO").headD "")
+      let groups := (decl.splitOn "(").drop 1
+      some (sym, groups.foldl (fun n g =>
+        n + (((g.splitOn ":").headD "").splitOn " " |>.filter (!·.isEmpty)).length) 0)
+    | _ => none
+
+/-- `(symbol, arity)` of each `LEAN_EXPORT lean_obj_res sym(params)` definition of a C shim. -/
+def cExportArities (content : String) : List (String × Nat) :=
+  ((content.splitOn "\nLEAN_EXPORT lean_obj_res ").drop 1).filterMap fun part =>
+    match part.splitOn "(" with
+    | sym :: rest :: _ =>
+      let params := ((rest.splitOn ")").headD "").trimAscii.toString
+      some (sym, if params.isEmpty || params == "void" then 0 else (params.splitOn ",").length)
+    | _ => none
+
 /-- FFI gate: every `extern` token of `ffiBindingModule` is an `@[extern "sym"]` attribute, no
-    symbol is bound twice, and the bound symbols are exactly the shim's exports. -/
+    symbol is bound twice, the bound symbols are exactly the shim's exports, and each C export takes
+    exactly as many parameters as its Lean binding has binders. -/
 def checkFfiBindings (leanSrc cSrc : String) : List String :=
   let syms := leanExternSymbols leanSrc
   let exports := cExportSymbols cSrc
@@ -184,7 +206,12 @@ def checkFfiBindings (leanSrc cSrc : String) : List String :=
   (syms.filter (!exports.contains ·)).map (fun x =>
     s!"{ffiBindingModule}: extern `{x}` is not exported by {ffiShimFile}") ++
   (exports.filter (!syms.contains ·)).map (fun x =>
-    s!"{ffiShimFile}: export `{x}` is not bound in {ffiBindingModule}")
+    s!"{ffiShimFile}: export `{x}` is not bound in {ffiBindingModule}") ++
+  (leanExternArities leanSrc).filterMap (fun (x, n) =>
+    match (cExportArities cSrc).lookup x with
+    | some m => if m != n then
+        some s!"{ffiShimFile}: `{x}` takes {m} C parameters but its Lean binding has {n}" else none
+    | none => none)
 
 /-- Module name of a repo-relative `.lean` path (`LeanInfer/Pack/X.lean` ↦ `LeanInfer.Pack.X`). -/
 def modNameOfPath (rel : String) : String :=
