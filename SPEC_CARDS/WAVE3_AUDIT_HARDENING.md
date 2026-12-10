@@ -98,3 +98,16 @@ is `' '`, `'\t'`, `'\n'`, `'\r'` only (not VT/FF).
 | **Core layering uses the import header** | `checkCoreLayering` | Forbidden Core imports are read from `parseImports` (the whole token-level header), not the first `import` of each line, so `import LeanInfer.IR.BlockGraph import LeanInfer.Host.EngramIo` and `import\n  LeanInfer.Host.EngramIo` are both caught. |
 
 - **Negative controls (lint fails):** `@[simp «]», init evil]`, `import LeanInfer.IR.BlockGraph import LeanInfer.Host.EngramIo`, `import\n  LeanInfer.Host.EngramIo`, `attribute\r\n[init f] x`, `trivial#eval IO.println "PWN"`. `xs @ [a, b]` and `def my_attribute [Inhabited α]` raise no attribute error.
+
+### Review `22e5772a` (CHANGES): guillemet-escaped module names
+
+`isModuleNameChar` accepts `«` and `»`, so `import LeanInfer.Proofs.«AuditCore»` and
+`import LeanInfer.«Host».EngramIo` were collected verbatim. `startsWith "LeanInfer"` then succeeded
+without equaling `LeanInfer.Proofs.AuditCore` or starting with `LeanInfer.Host`.
+
+| Property | Where | Statement |
+|---|---|---|
+| **Guillemets stripped from import names** | `splitHeader` | Each collected module token is stored as `(t.replace "«" "").replace "»" ""`. The result must be non-empty and must not start with `.`; otherwise the header ends. `parseImports` and `checkCoreLayering` therefore see `LeanInfer.Proofs.AuditCore` and `LeanInfer.Host.EngramIo`. |
+| **Guillemet attributes stay off the allowlist** | `checkLeanHygiene` | `attributeNames` keeps the raw name (`init«evil»`). That string is not in `allowedAttributes`, so `@[init«evil»]` is a forbidden attribute. |
+
+- **Negative controls (lint fails, exit 1):** `import LeanInfer.Proofs.«AuditCore»` (re-exports `Lean`); `import LeanInfer.«Host».EngramIo` in a Core file (`checkCoreLayering`); `@[init«evil»]` (forbidden attribute).

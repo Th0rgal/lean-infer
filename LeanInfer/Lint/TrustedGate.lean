@@ -161,7 +161,10 @@ private def isModuleNameChar (c : Char) : Bool :=
 /-- Imported module names of comment- and string-stripped Lean source: every module of the whole
     whitespace-token header (`prelude`/`module`, then `import`, `public import`, `meta import`,
     `import all`, any number of modules per `import`, arbitrary line breaks). The header ends at
-    the first keyword or non-identifier token, exactly where Lean's header parser stops. -/
+    the first keyword or non-identifier token, exactly where Lean's header parser stops.
+    Guillemets are stripped from each collected name (`LeanInfer.Proofs.«AuditCore»` and
+    `LeanInfer.«Host».EngramIo` compare as `LeanInfer.Proofs.AuditCore` and `LeanInfer.Host.EngramIo`);
+    an empty name or one that starts with `.` after stripping ends the header. -/
 def splitHeader (clean : String) : List String × List String :=
   let toks := wsWords clean
   let rec go : List String → Bool → List String → List String × List String
@@ -171,9 +174,12 @@ def splitHeader (clean : String) : List String × List String :=
       else if t == "prelude" || t == "module" then go ts inImport acc
       else if (t == "public" || t == "meta") && ts.head? == some "import" then go ts inImport acc
       else if t == "all" && inImport then go ts true acc
-      else if inImport && !headerEndKeywords.contains t && t.all isModuleNameChar &&
-          !t.startsWith "." then
-        go ts true (t :: acc)
+      else if inImport && !headerEndKeywords.contains t && t.all isModuleNameChar then
+        let m := (t.replace "«" "").replace "»" ""
+        if !m.isEmpty && !m.startsWith "." then
+          go ts true (m :: acc)
+        else
+          (acc.reverse, t :: ts)
       else (acc.reverse, t :: ts)
   go toks false []
 
