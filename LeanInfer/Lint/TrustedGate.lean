@@ -127,13 +127,28 @@ def ffiBindingModule : String := "LeanInfer/Host/OdirectFfi.lean"
 /-- The trusted C file that must define exactly the symbols bound by `ffiBindingModule`. -/
 def ffiShimFile : String := "c/linfer_host_shim.c"
 
+/-- Imported module names of comment- and string-stripped Lean source. -/
+def parseImports (clean : String) : List String :=
+  (clean.splitOn "\n").filterMap fun l =>
+    match (l.splitOn " ").filter (!·.isEmpty) with
+    | ["import", m] => some m
+    | _ => none
+
+/-- The only modules allowed to define `elab` commands (the axiom-audit commands). They must be
+    line- and FNV-locked in `TRUSTED.md`, since they implement the audit itself. -/
+def auditElabModules : List String :=
+  ["LeanInfer/Proofs/AuditCore.lean", "LeanInfer/Proofs/AxiomAudit.lean"]
+
 /-- Check one `.lean` source file for forbidden axioms, FFI smuggling, `#eval`, `unsafe`, and `sorry`.
-    `extern` is allowed only in `ffiBindingModule` (checked separately by `checkFfiBindings`).
+    `extern` is allowed only in `ffiBindingModule` (checked separately by `checkFfiBindings`), and
+    `elab` only in `auditElabModules`; all other metaprogramming that runs code at elaboration time
+    (`run_cmd`, `macro`, `syntax`, `initialize`, `evalConst`, …) is banned everywhere.
     Zero self-exemptions: string literals in `TrustedGate.lean` are stripped by `stripLeanCommentsAndStrings`. -/
 def checkLeanHygiene (relPath content : String) : List String :=
   let clean := stripLeanCommentsAndStrings content
   let toks := tokenizeCleanLean clean
   let toks := if relPath == ffiBindingModule then toks.filter (· != "extern") else toks
+  let toks := if auditElabModules.contains relPath then toks.filter (· != "elab") else toks
   let forbiddenTokens : List (String × String) := [
     ("sorry", "forbidden sorry proof hole"),
     ("sorryAx", "forbidden sorryAx axiom"),
@@ -149,9 +164,34 @@ def checkLeanHygiene (relPath content : String) : List String :=
     ("trustCompiler", "forbidden Lean.trustCompiler"),
     ("native", "forbidden native-evaluation option (`decide +native` / `native := true`, Lean.ofReduceBool TCB)"),
     ("bv_decide", "forbidden bv_decide (Lean.ofReduceBool TCB)"),
-    ("skipKernelTC", "forbidden debug.skipKernelTC (bypasses the kernel)")
+    ("skipKernelTC", "forbidden debug.skipKernelTC (bypasses the kernel)"),
+    ("run_cmd", "forbidden elaboration-time code execution (`run_cmd`)"),
+    ("run_elab", "forbidden elaboration-time code execution (`run_elab`)"),
+    ("run_meta", "forbidden elaboration-time code execution (`run_meta`)"),
+    ("elab", "forbidden custom elaborator (`elab`; allowed only in the locked audit modules)"),
+    ("elab_rules", "forbidden custom elaborator (`elab_rules`)"),
+    ("macro", "forbidden user macro (`macro`)"),
+    ("macro_rules", "forbidden user macro (`macro_rules`)"),
+    ("syntax", "forbidden user syntax extension (`syntax`)"),
+    ("initialize", "forbidden module initializer (`initialize`)"),
+    ("builtin_initialize", "forbidden module initializer (`builtin_initialize`)"),
+    ("runParserCategory", "forbidden elaboration-time parsing (`runParserCategory`)"),
+    ("evalExpr", "forbidden elaboration-time evaluation (`evalExpr`)"),
+    ("evalConst", "forbidden elaboration-time evaluation (`evalConst`)"),
+    ("addDecl", "forbidden direct environment extension (`addDecl`)"),
+    ("addAndCompile", "forbidden direct environment extension (`addAndCompile`)"),
+    ("by_elab", "forbidden term elaborator (`by_elab`)"),
+    ("simproc", "forbidden user simproc (`simproc`)"),
+    ("simproc_decl", "forbidden user simproc (`simproc_decl`)"),
+    ("dsimproc", "forbidden user simproc (`dsimproc`)"),
+    ("dsimproc_decl", "forbidden user simproc (`dsimproc_decl`)")
   ]
-  forbiddenTokens.filterMap fun (badTok, msg) =>
+  let leanImport :=
+    if auditElabModules.contains relPath then []
+    else if (parseImports clean).any (fun m => m == "Lean" || m.startsWith "Lean.") then
+      [s!"{relPath}: `import Lean` is allowed only in the axiom-audit modules"]
+    else []
+  leanImport ++ forbiddenTokens.filterMap fun (badTok, msg) =>
     if toks.contains badTok then
       some s!"{relPath}: {msg} (`{badTok}`)"
     else
@@ -218,13 +258,6 @@ def checkFfiBindings (leanSrc cSrc : String) : List String :=
 /-- Module name of a repo-relative `.lean` path (`LeanInfer/Pack/X.lean` ↦ `LeanInfer.Pack.X`). -/
 def modNameOfPath (rel : String) : String :=
   (String.ofList (rel.toList.take (rel.length - 5))).replace "/" "."
-
-/-- Imported module names of comment- and string-stripped Lean source. -/
-def parseImports (clean : String) : List String :=
-  (clean.splitOn "\n").filterMap fun l =>
-    match (l.splitOn " ").filter (!·.isEmpty) with
-    | ["import", m] => some m
-    | _ => none
 
 /-- Transitive import closure of `roots` within the repository import graph (fuel-bounded). -/
 def importClosure (graph : List (String × List String)) (roots : List String) : List String :=
@@ -341,6 +374,9 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       errors := errors ++ checkCoreLayering rel txt
 
   -- 3b. The only FFI bindings are those of `ffiBindingModule`, matching the shim's exports exactly
+  for m in auditElabModules do
+    if !(manifest.any (·.relPath == m)) then
+      errors := errors ++ [s!"{m}: axiom-audit module must be locked in TRUSTED.md"]
   if !(manifest.any (·.relPath == ffiBindingModule)) then
     errors := errors ++ [s!"{ffiBindingModule}: FFI binding module must be locked in TRUSTED.md"]
   if (← (repoRoot / ffiBindingModule).pathExists) && (← (repoRoot / ffiShimFile).pathExists) then

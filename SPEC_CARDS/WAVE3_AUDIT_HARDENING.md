@@ -36,3 +36,16 @@
 - One-layer `hexagon-sim` vs `LeanInferCpu` vs BF16 parity (cosine `>= 0.9995`) and WikiText-2 PPL (`< 5.25`): need the Qwen4 weights on `dgx-spark` (`/mnt/spark-vault`, root-only).
 - The byte-level decoder `decodeAndValidateLinferDirectory?` is not modeled (tested only).
 - Reconcile `Qwen4.hcBridgeBytes` (`86` `hc_down_inject` tensors) with the real tensor list.
+
+## Follow-up (Wave 3 part 3): elaboration-time code execution
+
+From review `d0f56896` (PR #4), minor finding 2: the `extern` / `implemented_by` bans were textual, so
+elaboration-time metaprogramming could assemble a forbidden attribute from strings.
+
+| Property | Where | Statement |
+|---|---|---|
+| **No elaboration-time code outside the audit** | `checkLeanHygiene` | Tokens `run_cmd`, `run_elab`, `run_meta`, `by_elab`, `elab`, `elab_rules`, `macro`, `macro_rules`, `syntax`, `initialize`, `builtin_initialize`, `simproc`, `simproc_decl`, `dsimproc`, `dsimproc_decl`, `runParserCategory`, `evalExpr`, `evalConst`, `addDecl`, `addAndCompile` are rejected in every Lean file. `import Lean` (or `Lean.*`) is rejected outside `LeanInfer/Proofs/{AuditCore,AxiomAudit}.lean`. |
+| **Audit modules locked** | `TRUSTED.md`, `runLintGates` | `AuditCore.lean` and `AxiomAudit.lean` (the only files allowed `elab` and `import Lean`) are line- and FNV-locked; lint fails if either is unlisted or stale. |
+
+- **Negative controls (lint fails):** each of `run_cmd`, `macro`, `syntax`, `initialize`, `elab`, `simproc` appended to `LeanInfer/Planner/DirectIo.lean`; `import Lean` in `LeanInfer/Cpu/TileRef.lean`; a one-line edit to `AuditCore.lean`.
+- `linfer-host-test` cleanup now attempts removal of both temp files independently, and also when writing them fails.
