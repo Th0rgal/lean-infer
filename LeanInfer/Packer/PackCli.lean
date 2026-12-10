@@ -112,18 +112,23 @@ private def buildImatrixLegacyFile
     `imatrix.datasets`, and one `<name>.in_sum2` / `<name>.counts` F32 tensor pair per entry).
     `withCounts = false` omits the `.counts` tensors to exercise the fail-closed path.
 
-    `flatDims = true` writes the **flat 1-D** shapes (`[cols * nmat]` / `[nmat]`) that current
-    `llama.cpp` emits, as observed on the real artifacts on `dgx-spark`; the default writes the
-    2-D `[cols, nmat]` / `[1, nmat]` shapes of the pinned `imatrix.cpp` checkout.
+    `llama.cpp` allocates `in_sum2` as `[cols, nmat]`, `counts` as `[1, nmat]` and `in_sum` as
+    `[cols, nmat]`, and the GGUF writer stores `ggml_n_dims` dimensions, i.e. it drops trailing
+    singleton dimensions. `ggmlNDims = true` reproduces that: a dense weight (`nmat = 1`) is written
+    `[cols]` / `[1]`, a merged MoE weight stays `[cols, nmat]` / `[1, nmat]`. The default writes the
+    uncollapsed logical 2-D shapes; `flatDims = true` writes `[cols * nmat]` / `[nmat]`, a shape
+    real files never contain for `nmat > 1` but which the reader accepts (same row-major payload).
     `realistic = true` additionally writes `imatrix.chunk_size` (u32) and `imatrix.stats_schema`
-    (array of 12 strings) plus the per-weight `.in_sum` / `.stats` filler tensors, i.e. the exact
-    5-KV / 4-tensors-per-weight shape of `qwen3asr.imatrix.*.gguf`.
+    (array of 12 strings) plus the per-weight `.in_sum` / `.stats` (`[12]`) filler tensors, i.e. the
+    5-KV / 4-tensors-per-weight shape of `qwen3asr.imatrix.*.gguf`; `withNextn = true` adds the
+    conditional sixth KV `imatrix.n_layer_nextn` (u32).
     `sumDimsOverride` / `cntDimsOverride` inject arbitrary dims for fail-closed coverage. -/
 private def buildImatrixGgufFile
     (entries : Array (String × Array (Array Float) × Array Float))
     (typeStr : String := "imatrix") (version : Nat := 3) (withCounts : Bool := true)
     (sumType : Nat := 0) (kvType : Nat := 8)
     (flatDims : Bool := false) (realistic : Bool := false) (chunkCount : Nat := 3)
+    (ggmlNDims : Bool := false) (withNextn : Bool := false)
     (sumDimsOverride : Option (Array Nat) := none)
     (cntDimsOverride : Option (Array Nat) := none) : ByteArray :=
   Id.run do
@@ -153,6 +158,13 @@ private def buildImatrixGgufFile
                      "gain", "h_norm", "l2_dist", "cossim", "pearson", "covariance"] do
         kv := pushStr kv schema
       kvCount := 5
+    if withNextn then
+      kv := pushStr kv "imatrix.n_layer_nextn"
+      kv := pushU32 kv 4
+      kv := pushU32 kv 1
+      kvCount := kvCount + 1
+    let collapse := fun (d : Array Nat) =>
+      if ggmlNDims && d.size == 2 && d[1]! == 1 then #[d[0]!] else d
     -- real GGUF aligns every tensor payload to `general.alignment` (32 B by default)
     let padTo32 := fun (b : ByteArray) => Id.run do
       let mut padded := b
@@ -165,8 +177,9 @@ private def buildImatrixGgufFile
     for (name, blocks, counts) in entries do
       let nmat := blocks.size
       let cols := if nmat == 0 then 0 else blocks[0]!.size
-      let sumDims := sumDimsOverride.getD (if flatDims then #[cols * nmat] else #[cols, nmat])
-      let cntDims := cntDimsOverride.getD (if flatDims then #[nmat] else #[1, nmat])
+      let sumDims := sumDimsOverride.getD (if flatDims then #[cols * nmat] else collapse #[cols, nmat])
+      let cntDims := cntDimsOverride.getD (if flatDims then #[nmat] else collapse #[1, nmat])
+      let inSumDims := if flatDims then #[cols * nmat] else collapse #[cols, nmat]
       data := padTo32 data
       let sumOff := data.size
       infos := pushStr infos (name ++ ".in_sum2")
@@ -195,8 +208,9 @@ private def buildImatrixGgufFile
         data := padTo32 data
         let inSumOff := data.size
         infos := pushStr infos (name ++ ".in_sum")
-        infos := pushU32 infos 1
-        infos := pushU64 infos (UInt64.ofNat (cols * nmat))
+        infos := pushU32 infos (UInt32.ofNat inSumDims.size)
+        for d in inSumDims do
+          infos := pushU64 infos (UInt64.ofNat d)
         infos := pushU32 infos 0
         infos := pushU64 infos (UInt64.ofNat inSumOff)
         for _ in [0:cols * nmat] do
@@ -374,16 +388,35 @@ private def testImatrix : IO Bool := do
      | .ok es => match es[0]? with
        | some e => e.blocks.size == 1 && e.blocks[0]!.size == 64 && e.blocks[0]!.all (fun v => v == 1.0)
        | none => false)) && ok
-  -- Current `llama.cpp` layout, as read from the real artifacts on `dgx-spark`
-  -- (`qwen3asr.imatrix.audio+text-bilingual.gguf`): flat 1-D dims, 5 KVs including
-  -- `imatrix.stats_schema`, and four tensors per weight (`.in_sum2`, `.counts`, `.in_sum`, `.stats`).
+  -- Real `llama.cpp` layout (`ggml_n_dims` trailing-singleton collapse), as read from
+  -- `qwen3asr.imatrix.audio+text-bilingual.gguf` on `dgx-spark`: dense `[cols]` / `[1]`, MoE
+  -- `[cols, nmat]` / `[1, nmat]`, 6 KVs, and four tensors per weight.
+  let real := buildImatrixGgufFile
+    #[("blk.0.attn_q", #[vals.map (fun v => v * 5.0)], #[5.0]),
+      ("blk.0.ffn_gate_exps",
+        #[vals.map (fun v => v * 2.0), vals2.map (fun v => v * 4.0)], #[2.0, 4.0])]
+    (ggmlNDims := true) (realistic := true) (withNextn := true) (chunkCount := 38)
+  match parseImatrix real with
+  | .error e => ok := (← check "gguf imatrix parses the ggml_n_dims-collapsed layout" false e) && ok
+  | .ok entries =>
+    match entries.find? (fun e => e.name == "blk.0.attn_q"),
+          entries.find? (fun e => e.name == "blk.0.ffn_gate_exps") with
+    | some d, some m =>
+      ok := (← check "collapsed gguf imatrix: dense [cols]/[1] and MoE [cols, nmat]/[1, nmat]"
+        (entries.size == 2 && d.blocks.size == 1 && d.ncall == 38 &&
+         maxAbsDiff d.blocks[0]! vals < 1.0e-5 && m.blocks.size == 2 &&
+         maxAbsDiff m.blocks[0]! vals < 1.0e-5 && maxAbsDiff m.blocks[1]! vals2 < 1.0e-5)
+        s!"Δ∞={maxAbsDiff d.blocks[0]! vals}") && ok
+    | _, _ => ok := (← check "collapsed gguf imatrix entries present" false) && ok
+  -- Flat `[cols * nmat]` / `[nmat]` for `nmat > 1` does not occur in real files; accepted because
+  -- the payload is the same row-major array.
   let flat := buildImatrixGgufFile
     #[("blk.0.attn_q", #[vals.map (fun v => v * 5.0)], #[5.0]),
       ("blk.0.ffn_gate_exps",
         #[vals.map (fun v => v * 2.0), vals2.map (fun v => v * 4.0)], #[2.0, 4.0])]
     (flatDims := true) (realistic := true) (chunkCount := 38)
   match parseImatrix flat with
-  | .error e => ok := (← check "gguf imatrix parses the flat 1-D current-llama.cpp layout" false e) && ok
+  | .error e => ok := (← check "gguf imatrix parses the flat 1-D layout" false e) && ok
   | .ok entries =>
     match entries.find? (fun e => e.name == "blk.0.attn_q"),
           entries.find? (fun e => e.name == "blk.0.ffn_gate_exps") with

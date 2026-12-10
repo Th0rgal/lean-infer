@@ -22,6 +22,7 @@ lean_lib «LeanInfer» where
   globs := #[
     .one `LeanInfer,
     .one `LeanInfer.Spec,
+    .submodules `LeanInfer.Contracts,
     .submodules `LeanInfer.IR,
     .submodules `LeanInfer.Targets,
     .submodules `LeanInfer.Planner,

@@ -5,8 +5,10 @@ Provides total, `Float`-free mathematical definitions (`Nat` / `Int` / `Fin` / b
 used by `LeanInfer.Spec` and `LeanInferProofs` (`0 import Lean`, `0 sorryAx`, `0 native_decide`):
 
 1. **Group-64 Bit-Plane & Nibble Codec (`HQ4` 4-bit nibbles, `HQ3_HAD` 3-plane LSB, `HQ2_HAD` 2-plane LSB)**:
-   Matches the exact byte/bit layout in `LeanInfer/Cpu/TileRef.lean` (`packGroup64` / `unpackGroup64`)
-   and `c/hexagon_v79_kernels.c` (`linfer_hmx_gemm_qtile`).
+   Intended to match the byte/bit layout of `LeanInfer/Cpu/TileRef.lean` (`packGroup64` / `unpackGroup64`).
+   That correspondence is checked by executable differential tests (`linfer-cpu-test`), not by a kernel
+   proof; the Hexagon C leaf kernels do not exist yet (only prototypes in `c/linfer_abi.h`). Both gaps
+   are listed in `TRUSTED.md`.
 2. **HMX `64 x 64` Super-Tile vs `2 x 2` (`4 x 32x32`) Crouton Sub-Tile + Depth-4 K-Chunk Accumulation**:
    Models row-major `64 x 64` scaled integer dot product vs decomposing each super-tile into 4 `32 x 32`
    HMX tiles (`(qr, qc) ∈ {0, 1} x {0, 1}`), each accumulated across `8` K-chunks of `4` MACs (`32 = 8 x 4`).
@@ -134,6 +136,29 @@ def hmxFourSubtileRowDot
   let right32 := hmxSubtile32x32CroutonRow level x qr ⟨1, by decide⟩ lr
   scale r * left32 + scale r * right32
 
+/-! ### Super-tile storage order
+
+A `64 x 64` super-tile holds its codes **row-major by group**: code `(r, c)` lives at storage index
+`64 r + c` (row `r` is one contiguous group of 64 codes, exactly as `TileRef.groupPlaneOffset`
+places group `r` at `r * groupBytes`). The HMX schedule reads the packed buffer through this map. -/
+
+/-- Storage index of code `(r, c)` inside one super-tile. -/
+def storageIdx (r c : Fin 64) : Fin 4096 := ⟨64 * r.val + c.val, by omega⟩
+
+/-- Row of storage index `i`. -/
+def storageRow (i : Fin 4096) : Fin 64 := ⟨i.val / 64, by omega⟩
+
+/-- Column of storage index `i`. -/
+def storageCol (i : Fin 4096) : Fin 64 := ⟨i.val % 64, Nat.mod_lt _ (by decide)⟩
+
+/-- HMX crouton schedule reading codes straight from the packed super-tile storage. -/
+def hmxStorageRowDot
+    (packed : Fin 4096 → Int)
+    (scale : Fin 64 → Int)
+    (x : Fin 64 → Int)
+    (r : Fin 64) : Int :=
+  hmxFourSubtileRowDot (fun row col => packed (storageIdx row col)) scale x r
+
 /-- Multi-super-tile `[64 * rowTiles, 64 * colTiles]` row-major reference GEMV at `(rb, rInTile)`. -/
 def multiSuperTileGemvRef
     (colTiles : Nat)
@@ -183,7 +208,9 @@ def dot : {k : Nat} → HVec k → HVec k → Int
   | _ + 1, .node a0 a1, .node b0 b1 => dot a0 b0 + dot a1 b1
 
 /-- Unnormalized integer Fast Walsh-Hadamard Transform (`H_0 = [1]`, `H_{k+1} = [[H_k, H_k], [H_k, -H_k]]`).
-    Matches `LeanInfer.Cpu.fwhtInPlace` butterfly stages `(u + v, u - v)` up to normalization `1 / √(2^k)`. -/
+    The `Float` reference `LeanInfer.Cpu.fwhtStage` / `fwhtNormalized?` (`LeanInfer/Cpu/RefEval.lean`)
+    applies the same `(u + v, u - v)` butterflies and then scales by `1 / √(2^k)`; that link (and Float
+    rounding) is outside this model and is listed in `TRUSTED.md`. -/
 def fwht : {k : Nat} → HVec k → HVec k
   | 0, .scalar a => .scalar a
   | _ + 1, .node lo hi =>

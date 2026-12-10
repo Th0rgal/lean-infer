@@ -33,18 +33,18 @@ Offline packer input plumbing for Wave 2 (`BF16 + Hessian → .linfer`):
   with F32 tensors per weight: `<name>.in_sum2` and `<name>.counts`. The importance vector of matrix
   `m` is `in_sum2[m, ·] / counts[m]`.
 
-  Two writer generations are accepted, because both are in the wild and the pinned
-  `tools/imatrix/imatrix.cpp` checkout is **not** what produced the real artifacts:
-  * pinned checkout — 2-D shapes `[cols, nmat]` / `[1, nmat]` (`ggml_new_tensor_2d`);
-  * current `llama.cpp` — flat 1-D shapes `[cols * nmat]` / `[nmat]`, plus a fifth metadata entry
-    `imatrix.stats_schema` (array of 12 strings) and two extra per-weight tensors `<name>.in_sum` and
-    `<name>.stats`, which this reader ignores. Both shapes were read directly from
-    `qwen3asr.imatrix.audio+text-bilingual.gguf` on `dgx-spark` (GGUF v3, 784 tensors, 5 KVs,
-    `chunk_count = 38`, `chunk_size = 4096`, first weight `blk.0.attn_k.weight` with
-    `in_sum2` dims `[2048]`, `counts` dims `[1]`, `in_sum` dims `[2048]`, `stats` dims `[12]`).
+  `llama.cpp` allocates `in_sum2` as `[cols, nmat]` and `counts` as `[1, nmat]`; the GGUF writer
+  stores `ggml_n_dims` dimensions, dropping trailing singletons. So a dense weight (`nmat = 1`) is
+  on disk as `[cols]` / `[1]` and a merged MoE weight stays `[cols, nmat]` / `[1, nmat]`. Read from
+  `qwen3asr.imatrix.audio+text-bilingual.gguf` on `dgx-spark` (GGUF v3, 784 tensors, 5 KVs,
+  `chunk_count = 38`, `chunk_size = 4096`, first weight `blk.0.attn_k.weight` with `in_sum2` dims
+  `[2048]`, `counts` dims `[1]`, `in_sum` dims `[2048]`, `stats` dims `[12]`). Recent writers add
+  `imatrix.stats_schema` (12 strings), an optional `imatrix.n_layer_nextn`, and the extra
+  per-weight tensors `<name>.in_sum` / `<name>.stats`, all ignored here.
 
-  Both generations store the same row-major payload, so block `m` is values `[m * cols, (m + 1) * cols)`
-  in either case; every other dimension combination is rejected.
+  The reader accepts `[cols, nmat]` and `[nval]` for `in_sum2` and `[1, nmat]` and `[nmat]` for
+  `counts`. All store the same row-major payload, so block `m` is values `[m * cols, (m + 1) * cols)`;
+  every other dimension combination is rejected.
 
 `nmat > 1` occurs for merged 3-D (MoE) tensors, where one GGUF entry carries one block per expert;
 entries therefore expose `blocks : Array (Array Float)` and `PackPlanEntry.expert` selects a block.
@@ -582,15 +582,10 @@ def parseGgufHeader? (buf : ByteArray) : Except String GgufHeader :=
 
 /-- Resolve `(cols, nmat)` for one `<name>.in_sum2` / `<name>.counts` tensor pair.
 
-    Two `llama.cpp` writer generations are accepted, because both are in the wild:
-
-    * the pinned checkout (`tools/imatrix/imatrix.cpp`) writes `ggml_new_tensor_2d` shapes
-      `[cols, nmat]` and `[1, nmat]`;
-    * current `llama.cpp` — the producer of the real artifacts on `dgx-spark`
-      (`qwen3asr.imatrix.*.gguf`, `voxtral.imatrix.*.gguf`) — writes **flat 1-D** shapes
-      `[cols * nmat]` and `[nmat]`.
-
-    Both store the same row-major payload, so block `m` is always values `[m * cols, (m + 1) * cols)`.
+    `llama.cpp` allocates `[cols, nmat]` / `[1, nmat]` and the GGUF writer drops trailing singleton
+    dimensions (`ggml_n_dims`), so dense weights appear as `[cols]` / `[1]` and MoE weights stay 2-D.
+    The 1-D `[nval]` / `[nmat]` forms are therefore accepted for any `nmat` dividing `nval`. All forms
+    store the same row-major payload, so block `m` is always values `[m * cols, (m + 1) * cols)`.
     Every other dimension combination is rejected. -/
 private def imatrixDims? (base : String) (sumDims cntDims : Array Nat) :
     Except String (Nat × Nat) :=

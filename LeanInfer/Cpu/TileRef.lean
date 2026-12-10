@@ -248,7 +248,7 @@ def groupBytes (f : TileFmt) : Nat := 8 * f.bits
 /-- Packed code bytes of one `64 x 64` super-tile (`64` groups = `2048 / 1536 / 1024 B`). -/
 def superTilePlaneBytes (f : TileFmt) : Nat := superTileGroups * f.groupBytes
 
-/-- Complete on-disk byte size of one `64 x 64` super-tile (`planes + 128 B` inline FP16 scales = `2176 / 1664 / 1152 B`). -/
+/-- Complete on-disk byte size of one `64 x 64` super-tile (`planes + 128 B` of IEEE binary16 group-64 scales = `2176 / 1664 / 1152 B`). -/
 def superTileTotalBytes (f : TileFmt) : Nat := f.superTilePlaneBytes + superTileScaleBytes
 
 def toQuantFormat : TileFmt → QuantFormat
@@ -353,7 +353,7 @@ def superTileShapeOk (rows cols : Nat) : Bool :=
   rows > 0 && cols > 0 && rows % superTileRows == 0 && cols % superTileCols == 0
 
 /-- Quantize + pack a row-major `[rows, cols]` matrix into self-contained `64 x 64` super-tile bytes
-    with inline FP16 scales (`128 B` per super-tile). -/
+    with IEEE binary16 group-64 scales (`128 B` per super-tile). -/
 def quantizeTile? (fmt : TileFmt) (w : Array Float) (rows cols : Nat)
     (hadBlock : Nat := 64) : Option PackedTile := do
   if !superTileShapeOk rows cols || w.size != rows * cols then none

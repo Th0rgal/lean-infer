@@ -6,14 +6,16 @@ import LeanInfer.Proofs.DirectIoProofs
 import LeanInfer.Proofs.HexagonFreestandingProofs
 import LeanInfer.Proofs.Mutants
 import LeanInfer.Proofs.SwizzleProofs
+import LeanInfer.Proofs.Wave2Proofs
 
 /-!
 # In-Kernel Transitive Axiom Gate (`LeanInfer.Proofs.AxiomAudit`)
 
-Executes `Lean.collectAxioms` at compile time across every Wave 1 soundness, non-vacuity,
-validator-iff, freestanding lowering, and two-sided negative mutant refutation theorem.
-Fails compilation unless every listed theorem depends exclusively on Lean's three standard
-propositional/quotient/choice principles (`[propext, Classical.choice, Quot.sound]`).
+Executes `Lean.collectAxioms` at compile time on **every** non-internal theorem in the
+`LeanInfer.Proofs` namespace, enumerated from the environment (no hand list can miss a new
+theorem). The hand lists below are a required minimum: each must exist and be in the enumerated
+set, so a renamed or deleted headline theorem also fails the build. Compilation fails unless every
+theorem depends only on `[propext, Classical.choice, Quot.sound]`.
 -/
 
 namespace LeanInfer.Proofs
@@ -66,6 +68,18 @@ def wave2PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.hvec_dot_butterfly
   , ``LeanInfer.Proofs.fwht_dot
   , ``LeanInfer.Proofs.fwhtInnerProductInvariant_holds
+  , ``LeanInfer.Proofs.storageIdx_roundTrip
+  , ``LeanInfer.Proofs.tileStorageSwizzleEquiv_holds
+  , ``LeanInfer.Proofs.multiSuperTileGemvEquiv_holds
+  , ``LeanInfer.Proofs.hq4_roundTrip
+  , ``LeanInfer.Proofs.hq2_roundTrip
+  , ``LeanInfer.Proofs.hq3_roundTrip
+  , ``LeanInfer.Proofs.fwht_selfAdjoint
+  , ``LeanInfer.Proofs.colMajorStorageMutant_not_roundTrip
+  , ``LeanInfer.Proofs.hq4SwappedMutant_not_roundTrip
+  , ``LeanInfer.Proofs.hq3DroppedPlaneMutant_not_roundTrip
+  , ``LeanInfer.Proofs.lowerButterflyMutant_not_selfAdjoint
+  , ``LeanInfer.Proofs.oneHot_roundTrips
   ]
 
 def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Unit := do
@@ -83,13 +97,29 @@ def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Un
         throwError "[AxiomAudit] theorem {thm} depends on non-standard principle {ax}"
   logInfo m!"[AxiomAudit] Verified {thms.length} {label} pure-kernel theorems (only propext, Classical.choice, Quot.sound)"
 
+/-- Every non-internal theorem whose name lives under `LeanInfer.Proofs`, enumerated from the environment. -/
+def enumerateProofTheorems (env : Environment) : List Name :=
+  env.constants.fold (init := []) fun acc n ci =>
+    match ci with
+    | .thmInfo _ =>
+      if (`LeanInfer.Proofs).isPrefixOf n && !n.isInternal then n :: acc else acc
+    | _ => acc
+
 elab "#verify_lean_infer_axioms" : command => do
   verifyPureKernelAxioms "Wave 1" wave1PureKernelTheorems
 
 elab "#verify_lean_infer_axioms_wave2" : command => do
   verifyPureKernelAxioms "Wave 2" wave2PureKernelTheorems
 
+elab "#verify_lean_infer_axioms_all" : command => do
+  let all := enumerateProofTheorems (← getEnv)
+  for thm in wave1PureKernelTheorems ++ wave2PureKernelTheorems do
+    if !all.contains thm then
+      throwError "[AxiomAudit] required theorem {thm} not found by enumeration"
+  verifyPureKernelAxioms "enumerated LeanInfer.Proofs" all
+
 #verify_lean_infer_axioms
 #verify_lean_infer_axioms_wave2
+#verify_lean_infer_axioms_all
 
 end LeanInfer.Proofs

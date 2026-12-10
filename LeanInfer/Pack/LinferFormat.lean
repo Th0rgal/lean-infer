@@ -7,7 +7,7 @@ import LeanInfer.Planner.VaBanks
 
 Zero-GGUF hardware-native container format designed directly around:
 - 4096-byte UFS 4.0 / `O_DIRECT` page-aligned virtual-address banks (`< 2^31` signed-`i32`-safe on 32-bit CDSP),
-- 128-byte HVX-aligned `64 x 64` 4-tile HMX super-tiles (`1152 / 1664 / 2176 / 4224 B` with inline FP16 scales)
+- 128-byte HVX-aligned `64 x 64` 4-tile HMX super-tiles (`1152 / 1664 / 2176 / 4224 B` with `128 B` of binary16 group-64 scales; the Lean contracts model these scales as exact `Int`, see `TRUSTED.md`)
   and 128-byte-aligned `BF16` / `F32` small norm/router/conv parameters,
 - Reflected IEEE 802.3 CRC-32 integrity on header (`[0, 56)`), directory (`[64, dirEnd)`), and every tensor payload.
 

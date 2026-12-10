@@ -144,6 +144,7 @@ def checkCoreLayering (relPath content : String) : List String :=
   let isCore :=
     relPath == "LeanInfer.lean" ||
     relPath == "LeanInfer/Spec.lean" ||
+    relPath.startsWith "LeanInfer/Contracts/" ||
     relPath.startsWith "LeanInfer/IR/" ||
     relPath.startsWith "LeanInfer/Targets/" ||
     relPath.startsWith "LeanInfer/Planner/" ||
