@@ -476,19 +476,21 @@ def qsaFlashFn (cfg : QsaVtcmConfig) (batchTokens kvSeqLen activeBlockCount : Na
     }] }
 
 /-- Lower one QSA step.
-    Refuses an invalid `cfg`, `batchTokens` outside `1..maxBatchTokens`, a KV length past
-    `maxKvSeqLen`, more active blocks than `maxActiveBlocks`, or a length that does not fit in a
-    signed `i32`. Does not take `layerIdx`, `active_blocks`, or `tree_mask`: the host must accept
-    `planQsaStep` before it writes those buffers. One function, no `alloca`, no globals. -/
+    Refuses an invalid `cfg`, `batchTokens` outside `1..maxBatchTokens`, an extended cache
+    `kvSeqLen + batchTokens` past `maxKvSeqLen`, zero active blocks, more active blocks than
+    `maxActiveBlocks`, or a length that does not fit in a signed `i32`. Does not take `layerIdx`,
+    `active_blocks`, or `tree_mask`: the host must accept `planQsaStep` before it writes those
+    buffers. One function, no `alloca`, no globals. -/
 def lowerQsaFlashModule (target : TargetProfile) (cfg : QsaVtcmConfig)
     (batchTokens kvSeqLen activeBlockCount : Nat) : Option LLVMModule :=
   let i32Max := 2147483647
   if !decide cfg.valid || !(1 ≤ batchTokens) || !(batchTokens ≤ cfg.maxBatchTokens) ||
-      !(kvSeqLen ≤ cfg.maxKvSeqLen) || !(activeBlockCount ≤ cfg.maxActiveBlocks) ||
+      !(kvSeqLen + batchTokens ≤ cfg.maxKvSeqLen) || !(1 ≤ activeBlockCount) ||
+      !(activeBlockCount ≤ cfg.maxActiveBlocks) ||
       cfg.vtcmTotalBytes > i32Max ||
       cfg.qAndGateBytes > i32Max || cfg.kvNewBytes > i32Max ||
       cfg.scratchBytes > i32Max || cfg.attnOutBytes > i32Max ||
-      batchTokens > i32Max || kvSeqLen > i32Max || activeBlockCount > i32Max then
+      batchTokens > i32Max || kvSeqLen + batchTokens > i32Max || activeBlockCount > i32Max then
     none
   else
     some {

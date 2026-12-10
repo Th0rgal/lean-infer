@@ -11,9 +11,10 @@ One query head and its KV head. Leading `ropeDim` pairs are rotated, then both Q
 RMS-normalized. Scores are `q · k / sqrt(headDim)`, masked by the causal MTP tree, and mixed
 with online softmax. The sigmoid output gate scales the mixed value.
 
-`evalQsaDense?` materializes every selected score. `evalQsaOnlineFlash?` keeps a running
-`(m, l, acc)` and consumes the selected keys four at a time. An unselected KV block is never
-read. A non-causal mask is `none`.
+`evalQsaDense?` is an independent two-pass softmax: it stores every visible `(score, v)` pair,
+then rescales from the row max. `evalQsaOnlineFlash?` keeps a running `(m, l, acc)` and consumes
+the selected keys four at a time. An unselected KV block is never read. A non-causal mask is
+`none`. Keys before the new-token tile are cached history and stay visible.
 -/
 
 /-- One token: query, key, value, and the pre-sigmoid output-gate logit. -/
@@ -94,14 +95,18 @@ def maskIsCausal (mask : List (List Bool)) (n : Nat) : Bool :=
 def activePositions (blocks : List Nat) (kvLen : Nat) : List Nat :=
   blocks.flatMap fun b => (List.range 4).map (fun t => b * 4 + t) |>.filter (· < kvLen)
 
-/-- A key inside the new-token tile is gated by the MTP mask. A key past that tile is history. -/
-def qsaVisible (mask : List (List Bool)) (i p : Nat) : Bool :=
-  match mask[i]? with
-  | some row =>
-    match row[p]? with
-    | some vis => vis
-    | none => true
-  | none => false
+/-- A cached history key (`p < kvSeqLen`) is visible. A key in the new-token tile is gated by
+    the MTP mask at column `p - kvSeqLen`. Out of range is hidden. -/
+def qsaVisible (mask : List (List Bool)) (kvSeqLen i p : Nat) : Bool :=
+  if p < kvSeqLen then
+    true
+  else
+    match mask[i]? with
+    | some row =>
+      match row[p - kvSeqLen]? with
+      | some vis => vis
+      | none => false
+    | none => false
 
 def qsaInputsOk (queries keys values : Array QsaTok) (mask : List (List Bool))
     (cos sin : Array Float) (d ropeDim : Nat) : Bool :=
@@ -112,7 +117,10 @@ def qsaInputsOk (queries keys values : Array QsaTok) (mask : List (List Bool))
     values.all (fun t => qsaTokOk t d ropeDim) &&
     cos.size * 2 ≥ ropeDim && sin.size * 2 ≥ ropeDim
 
-/-- Dense scores over the selected positions, then one softmax per query. -/
+/-- Independent two-pass dense softmax over the selected positions.
+    Pass 1 stores every visible `(score, v)` and the row max. Pass 2 accumulates
+    `exp(score - max)` and the weighted values, then scales by the sigmoid gate.
+    It does not call `onlineInit`, `onlineAbsorb`, or `onlineFinish`. -/
 def evalQsaDense? (queries keys values : Array QsaTok) (cos sin : Array Float)
     (blocks : List Nat) (mask : List (List Bool)) (d ropeDim : Nat) :
     Option (Array (Array Float)) := do
@@ -120,17 +128,33 @@ def evalQsaDense? (queries keys values : Array QsaTok) (cos sin : Array Float)
     none
   else
     let n := queries.size
+    let kvSeqLen := keys.size - n
     let scale := 1.0 / Float.sqrt (Float.ofNat d)
     let qs := queries.map fun t => rmsNorm (applyRope t.q cos sin ropeDim) 1e-6
     let ks := keys.map fun t => rmsNorm (applyRope t.k cos sin ropeDim) 1e-6
     let poss := activePositions blocks keys.size
     let mut outs : Array (Array Float) := #[]
     for i in [0:n] do
-      let mut st := onlineInit d
+      let mut pairs : Array (Float × Array Float) := #[]
+      let mut maxScore := -1e30
       for p in poss do
-        if qsaVisible mask i p then
-          st := onlineAbsorb st (scale * qsaDot qs[i]! ks[p]!) values[p]!.v
-      outs := outs.push (onlineFinish st queries[i]!.gate)
+        if qsaVisible mask kvSeqLen i p then
+          let score := scale * qsaDot qs[i]! ks[p]!
+          pairs := pairs.push (score, values[p]!.v)
+          if score > maxScore then
+            maxScore := score
+      let mut denom := 0.0
+      let mut acc := Array.replicate d 0.0
+      for (score, v) in pairs do
+        let w := Float.exp (score - maxScore)
+        denom := denom + w
+        acc := qsaAdd acc (qsaScale w v)
+      let out :=
+        if denom == 0.0 then
+          Array.replicate d 0.0
+        else
+          qsaScale (sigmoid queries[i]!.gate / denom) acc
+      outs := outs.push out
     pure outs
 
 /-- Same attention, but the selected keys arrive as block-4 chunks.
@@ -142,6 +166,7 @@ def evalQsaOnlineFlash? (queries keys values : Array QsaTok) (cos sin : Array Fl
     none
   else
     let n := queries.size
+    let kvSeqLen := keys.size - n
     let scale := 1.0 / Float.sqrt (Float.ofNat d)
     let qs := queries.map fun t => rmsNorm (applyRope t.q cos sin ropeDim) 1e-6
     let ks := keys.map fun t => rmsNorm (applyRope t.k cos sin ropeDim) 1e-6
@@ -151,7 +176,7 @@ def evalQsaOnlineFlash? (queries keys values : Array QsaTok) (cos sin : Array Fl
       for b in blocks do
         for t in [0:4] do
           let p := b * 4 + t
-          if p < keys.size && qsaVisible mask i p then
+          if p < keys.size && qsaVisible mask kvSeqLen i p then
             st := onlineAbsorb st (scale * qsaDot qs[i]! ks[p]!) values[p]!.v
       outs := outs.push (onlineFinish st queries[i]!.gate)
     pure outs
@@ -246,5 +271,17 @@ def qsaSparsityIsolated : Bool :=
 def qsaNonCausalRefused : Bool :=
   (evalQsaDense? qsaRefToks qsaRefToks qsaRefToks qsaRefCos qsaRefSin qsaRefBlocks qsaRefFutureMask 4 2).isNone &&
     (evalQsaOnlineFlash? qsaRefToks qsaRefToks qsaRefToks qsaRefCos qsaRefSin qsaRefBlocks qsaRefFutureMask 4 2).isNone
+
+/-- `kvSeqLen = 4`, `batchTokens = 4`, 8 keys. Block 0 is cached history. Block 1 is the new
+    MTP tile and is gated by `qsaRefMtpMask`. -/
+def qsaHistoryAgrees : Bool :=
+  let hist := qsaRefToks.map fun t => { t with v := t.v.map (· + 0.25) }
+  let keys := hist ++ qsaRefToks
+  match evalQsaDense? qsaRefToks keys keys qsaRefCos qsaRefSin [0, 1] qsaRefMtpMask 4 2,
+      evalQsaOnlineFlash? qsaRefToks keys keys qsaRefCos qsaRefSin [0, 1] qsaRefMtpMask 4 2 with
+  | some dense, some flash =>
+    qsaMaxAbsDiffRows dense flash < 1e-5 && qsaRowsFinite dense && qsaRowsFinite flash &&
+      dense.size == 4
+  | _, _ => false
 
 end LeanInfer.Cpu

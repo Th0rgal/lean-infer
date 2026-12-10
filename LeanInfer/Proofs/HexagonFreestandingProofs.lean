@@ -519,13 +519,25 @@ theorem overActiveBlocks_lower_none :
       qwen4QsaBatchTokens qwen4QsaKvSeqLen 129 = none := by
   decide
 
-/-- Scratch is 64 KiB, under `64 * 4 * 128 * 4`. -/
+/-- Scratch is 128 KiB, under `205312`. -/
 def lowerUndersizedQsaScratchMutant : QsaVtcmConfig :=
-  { qwen4QsaCfg with scratchBytes := 64 * 1024 }
+  { qwen4QsaCfg with scratchBytes := 128 * 1024 }
 
 theorem undersizedQsaScratch_lower_none :
     lowerQsaFlashModule TargetProfile.sm8750HexagonV79 lowerUndersizedQsaScratchMutant
       qwen4QsaBatchTokens qwen4QsaKvSeqLen qwen4QsaActiveBlocks = none := by
+  decide
+
+/-- `kvSeqLen + batchTokens` is past `maxKvSeqLen`. -/
+theorem kvPlusBatchPastMax_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      1 1048576 1 = none := by
+  decide
+
+/-- Zero active blocks is not a schedule. -/
+theorem emptyActiveBlocks_lower_none :
+    lowerQsaFlashModule TargetProfile.sm8750HexagonV79 qwen4QsaCfg
+      qwen4QsaBatchTokens qwen4QsaKvSeqLen 0 = none := by
   decide
 
 end LeanInfer.Proofs

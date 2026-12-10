@@ -15,7 +15,7 @@ def main (args : List String) : IO UInt32 := do
     let deltanet := LeanInfer.Cpu.deltaNetAgrees && LeanInfer.Cpu.deltaNetBranchDiffers &&
       LeanInfer.Cpu.deltaNetFutureRefused && LeanInfer.Cpu.deltaNetFinite
     let qsa := LeanInfer.Cpu.qsaFlashAgrees && LeanInfer.Cpu.qsaSparsityIsolated &&
-      LeanInfer.Cpu.qsaNonCausalRefused
+      LeanInfer.Cpu.qsaNonCausalRefused && LeanInfer.Cpu.qsaHistoryAgrees
     if tiles && swizzle && codec && moe && deltanet && qsa then
       IO.println "[linfer-cpu-test] PASS"
       return 0

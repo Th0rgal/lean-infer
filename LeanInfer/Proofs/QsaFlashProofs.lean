@@ -34,14 +34,15 @@ theorem qsa_buffers_meet_floors (cfg : QsaVtcmConfig) (h : cfg.valid) :
     qsaAttnOutMinBytes cfg ≤ cfg.attnOutBytes ∧
     cfg.blockSize * cfg.maxActiveBlocks ≤ 512 := by
   unfold QsaVtcmConfig.valid at h
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hQ, hK, hS, hA, _, _, _, _, _, _, _, _, _, hTop, _⟩ := h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hQ, hK, hS, hA, _, _, _, _, _, _, _, _, _, hTop, _, _⟩ := h
   exact ⟨hQ, hK, hS, hA, hTop⟩
 
 private theorem plan_shape (cfg : QsaVtcmConfig) (layerIdx batchTokens kvSeqLen : Nat)
     (activeBlocks : List Nat) (treeMask : List (List Bool)) (plan : QsaStepPlan)
     (h : planQsaStep cfg layerIdx batchTokens kvSeqLen activeBlocks treeMask = some plan) :
     cfg.valid ∧ layerIdx < cfg.numLayers ∧ 1 ≤ batchTokens ∧ batchTokens ≤ cfg.maxBatchTokens ∧
-      kvSeqLen ≤ cfg.maxKvSeqLen ∧ activeBlocks.length ≤ cfg.maxActiveBlocks ∧
+      kvSeqLen + batchTokens ≤ cfg.maxKvSeqLen ∧
+      1 ≤ activeBlocks.length ∧ activeBlocks.length ≤ cfg.maxActiveBlocks ∧
       qsaBlocksDistinct activeBlocks ∧
       qsaBlocksInRange activeBlocks cfg.blockSize kvSeqLen batchTokens ∧
       qsaMaskShape treeMask batchTokens batchTokens ∧ qsaMaskCausal treeMask ∧
@@ -57,8 +58,8 @@ private theorem plan_shape (cfg : QsaVtcmConfig) (layerIdx batchTokens kvSeqLen 
   · rename_i hok
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
     cases h
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hValid, hLayer⟩, hLo⟩, hHi⟩, hKv⟩, hLen⟩, hDist⟩, hRange⟩, hShape⟩, hCausal⟩ := hok
-    exact ⟨hValid, hLayer, hLo, hHi, hKv, hLen, hDist, hRange, hShape, hCausal, rfl⟩
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hValid, hLayer⟩, hLo⟩, hHi⟩, hKv⟩, hNonempty⟩, hLen⟩, hDist⟩, hRange⟩, hShape⟩, hCausal⟩ := hok
+    exact ⟨hValid, hLayer, hLo, hHi, hKv, hNonempty, hLen, hDist, hRange, hShape, hCausal, rfl⟩
   · cases h
 
 theorem qsa_plan_causal_and_bounded (cfg : QsaVtcmConfig) (layerIdx batchTokens kvSeqLen : Nat)
@@ -66,14 +67,15 @@ theorem qsa_plan_causal_and_bounded (cfg : QsaVtcmConfig) (layerIdx batchTokens 
     (h : planQsaStep cfg layerIdx batchTokens kvSeqLen activeBlocks treeMask = some plan) :
     plan.layerIdx < cfg.numLayers ∧
     1 ≤ plan.batchTokens ∧ plan.batchTokens ≤ cfg.maxBatchTokens ∧
-    plan.activeBlocks.length ≤ cfg.maxActiveBlocks ∧
+    plan.kvSeqLen + plan.batchTokens ≤ cfg.maxKvSeqLen ∧
+    1 ≤ plan.activeBlocks.length ∧ plan.activeBlocks.length ≤ cfg.maxActiveBlocks ∧
     (∀ b ∈ plan.activeBlocks, b * cfg.blockSize < plan.kvSeqLen + plan.batchTokens) ∧
     (∀ i j, (hi : i < plan.treeMask.length) → (hj : j < (plan.treeMask[i]).length) →
       j > i → (plan.treeMask[i])[j] = false) := by
-  obtain ⟨_, hLayer, hLo, hHi, _, hLen, _, hRange, _, hCausal, hplan⟩ :=
+  obtain ⟨_, hLayer, hLo, hHi, hKv, hNonempty, hLen, _, hRange, _, hCausal, hplan⟩ :=
     plan_shape cfg layerIdx batchTokens kvSeqLen activeBlocks treeMask plan h
   subst hplan
-  refine ⟨hLayer, hLo, hHi, hLen, ?_, ?_⟩
+  refine ⟨hLayer, hLo, hHi, hKv, hNonempty, hLen, ?_, ?_⟩
   · intro b hb
     rw [qsaBlocksInRange, List.all_eq_true] at hRange
     have : decide (b * cfg.blockSize < kvSeqLen + batchTokens) = true := hRange b hb
@@ -90,7 +92,8 @@ theorem qsa_plan_causal_and_bounded (cfg : QsaVtcmConfig) (layerIdx batchTokens 
 /-- 10 QSA layers, 16 Q heads, 2 KV heads (GQA group 8), `headDim = 256`, `ropeDim = 64`.
     Block-4, top-512 (`128` blocks). Inside 8 MB (`3.75 MB` used):
     1 MB Q+gate (`≥ 64 * 16 * 256 * 4 = 1048576`), 128 KiB new K/V (`≥ 64 * 2 * 256 * 4 = 131072`),
-    2 MB scratch (`≥ 64 * 4 * 128 * 4 = 131072`), 512 KiB attention output (`= 64 * 16 * 256 * 2`). -/
+    2 MB scratch (`≥ 64 * 4 * 128 * 4 + 64 * (256 + 2) * 4 + 4 * 2 * 256 * 4 = 205312`),
+    512 KiB attention output (`= 64 * 16 * 256 * 2`). -/
 def qwen4QsaCfg : QsaVtcmConfig :=
   { vtcmTotalBytes := 8 * 1024 * 1024
     qAndGateBase := 0
@@ -180,9 +183,9 @@ def undersizedKvNewMutant : QsaVtcmConfig :=
 theorem undersizedKvNewMutant_refuted : ¬undersizedKvNewMutant.valid := by
   decide
 
-/-- Scratch is 64 KiB, under `64 * 4 * 128 * 4 = 131072`. -/
+/-- Scratch is 128 KiB, under `205312`. -/
 def undersizedQsaScratchMutant : QsaVtcmConfig :=
-  { qwen4QsaCfg with scratchBytes := 64 * 1024 }
+  { qwen4QsaCfg with scratchBytes := 128 * 1024 }
 
 theorem undersizedQsaScratchMutant_refuted : ¬undersizedQsaScratchMutant.valid := by
   decide
@@ -219,6 +222,16 @@ theorem nonCausalTreeMaskMutant_refuted :
 /-- Layer 10 is past the 10 QSA layers (`0..9`). -/
 theorem qsaLayerPastEndMutant_refuted :
     planQsaStep qwen4QsaCfg 10 1 8 [0] [[true]] = none := by
+  decide
+
+/-- `kvSeqLen + batchTokens = 1048577` is past `maxKvSeqLen`. -/
+theorem kvPlusBatchPastMaxMutant_refuted :
+    planQsaStep qwen4QsaCfg 0 1 (1048576) [0] [[true]] = none := by
+  decide
+
+/-- An empty active-block list would make the online softmax divide by `l = 0`. -/
+theorem emptyActiveBlocksMutant_refuted :
+    planQsaStep qwen4QsaCfg 0 1 8 [] [[true]] = none := by
   decide
 
 end LeanInfer.Proofs

@@ -108,10 +108,14 @@ def qsaQAndGateMinBytes (cfg : QsaVtcmConfig) : Nat :=
 def qsaKvNewMinBytes (cfg : QsaVtcmConfig) : Nat :=
   cfg.maxBatchTokens * cfg.numKvHeads * cfg.headDim * 2 * 2
 
-/-- FP32 bytes of the online-softmax scratch: one score per selected token of every query.
-    `scratchMinBytes cfg := cfg.maxBatchTokens * cfg.blockSize * cfg.maxActiveBlocks * 4`. -/
+/-- FP32 scores, FP32 online-softmax accumulators and `(m, l)` stats, plus one BF16 block-4 KV tile.
+    `scratchMinBytes cfg := maxBatchTokens * blockSize * maxActiveBlocks * 4
+      + maxBatchTokens * (headDim + 2) * 4
+      + blockSize * numKvHeads * headDim * 2 * 2`. -/
 def qsaScratchMinBytes (cfg : QsaVtcmConfig) : Nat :=
-  cfg.maxBatchTokens * cfg.blockSize * cfg.maxActiveBlocks * 4
+  cfg.maxBatchTokens * cfg.blockSize * cfg.maxActiveBlocks * 4 +
+    cfg.maxBatchTokens * (cfg.headDim + 2) * 4 +
+    cfg.blockSize * cfg.numKvHeads * cfg.headDim * 2 * 2
 
 /-- BF16 bytes of the attention output, one vector per query head.
     `attnOutMinBytes cfg := cfg.maxBatchTokens * cfg.numQHeads * cfg.headDim * 2`. -/
@@ -191,7 +195,8 @@ def QsaVtcmConfig.valid (cfg : QsaVtcmConfig) : Prop :=
   cfg.blockSize * cfg.maxActiveBlocks ≤ 512 ∧
   1 ≤ cfg.maxBatchTokens ∧
   cfg.maxBatchTokens ≤ 64 ∧
-  0 < cfg.maxKvSeqLen
+  0 < cfg.maxKvSeqLen ∧
+  cfg.maxKvSeqLen % cfg.blockSize = 0
 
 instance instDecidableQsaValid : DecidablePred QsaVtcmConfig.valid := fun cfg => by
   unfold QsaVtcmConfig.valid
@@ -210,14 +215,16 @@ structure QsaStepPlan where
 def qsaBlocksInRange (blocks : List Nat) (blockSize kvSeqLen batchTokens : Nat) : Bool :=
   blocks.all fun b => b * blockSize < kvSeqLen + batchTokens
 
-/-- Accept a step iff `cfg` is valid, the layer and lengths are in range, the active blocks are
-    pairwise distinct and start inside the extended cache, and `treeMask` is a causal
+/-- Accept a step iff `cfg` is valid, the layer and lengths are in range, the extended cache
+    `kvSeqLen + batchTokens` fits in `maxKvSeqLen`, at least one block is selected, the active
+    blocks are pairwise distinct and start inside the extended cache, and `treeMask` is a causal
     `batchTokens × batchTokens` matrix. -/
 def planQsaStep (cfg : QsaVtcmConfig) (layerIdx batchTokens kvSeqLen : Nat)
     (activeBlocks : List Nat) (treeMask : List (List Bool)) : Option QsaStepPlan :=
   if decide cfg.valid && decide (layerIdx < cfg.numLayers) &&
       decide (1 ≤ batchTokens) && decide (batchTokens ≤ cfg.maxBatchTokens) &&
-      decide (kvSeqLen ≤ cfg.maxKvSeqLen) &&
+      decide (kvSeqLen + batchTokens ≤ cfg.maxKvSeqLen) &&
+      decide (1 ≤ activeBlocks.length) &&
       decide (activeBlocks.length ≤ cfg.maxActiveBlocks) &&
       qsaBlocksDistinct activeBlocks &&
       qsaBlocksInRange activeBlocks cfg.blockSize kvSeqLen batchTokens &&
