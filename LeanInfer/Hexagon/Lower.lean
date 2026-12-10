@@ -4,6 +4,7 @@ import LeanInfer.Planner.SramArena
 import LeanInfer.Planner.VaBanks
 import LeanInfer.Spec
 import LeanInfer.Contracts.VtcmMoe
+import LeanInfer.Contracts.DeltaNet
 import LeanInfer.Hexagon.ABI
 import LeanNative.Backend.LLVMAst
 
@@ -361,5 +362,72 @@ def lowerMoePingPongModule (target : TargetProfile) (cfg : MoePingPongConfig)
         externs := moeExterns
         fns := [moePingPongFn cfg steps hiddenDim intermDim]
       }
+
+/-- Closed ABI of the chunked Gated DeltaNet kernel. -/
+def deltaNetExterns : List LLVMExtern := [
+  cdspLeafExterns[5]!
+]
+
+/-- One freestanding call of `linfer_hmx_deltanet_chunk`.
+    The four VTCM regions are byte GEPs from `vtcm_base` (`state_1mb`, `conv_state`, `qkv_z_ab`,
+    `attn_out`). `conv_a_dt_norm_w` and `tree_parent_idx` are parameters, not VTCM slices.
+    `chunkTokens` sizes the chunk. The host fills `tree_parent_idx` only after
+    `planDeltaNetChunk cfg layerIdx parents` succeeds (`deltanet_plan_causal`,
+    `layerIdx < numLayers`) and DMAs that layer's state to `vtcm_base + stateBase`. -/
+def deltaNetChunkFn (cfg : DeltaNetVtcmConfig) (chunkTokens : Nat) : LLVMFn :=
+  { name := "linfer_cdsp_deltanet_chunk"
+    retTy := .int .i32
+    params := [
+      { name := "vtcm_base", ty := .ptr 0 },
+      { name := "conv_a_dt_norm_w", ty := .ptr 0 },
+      { name := "tree_parent_idx", ty := .ptr 0 }
+    ]
+    blocks := [{
+      label := "entry"
+      body := [
+        .getelementptr "state_1mb" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.stateBase)] 0,
+        .getelementptr "conv_state" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.convStateBase)] 0,
+        .getelementptr "qkv_z_ab" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.qkvScratchBase)] 0,
+        .getelementptr "attn_out" true (.int .i8) (.reg "vtcm_base") [(.i32, i32Op cfg.attnOutBase)] 0,
+        .call none .void "linfer_hmx_deltanet_chunk" [
+          (.ptr 0, .reg "state_1mb"),
+          (.ptr 0, .reg "conv_state"),
+          (.ptr 0, .reg "qkv_z_ab"),
+          (.ptr 0, .reg "conv_a_dt_norm_w"),
+          (.ptr 0, .reg "attn_out"),
+          (.ptr 0, .reg "tree_parent_idx"),
+          (.int .i32, i32Op chunkTokens),
+          (.int .i32, i32Op cfg.numValHeads),
+          (.int .i32, i32Op cfg.numQkHeads),
+          (.int .i32, i32Op cfg.headDim)
+        ] .ccc
+      ]
+      term := .ret (some (.int .i32, i32Op 0))
+    }] }
+
+/-- Lower one DeltaNet chunk of `chunkTokens`.
+    Refuses an invalid `cfg`, `chunkTokens = 0`, a chunk past `maxChunkTokens`, or a VTCM /
+    dimension / chunk length that does not fit in a signed `i32`. Does not take `layerIdx` or
+    `tree_parent_idx`: the host must accept `planDeltaNetChunk cfg layerIdx parents` (causal,
+    `layerIdx < numLayers`) before it writes that buffer and DMAs the layer state. One function,
+    no `alloca`, no globals. -/
+def lowerDeltaNetChunkModule (target : TargetProfile) (cfg : DeltaNetVtcmConfig)
+    (chunkTokens : Nat) : Option LLVMModule :=
+  let i32Max := 2147483647
+  if !decide cfg.valid || !(1 ≤ chunkTokens) || !(chunkTokens ≤ cfg.maxChunkTokens) ||
+      cfg.vtcmTotalBytes > i32Max ||
+      cfg.stateBytes > i32Max || cfg.convStateBytes > i32Max ||
+      cfg.qkvScratchBytes > i32Max || cfg.attnOutBytes > i32Max ||
+      cfg.numValHeads > i32Max || cfg.numQkHeads > i32Max || cfg.headDim > i32Max ||
+      chunkTokens > i32Max then
+    none
+  else
+    some {
+      dataLayout := target.llvmDataLayout
+      triple := target.llvmTriple
+      globals := []
+      externs := deltaNetExterns
+      fns := [deltaNetChunkFn cfg chunkTokens]
+    }
 
 end LeanInfer.Hexagon

@@ -9,6 +9,7 @@ import LeanInfer.Proofs.Wave2Proofs
 import LeanInfer.Proofs.LinferManifestProofs
 import LeanInfer.Proofs.DoorbellProofs
 import LeanInfer.Proofs.VtcmMoeProofs
+import LeanInfer.Proofs.DeltaNetProofs
 import LeanInfer.Proofs.AuditCore
 import LeanInfer.Proofs.AxiomAudit
 
