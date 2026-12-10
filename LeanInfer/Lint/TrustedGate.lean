@@ -112,7 +112,12 @@ def tokenizeCleanLean (clean : String) : List String :=
       else
         let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
         loop cs [] acc'
-  loop clean.toList [] []
+  let unquoted := (clean.toList.foldl (fun (st : Bool × List Char) c =>
+      let (inQuote, out) := st
+      if c == '«' || c == '»' then (c == '«', ' ' :: out)
+      else if inQuote && !isIdentChar c then (inQuote, '_' :: out)
+      else (inQuote, c :: out)) (false, [])).2.reverse
+  loop unquoted [] []
 
 /-- Check one `.lean` source file for forbidden axioms, FFI smuggling, `#eval`, `unsafe`, and `sorry`.
     Zero self-exemptions: string literals in `TrustedGate.lean` are stripped by `stripLeanCommentsAndStrings`. -/
@@ -131,27 +136,37 @@ def checkLeanHygiene (relPath content : String) : List String :=
     ("native_decide", "forbidden native_decide (Lean.ofReduceBool TCB)"),
     ("ofReduceBool", "forbidden Lean.ofReduceBool"),
     ("ofReduceNat", "forbidden Lean.ofReduceNat"),
-    ("trustCompiler", "forbidden Lean.trustCompiler")
+    ("trustCompiler", "forbidden Lean.trustCompiler"),
+    ("native", "forbidden native-evaluation option (`decide +native` / `native := true`, Lean.ofReduceBool TCB)"),
+    ("bv_decide", "forbidden bv_decide (Lean.ofReduceBool TCB)"),
+    ("skipKernelTC", "forbidden debug.skipKernelTC (bypasses the kernel)")
   ]
-  let squashed := String.ofList (clean.toList.filter (fun c => !c.isWhitespace))
-  let nat := "nat" ++ "ive"
-  let plusHit := ((squashed.splitOn ("+" ++ nat)).drop 1).any fun rest =>
-    match rest.toList.head? with
-    | some c => !isIdentChar c
-    | none => true
-  let assignHit := ((squashed.splitOn (nat ++ ":=")).dropLast).any fun before =>
-    match before.toList.getLast? with
-    | some c => !isIdentChar c
-    | none => true
-  let nativeOpt :=
-    if plusHit || assignHit then
-      [relPath ++ ": forbidden native-evaluation decide option (Lean.ofReduceBool TCB)"]
-    else []
-  (forbiddenTokens.filterMap fun (badTok, msg) =>
+  forbiddenTokens.filterMap fun (badTok, msg) =>
     if toks.contains badTok then
       some s!"{relPath}: {msg} (`{badTok}`)"
     else
-      none) ++ nativeOpt
+      none
+
+/-- Module name of a repo-relative `.lean` path (`LeanInfer/Pack/X.lean` ↦ `LeanInfer.Pack.X`). -/
+def modNameOfPath (rel : String) : String :=
+  (String.ofList (rel.toList.take (rel.length - 5))).replace "/" "."
+
+/-- Imported module names of comment- and string-stripped Lean source. -/
+def parseImports (clean : String) : List String :=
+  (clean.splitOn "\n").filterMap fun l =>
+    match (l.splitOn " ").filter (!·.isEmpty) with
+    | ["import", m] => some m
+    | _ => none
+
+/-- Transitive import closure of `roots` within the repository import graph (fuel-bounded). -/
+def importClosure (graph : List (String × List String)) (roots : List String) : List String :=
+  let rec go : Nat → List String → List String → List String
+    | 0, _, seen => seen
+    | _ + 1, [], seen => seen
+    | fuel + 1, m :: rest, seen =>
+      if seen.contains m then go fuel rest seen
+      else go fuel (((graph.lookup m).getD []) ++ rest) (m :: seen)
+  go (graph.foldl (fun n (_, is) => n + is.length + 1) (roots.length + 1)) roots []
 
 /-- Whitespace-normalized Core `LeanInfer/` import layering check. -/
 def checkCoreLayering (relPath content : String) : List String :=
@@ -269,6 +284,30 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
         let modName := ((String.ofList (rel.toList.take (rel.length - 5))).replace "/" ".")
         if !(rootLines.any (fun ws => ws == ["import", modName])) then
           errors := errors ++ [s!"{rel}: proof module not imported by LeanInferProofs.lean (escapes the axiom audit)"]
+
+  -- 5. Every `LeanInfer` module must lie in the import closure of an audit root
+  let mut importsOf : List (String × List String) := []
+  for rel in allFiles do
+    if rel.endsWith ".lean" && (!rel.contains '/' || rel.startsWith "LeanInfer/") then
+      let txt := stripLeanCommentsAndStrings (← IO.FS.readFile (repoRoot / rel))
+      importsOf := (modNameOfPath rel, parseImports txt) :: importsOf
+  let auditRoots := ["LeanInferProofs", "LeanInfer.Audit.Driver", "LeanInfer.Audit.Cpu",
+    "LeanInfer.Audit.Hexagon", "LeanInfer.Audit.Packer"]
+  for r in auditRoots do
+    match importsOf.lookup r with
+    | none => errors := errors ++ [s!"missing axiom-audit root {r}"]
+    | some _ =>
+      if r != "LeanInferProofs" then
+        let rel := (r.replace "." "/") ++ ".lean"
+        let txt := stripLeanCommentsAndStrings (← IO.FS.readFile (repoRoot / rel))
+        let ls := txt.splitOn "\n" |>.map (fun l => (l.splitOn " ").filter (!·.isEmpty))
+        if !(ls.any (fun ws => ws == ["#verify_lean_infer_axioms_closure"])) then
+          errors := errors ++ [s!"{rel} does not run #verify_lean_infer_axioms_closure"]
+  let audited := importClosure importsOf auditRoots
+  for (m, _) in importsOf do
+    if m.startsWith "LeanInfer." && !m.startsWith "LeanInfer.Audit." &&
+        !audited.contains m then
+      errors := errors ++ [s!"{m}: module outside every axiom-audit root (LeanInferProofs, LeanInfer.Audit.*)"]
 
   return errors
 

@@ -854,6 +854,11 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
     | none => throw (IO.userError s!"linfer-pack: cannot decode `{linferPath}`")
   if !verifyLinferPayloadsBool manifest buf then
     throw (IO.userError s!"linfer-pack: payload CRC-32 mismatch in `{linferPath}`")
+  for te in manifest.tensors do
+    if !(plan.any fun pe => pe.name == te.name) then
+      throw (IO.userError s!"linfer-pack: `{te.name}` in `{linferPath}` is not covered by the plan (every tensor must be verified)")
+  if manifest.tensors.length != plan.size then
+    throw (IO.userError s!"linfer-pack: plan lists {plan.size} tensors but `{linferPath}` holds {manifest.tensors.length}")
   let mut worst := 1.0
   let mut allOk := true
   for pe in plan do
@@ -934,7 +939,7 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
     IO.println "[linfer-pack] VERIFY FAIL"
     return 1
 
-def runCli (args : List String) : IO UInt32 := do
+def runCliUnchecked (args : List String) : IO UInt32 := do
   match args with
   | ["selftest"] => runSelfTest
   | ["pack", planPath, modelPath, imatrixPath, outPath] =>
@@ -955,7 +960,14 @@ def runCli (args : List String) : IO UInt32 := do
       return 1
   | _ =>
     IO.println "Usage: linfer-pack <selftest | pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer> | inspect <file.linfer> | verify <plan.json> <model.safetensors> <file.linfer> <minCos>>"
-    return 0
+    return (if args.isEmpty || args == ["--help"] then 0 else 1)
+
+/-- CLI entry point: every failure surfaces as a one-line error and exit code 1. -/
+def runCli (args : List String) : IO UInt32 := do
+  try runCliUnchecked args
+  catch e =>
+    IO.eprintln s!"{e}"
+    return 1
 
 end LeanInfer.Packer
 

@@ -13,7 +13,7 @@ Formally verified bare-metal LLM inference compiler and runtime in Lean 4 (`v4.3
 | `LeanInferCpu` | Opt-in | Executable ARM64 / host CPU reference kernels (RMSNorm, Walsh-Hadamard `FWHT`, quantized tile GEMM, DeltaNet, QSA) for differential validation. |
 | `LeanInferMetal` | Opt-in | Apple Silicon Metal 3.0 backend plugin profile. |
 | `LeanInferCuda` | Opt-in | NVIDIA CUDA PTX 8.0 backend plugin profile. |
-| `LeanInferProofs` | Opt-in | Pure-kernel soundness theorems (`0 sorryAx`), two-sided regression mutants, and `#verify_lean_infer_axioms`. |
+| `LeanInferProofs` | Opt-in | Pure-kernel soundness theorems (`0 sorryAx`), two-sided regression mutants, and `#verify_lean_infer_axioms_all`; `LeanInferAudit` audits every executable closure. |
 
 ## License
 
