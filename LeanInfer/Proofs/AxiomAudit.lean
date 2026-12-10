@@ -11,11 +11,13 @@ import LeanInfer.Proofs.Wave2Proofs
 /-!
 # In-Kernel Transitive Axiom Gate (`LeanInfer.Proofs.AxiomAudit`)
 
-Executes `Lean.collectAxioms` at compile time on **every** non-internal theorem in the
-`LeanInfer.Proofs` namespace, enumerated from the environment (no hand list can miss a new
-theorem). The hand lists below are a required minimum: each must exist and be in the enumerated
-set, so a renamed or deleted headline theorem also fails the build. Compilation fails unless every
-theorem depends only on `[propext, Classical.choice, Quot.sound]`.
+`#verify_lean_infer_axioms_all` runs `Lean.collectAxioms` at compile time on **every constant**
+defined in an imported `LeanInfer.*` module, selected by defining module: theorems, definitions,
+opaques, private and compiler-generated declarations. It is invoked from `LeanInferProofs.lean`
+after every proof module is imported, and `linfer lint` fails if any `LeanInfer/Proofs/*.lean`
+file is not imported there. The hand lists below are a required minimum: each must exist and be
+found by the enumeration. Compilation fails unless every constant depends only on
+`[propext, Classical.choice, Quot.sound]`.
 -/
 
 namespace LeanInfer.Proofs
@@ -97,13 +99,25 @@ def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Un
         throwError "[AxiomAudit] theorem {thm} depends on non-standard principle {ax}"
   logInfo m!"[AxiomAudit] Verified {thms.length} {label} pure-kernel theorems (only propext, Classical.choice, Quot.sound)"
 
-/-- Every non-internal theorem whose name lives under `LeanInfer.Proofs`, enumerated from the environment. -/
-def enumerateProofTheorems (env : Environment) : List Name :=
-  env.constants.fold (init := []) fun acc n ci =>
-    match ci with
-    | .thmInfo _ =>
-      if (`LeanInfer.Proofs).isPrefixOf n && !n.isInternal then n :: acc else acc
-    | _ => acc
+/-- Every constant **defined in a `LeanInfer.*` module** of the current environment, selected by its
+    defining module (not by name), so private (`_private.…`), compiler-generated (`.eq_N`, `proof_N`)
+    and out-of-namespace declarations are all included, as are definitions and opaques. -/
+def enumerateLeanInferConstants (env : Environment) : Array Name := Id.run do
+  let mut acc : Array Name := #[]
+  for (n, _) in env.constants.map₁.toList do
+    match env.getModuleIdxFor? n with
+    | some idx =>
+      match env.header.moduleNames[idx.toNat]? with
+      | some m => if (`LeanInfer).isPrefixOf m then acc := acc.push n
+      | none => pure ()
+    | none => pure ()
+  for (n, _) in env.constants.map₂.toList do
+    acc := acc.push n
+  return acc
+
+/-- Modules whose constants are enumerated: every imported `LeanInfer.*` module plus the current one. -/
+def leanInferModules (env : Environment) : Array Name :=
+  env.header.moduleNames.filter (fun m => (`LeanInfer).isPrefixOf m)
 
 elab "#verify_lean_infer_axioms" : command => do
   verifyPureKernelAxioms "Wave 1" wave1PureKernelTheorems
@@ -111,15 +125,25 @@ elab "#verify_lean_infer_axioms" : command => do
 elab "#verify_lean_infer_axioms_wave2" : command => do
   verifyPureKernelAxioms "Wave 2" wave2PureKernelTheorems
 
+/-- Audit every constant of every imported `LeanInfer.*` module. Theorems, definitions, opaques,
+    private and generated declarations alike must depend only on the three standard principles.
+    The hand lists are a required minimum and must be found by the enumeration. -/
 elab "#verify_lean_infer_axioms_all" : command => do
-  let all := enumerateProofTheorems (← getEnv)
+  let env ← getEnv
+  let all := enumerateLeanInferConstants env
   for thm in wave1PureKernelTheorems ++ wave2PureKernelTheorems do
     if !all.contains thm then
       throwError "[AxiomAudit] required theorem {thm} not found by enumeration"
-  verifyPureKernelAxioms "enumerated LeanInfer.Proofs" all
+  let mut nThm : Nat := 0
+  for n in all do
+    if let some (.thmInfo _) := env.find? n then nThm := nThm + 1
+    let axs ← liftCoreM <| Lean.collectAxioms n
+    for ax in axs do
+      if !allowedPureKernelPrinciples.contains ax then
+        throwError "[AxiomAudit] {n} depends on non-standard principle {ax}"
+  logInfo s!"[AxiomAudit] Verified all {all.size} constants ({nThm} theorems) of {(leanInferModules env).size} LeanInfer modules (only propext, Classical.choice, Quot.sound)"
 
 #verify_lean_infer_axioms
 #verify_lean_infer_axioms_wave2
-#verify_lean_infer_axioms_all
 
 end LeanInfer.Proofs

@@ -7,3 +7,5 @@ import LeanInfer.Proofs.Mutants
 import LeanInfer.Proofs.SwizzleProofs
 import LeanInfer.Proofs.Wave2Proofs
 import LeanInfer.Proofs.AxiomAudit
+
+#verify_lean_infer_axioms_all
