@@ -1,5 +1,6 @@
 import Lake
 open Lake DSL
+open System (FilePath)
 
 package «lean-infer» where
   version := v!"0.1.0"
@@ -60,7 +61,8 @@ lean_lib «LeanInferProofs» where
 /-- Opt-in whole-tree axiom audit: one root per executable closure (each `lean_exe` root defines
     `main`, so they cannot share one file) plus the backend libraries (`lake build LeanInferAudit`). -/
 lean_lib «LeanInferAudit» where
-  roots := #[`LeanInfer.Audit.Driver, `LeanInfer.Audit.Cpu, `LeanInfer.Audit.Hexagon, `LeanInfer.Audit.Packer]
+  roots := #[`LeanInfer.Audit.Driver, `LeanInfer.Audit.Cpu, `LeanInfer.Audit.Hexagon, `LeanInfer.Audit.Packer,
+    `LeanInfer.Audit.Host]
   globs := #[.submodules `LeanInfer.Audit]
 
 /-- Opt-in Wave 2 offline packer (`BF16 + Hessian → .linfer`) with `safetensors` / importance-matrix
@@ -69,6 +71,22 @@ lean_lib «LeanInferAudit» where
 lean_lib «LeanInferPacker» where
   roots := #[`LeanInfer.Packer]
   globs := #[.submodules `LeanInfer.Packer]
+
+/-- Trusted host `O_DIRECT` shim (`c/linfer_host_shim.c`, locked in `TRUSTED.md`). -/
+target linfer_host_shim_o pkg : FilePath := do
+  let oFile := pkg.buildDir / "c" / "linfer_host_shim.o"
+  let srcJob ← inputTextFile <| pkg.dir / "c" / "linfer_host_shim.c"
+  let leanIncludeDir ← getLeanIncludeDir
+  buildO oFile srcJob #["-I", leanIncludeDir.toString] #["-O2", "-fPIC", "-Wall", "-Wextra", "-Werror"] "cc"
+
+extern_lib liblinfer_host_shim pkg := do
+  let o ← linfer_host_shim_o.fetch
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "linfer_host_shim") #[o]
+
+/-- Opt-in host runtime: `O_DIRECT` Engram row reader and async prefetcher (`lake build LeanInferHost`). -/
+lean_lib «LeanInferHost» where
+  roots := #[`LeanInferHost]
+  globs := #[.one `LeanInferHost, .submodules `LeanInfer.Host]
 
 @[default_target]
 lean_exe «linfer» where
@@ -81,6 +99,11 @@ lean_exe «linfer-hexagon-emit» where
 
 lean_exe «linfer-cpu-test» where
   root := `LeanInfer.Cpu.CpuTestCli
+  supportInterpreter := false
+
+/-- Host runtime self-test: `O_DIRECT` page reads and Engram prefetch on a synthetic shard. -/
+lean_exe «linfer-host-test» where
+  root := `LeanInfer.Host.HostTestCli
   supportInterpreter := false
 
 /-- Opt-in Wave 2 offline packer CLI (`linfer-pack selftest | pack | inspect | verify`). -/

@@ -119,11 +119,21 @@ def tokenizeCleanLean (clean : String) : List String :=
       else (inQuote, c :: out)) (false, [])).2.reverse
   loop unquoted [] []
 
+/-- The single module allowed to declare `@[extern]` FFI bindings. It must be line- and
+    FNV-locked in `TRUSTED.md` (the structural checks of `checkFfiBindings` read raw source and are
+    not a complete parser, so the lock is what pins the exact binding text). -/
+def ffiBindingModule : String := "LeanInfer/Host/OdirectFfi.lean"
+
+/-- The trusted C file that must define exactly the symbols bound by `ffiBindingModule`. -/
+def ffiShimFile : String := "c/linfer_host_shim.c"
+
 /-- Check one `.lean` source file for forbidden axioms, FFI smuggling, `#eval`, `unsafe`, and `sorry`.
+    `extern` is allowed only in `ffiBindingModule` (checked separately by `checkFfiBindings`).
     Zero self-exemptions: string literals in `TrustedGate.lean` are stripped by `stripLeanCommentsAndStrings`. -/
 def checkLeanHygiene (relPath content : String) : List String :=
   let clean := stripLeanCommentsAndStrings content
   let toks := tokenizeCleanLean clean
+  let toks := if relPath == ffiBindingModule then toks.filter (· != "extern") else toks
   let forbiddenTokens : List (String × String) := [
     ("sorry", "forbidden sorry proof hole"),
     ("sorryAx", "forbidden sorryAx axiom"),
@@ -146,6 +156,64 @@ def checkLeanHygiene (relPath content : String) : List String :=
       some s!"{relPath}: {msg} (`{badTok}`)"
     else
       none
+
+/-- Symbols named by `@[extern "sym"]` attributes in raw Lean source (string literals intact). -/
+def leanExternSymbols (content : String) : List String :=
+  ((content.splitOn "@[extern \"").drop 1).filterMap fun part =>
+    match part.splitOn "\"]" with
+    | sym :: _ :: _ => some sym
+    | _ => none
+
+/-- Symbols defined by `LEAN_EXPORT lean_obj_res sym(` lines of a C shim. -/
+def cExportSymbols (content : String) : List String :=
+  ((content.splitOn "\nLEAN_EXPORT lean_obj_res ").drop 1).filterMap fun part =>
+    match part.splitOn "(" with
+    | sym :: _ :: _ => some sym
+    | _ => none
+
+/-- `(symbol, arity)` of each `@[extern "sym"] opaque name binders : IO T` declaration: the number of
+    binder names before ` : IO` (Lean v4.36 passes no world argument to `IO` externs). -/
+def leanExternArities (content : String) : List (String × Nat) :=
+  ((content.splitOn "@[extern \"").drop 1).filterMap fun part =>
+    match part.splitOn "\"]" with
+    | sym :: rest :: _ =>
+      let decl := ((rest.splitOn " : IO").headD "")
+      let groups := (decl.splitOn "(").drop 1
+      some (sym, groups.foldl (fun n g =>
+        n + (((g.splitOn ":").headD "").splitOn " " |>.filter (!·.isEmpty)).length) 0)
+    | _ => none
+
+/-- `(symbol, arity)` of each `LEAN_EXPORT lean_obj_res sym(params)` definition of a C shim. -/
+def cExportArities (content : String) : List (String × Nat) :=
+  ((content.splitOn "\nLEAN_EXPORT lean_obj_res ").drop 1).filterMap fun part =>
+    match part.splitOn "(" with
+    | sym :: rest :: _ =>
+      let params := ((rest.splitOn ")").headD "").trimAscii.toString
+      some (sym, if params.isEmpty || params == "void" then 0 else (params.splitOn ",").length)
+    | _ => none
+
+/-- FFI gate: every `extern` token of `ffiBindingModule` is an `@[extern "sym"]` attribute, no
+    symbol is bound twice, the bound symbols are exactly the shim's exports, and each C export takes
+    exactly as many parameters as its Lean binding has binders. -/
+def checkFfiBindings (leanSrc cSrc : String) : List String :=
+  let syms := leanExternSymbols leanSrc
+  let exports := cExportSymbols cSrc
+  let toks := tokenizeCleanLean (stripLeanCommentsAndStrings leanSrc)
+  let externToks := (toks.filter (· == "extern")).length
+  (if externToks != syms.length then
+    [s!"{ffiBindingModule}: {externToks} `extern` tokens but {syms.length} `@[extern \"sym\"]` attributes"]
+  else []) ++
+  (if syms.eraseDups.length != syms.length then
+    [s!"{ffiBindingModule}: duplicate extern symbol"] else []) ++
+  (syms.filter (!exports.contains ·)).map (fun x =>
+    s!"{ffiBindingModule}: extern `{x}` is not exported by {ffiShimFile}") ++
+  (exports.filter (!syms.contains ·)).map (fun x =>
+    s!"{ffiShimFile}: export `{x}` is not bound in {ffiBindingModule}") ++
+  (leanExternArities leanSrc).filterMap (fun (x, n) =>
+    match (cExportArities cSrc).lookup x with
+    | some m => if m != n then
+        some s!"{ffiShimFile}: `{x}` takes {m} C parameters but its Lean binding has {n}" else none
+    | none => none)
 
 /-- Module name of a repo-relative `.lean` path (`LeanInfer/Pack/X.lean` ↦ `LeanInfer.Pack.X`). -/
 def modNameOfPath (rel : String) : String :=
@@ -195,7 +263,9 @@ def checkCoreLayering (relPath content : String) : List String :=
            modName.startsWith "LeanInfer.Hexagon" || modName == "LeanInferHexagon" ||
            modName.startsWith "LeanInfer.Cpu" || modName == "LeanInferCpu" ||
            modName.startsWith "LeanInfer.Metal" || modName == "LeanInferMetal" ||
-           modName.startsWith "LeanInfer.Cuda" || modName == "LeanInferCuda" then
+           modName.startsWith "LeanInfer.Cuda" || modName == "LeanInferCuda" ||
+           modName.startsWith "LeanInfer.Host" || modName == "LeanInferHost" ||
+           modName.startsWith "LeanSys" then
           some s!"{relPath}: Core layering violation (`import {modName}`)"
         else
           none
@@ -270,6 +340,15 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       errors := errors ++ checkLeanHygiene rel txt
       errors := errors ++ checkCoreLayering rel txt
 
+  -- 3b. The only FFI bindings are those of `ffiBindingModule`, matching the shim's exports exactly
+  if !(manifest.any (·.relPath == ffiBindingModule)) then
+    errors := errors ++ [s!"{ffiBindingModule}: FFI binding module must be locked in TRUSTED.md"]
+  if (← (repoRoot / ffiBindingModule).pathExists) && (← (repoRoot / ffiShimFile).pathExists) then
+    errors := errors ++ checkFfiBindings (← IO.FS.readFile (repoRoot / ffiBindingModule))
+      (← IO.FS.readFile (repoRoot / ffiShimFile))
+  else
+    errors := errors ++ [s!"missing {ffiBindingModule} or {ffiShimFile}"]
+
   -- 4. Every proof module must be imported by `LeanInferProofs.lean`, which runs the enumerated audit
   let rootPath := repoRoot / "LeanInferProofs.lean"
   if !(← rootPath.pathExists) then
@@ -292,7 +371,7 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
       let txt := stripLeanCommentsAndStrings (← IO.FS.readFile (repoRoot / rel))
       importsOf := (modNameOfPath rel, parseImports txt) :: importsOf
   let auditRoots := ["LeanInferProofs", "LeanInfer.Audit.Driver", "LeanInfer.Audit.Cpu",
-    "LeanInfer.Audit.Hexagon", "LeanInfer.Audit.Packer"]
+    "LeanInfer.Audit.Hexagon", "LeanInfer.Audit.Packer", "LeanInfer.Audit.Host"]
   for r in auditRoots do
     match importsOf.lookup r with
     | none => errors := errors ++ [s!"missing axiom-audit root {r}"]

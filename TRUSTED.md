@@ -26,6 +26,30 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 - **Not tested:** On-device QuRT user-DMA cycle timing and HMX crouton execution (the leaf kernels are
   implemented and verified on device from Wave 3 onward).
 
+## Host O_DIRECT shim
+
+`c/linfer_host_shim.c`, 80 lines, fnv1a64=0xdddd3a0dc768bd97
+`LeanInfer/Host/OdirectFfi.lean`, 27 lines, fnv1a64=0xfa7b3791f2650e7a
+
+- **Does:** Four Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_size`,
+  `linfer_odirect_pread`, `linfer_odirect_close`) bound by `LeanInfer/Host/OdirectFfi.lean`, the
+  only module allowed to declare `@[extern]`. `linfer lint` checks that the bound symbols equal the
+  shim's `LEAN_EXPORT` symbols, that every `extern` token there is an `@[extern "sym"]` attribute, and
+  that each export takes as many C parameters as its Lean binding has binders (no `IO` world argument).
+  Those structural checks read raw source and are not a parser, so the binding module itself is also
+  line- and FNV-locked here (lint fails if it is not listed): any edit to it, including comments,
+  needs a `TRUSTED.md` update. Paths containing a NUL byte are rejected; `off_t` is 64-bit.
+  Built with `-Wall -Wextra -Werror` into `liblinfer_host_shim.a`.
+- **Trusted:** Files are opened `O_RDONLY | O_DIRECT | O_CLOEXEC` (no page-cache fill; the open fails
+  where `O_DIRECT` is unavailable, never silently falling back to buffered I/O). `pread` returns a
+  `ByteArray` of exactly `len` bytes or an IO error: it rejects offsets or lengths that are not
+  multiples of 4096, `len = 0`, `len > 1 MiB` and offset overflow, retries `EINTR`, fails on EOF, and
+  reads through a 4096-aligned `posix_memalign` bounce buffer (the `O_DIRECT` user-buffer rule).
+- **Tested:** `linfer-host-test` (synthetic 3-page shard: every row read back exactly, parallel and
+  async prefetch, misaligned / zero / oversized / past-EOF / straddling-EOF reads, out-of-range rows
+  and heads, short and missing files all rejected).
+- **Not tested:** UFS 4.0 latency and the 0 MB page-cache growth gate on the Razr (Wave 3 device gate).
+
 ## Axiom-audit scope
 
 Every `LeanInfer.*` module is audited for non-standard axioms by `Lean.collectAxioms` at build time:
