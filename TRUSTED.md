@@ -26,6 +26,28 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 - **Not tested:** On-device QuRT user-DMA cycle timing and HMX crouton execution (the leaf kernels are
   implemented and verified on device from Wave 3 onward).
 
+## Hexagon v79 CDSP FastRPC Skeleton
+
+`c/linfer_cdsp_skel.c`, 199 lines, fnv1a64=0x6a8f32b3f72f53e4
+`c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
+
+- **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
+  FastRPC unsigned-PD skeleton linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and `qsa.o`
+  object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF layout, zero
+  Qualcomm Hexagon SDK headers or libraries). Exposes `linfer_cdsp_skel_handle_invoke` with Method 0
+  (8 MB VTCM probe + HVX unit count + live invocation of the Lean-emitted MoE/DeltaNet/QSA graphs) and
+  Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM).
+- **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `qurt_hvx_get_units`,
+  `qurt_sysclock_get_hw_ticks`) resolved at load time by `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`,
+  bounds checks on FastRPC `remote_arg` buffers, and the scalar baseline super-tile GEMV + `FWHT_64`
+  implementation.
+- **Tested:** Compiled with LLVM 23.1.7 (`-Wall -Wextra -Werror`) and executed live on a folded
+  Motorola Razr 60 Ultra (`SM8750` Hexagon v79 CDSP, 6 × 128 B HVX, 8 MB VTCM) on real
+  `Qwen/Qwen4-35B-A3B` Layer-0 BF16 weights (`HQ8` cosine `0.999929`, `HQ4` `0.990977`, `HQ3_HAD`
+  `0.985138`, `HQ2_HAD` `0.944241`; `0 adsp_ssr`, `0 lmkd`).
+- **Not tested:** Vectorized HVX/HMX micro-kernel throughput and full 40-layer on-device decode/prefill
+  gates (tracked in subsequent Wave 3–5 PRs).
+
 ## Host O_DIRECT shim
 
 `c/linfer_host_shim.c`, 122 lines, fnv1a64=0x18e552fc5765371d
