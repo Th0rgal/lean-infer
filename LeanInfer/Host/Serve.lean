@@ -198,16 +198,16 @@ def serveRoutes (state : ServeState) : Array RouteEntry :=
 def dispatchServe (state : ServeState) (req : HttpRequest) : IO HttpResponse :=
   dispatchRoutes (serveRoutes state) req
 
-/-- Bind `host:port` and serve. `maxRequests = 0` keeps accepting until one poll times out with
-    nothing queued, then returns; a positive count stops after that many connections or the same
-    idle poll. -/
+/-- Bind `host:port` and serve. `maxRequests = 0` runs continuously as a daemon across idle poll
+    timeouts (`LeanSys.Http.serveLoop` only breaks on `.eagain` when `maxRequests > 0`). A positive
+    count serves up to `maxRequests` connections (5 s idle accept timeout) and returns `bound`. -/
 def serveBound (host : String) (port : UInt16) (state : ServeState) (maxRequests : Nat) : IO UInt16 := do
   match ← tcpListen host port with
   | .error _ => throw (IO.userError s!"linfer-serve: bind {host}:{port} failed")
   | .ok (fd, bound) =>
     try
-      let limit := if maxRequests == 0 then 1000000000 else maxRequests
-      serveLoop fd limit 200 none (dispatchServe state)
+      let timeoutMs : UInt32 := if maxRequests == 0 then 1000 else 5000
+      serveLoop fd maxRequests timeoutMs none (dispatchServe state)
       return bound
     finally
       discard <| closeFd fd
