@@ -1,6 +1,6 @@
 # lean-infer roadmap
 
-Status against `origin/main` at `3097905` (Wave 4 part 2, PR #10). Waves 1–2 are done. Wave 3 parts 1–5 are merged. Wave 4 parts 1–2 are merged. Wave 5 part 1 (in-CDSP `blk.40` MTP tree) is in review on `feat/w5-mtp-tree`. The on-device remainder stays blocked on weights, the Hexagon simulator, and Razr hardware. Wave 2 parity/PPL and the Wave 3–5 Razr gates stay open.
+Status against `origin/main` at `d9f7c00` (Wave 5 part 1). Waves 1–2 are done. Wave 3 parts 1–5 are merged. Wave 4 parts 1–2 are merged. Wave 5 part 1 (in-CDSP `blk.40` MTP tree) is on `feat/w5-mtp-tree`. Wave 5 part 2 (`linfer serve` and 11-run auto-tuning) is in review on `feat/w5-serve-and-tune`. The on-device remainder stays blocked on weights, the Hexagon simulator, and Razr hardware. Wave 2 parity/PPL and the Wave 3–5 Razr gates stay open.
 
 ## Wave 1 — Done
 
@@ -35,11 +35,12 @@ PR #2, `9d32eb4`.
 
 **Remaining:** the on-device `>= 350 tok/s` `pp512` prefill gate. Blocked on Razr, the Hexagon simulator, and Qwen4 weights. Wave 2 parity/PPL stays open on the same blockers.
 
-## Wave 5 — Part 1 in review
+## Wave 5 — Part 2 in review
 
-- **Part 1 in review** (`feat/w5-mtp-tree`): in-CDSP `M = 1..8` `blk.40` MTP speculative tree, kernel proofs, CPU speculative-vs-greedy differential.
+- **Part 1** (`feat/w5-mtp-tree`, `d9f7c00`): in-CDSP `M = 1..8` `blk.40` MTP speculative tree, kernel proofs, CPU speculative-vs-greedy differential.
+- **Part 2 in review** (`feat/w5-serve-and-tune`): `linfer-serve` (`127.0.0.1:8090`, `/health`, `/v1/models`, JSON and SSE chat completions over the loopback MTP tree), a 4 KB UFS prefix cache, and an 11-run `receipts.json` campaign whose winner is the safety-passing run (0 SSR, 0 `lmkd`, 0 page-cache delta).
 
-**Remaining:** 100% Lean 4 `linfer serve` (`LeanSys.Http` OpenAI SSE + `/health` + UFS prefix cache) and 11-run `receipts.json` auto-tuning (`>= 35–40+ tok/s` effective decode). Blocked on Razr, the Hexagon simulator, and Qwen4 weights.
+**Remaining:** the on-device `>= 35–40+ tok/s` effective-decode gate. Blocked on Razr, the Hexagon simulator, and Qwen4 weights. The loopback server does not load weights.
 
 ## Wave 6 — Blocked
 

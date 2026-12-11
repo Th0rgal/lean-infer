@@ -1,5 +1,7 @@
 import LeanInfer.Host.EngramIo
 import LeanInfer.Host.CdspDoorbell
+import LeanInfer.Host.PrefixCache
+import LeanInfer.Host.Serve
 
 /-!
 # `linfer-host-test`
@@ -193,6 +195,71 @@ def doorbellChecks (sh : EngramShard) : IO (Array Bool) := do
     (shutdownFailed && retryable.phase == .idle && retried.phase == .stopped))
   return results
 
+def prefixPage (fill : UInt8) : ByteArray :=
+  ByteArray.mk (Array.replicate 4096 fill)
+
+/-- 4 KB prefix cache: a stored page reads back through `O_DIRECT`, an overlapping write is refused. -/
+def prefixCacheChecks (dir : System.FilePath) : IO (Array Bool) := do
+  let path := dir / "prefix_cache.bin"
+  let mut results : Array Bool := #[]
+  try
+    let st ← PrefixCacheStore.create path.toString (3 * 4096)
+    let e0 : Contracts.PrefixCacheEntry :=
+      { tokens := [1, 2], prefixHash := prefixHashOf [1, 2], offsetBytes := 0, byteLen := 4096 }
+    let e1 : Contracts.PrefixCacheEntry :=
+      { tokens := [1, 2, 3], prefixHash := prefixHashOf [1, 2, 3], offsetBytes := 4096, byteLen := 8192 }
+    let overlap : Contracts.PrefixCacheEntry :=
+      { tokens := [9], prefixHash := prefixHashOf [9], offsetBytes := 4096, byteLen := 4096 }
+    let pageA := prefixPage 0xA1
+    let pageB := prefixPage 0xB2
+    let pageC := prefixPage 0xC3
+    let data1 := pageB ++ pageC
+    let st ← st.writeEntry e0 pageA
+    let st ← st.writeEntry e1 data1
+    let got0 ← st.readEntry e0
+    let got1 ← st.readEntry e1
+    results := results.push (← check "prefix cache O_DIRECT readback"
+      (got0.data == pageA.data && got1.data == data1.data))
+    let hit := st.lookup (prefixHashOf [1, 2, 3]) [1, 2, 3, 9]
+    results := results.push (← check "prefix cache longest lookup" (hit == some e1))
+    results := results.push (← check "prefix cache overlap rejected" (← fails (st.writeEntry overlap (prefixPage 1))))
+    st.close
+  finally
+    try IO.FS.removeFile path catch _ => pure ()
+  return results
+
+def httpReq (method path body : String) : LeanSys.Http.HttpRequest :=
+  { method := method, path := path, headers := #[], contentLength := body.utf8ByteSize,
+    authBearer := none, bodySlice := LeanSys.Posix.ByteSlice.ofString body }
+
+/-- In-process OpenAI routes: health, models, one completion, one SSE stream, and the errors. -/
+def serveChecks : IO (Array Bool) := do
+  let state : ServeState := { prefixEntries := 2, mtpWidth := 4 }
+  let mut results : Array Bool := #[]
+  let health ← dispatchServe state (httpReq "GET" "/health" "")
+  let healthBody := String.fromUTF8! health.body
+  results := results.push (← check "GET /health" (health.status == 200 &&
+    (healthBody.splitOn serveModelId).length > 1 && (healthBody.splitOn "\"prefix_cache_entries\":2").length > 1))
+  let models ← dispatchServe state (httpReq "GET" "/v1/models" "")
+  results := results.push (← check "GET /v1/models" (models.status == 200 &&
+    (String.fromUTF8! models.body |>.splitOn "qwen4-35b-a3b").length > 1))
+  let chat ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "{\"max_tokens\":4}")
+  let chatBody := String.fromUTF8! chat.body
+  results := results.push (← check "POST /v1/chat/completions" (chat.status == 200 &&
+    (chatBody.splitOn "chat.completion").length > 1 && (chatBody.splitOn "[5,1,7,9]").length > 1))
+  let sse ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "{\"stream\":true,\"max_tokens\":2}")
+  let sseBody := String.fromUTF8! sse.body
+  results := results.push (← check "POST SSE stream" (sse.status == 200 &&
+    sse.contentType == "text/event-stream" && (sseBody.splitOn "data: [DONE]").length > 1 &&
+    (sseBody.splitOn "[1]").length > 1))
+  let bad ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "not-json")
+  results := results.push (← check "malformed body is 400" (bad.status == 400))
+  let missing ← dispatchServe state (httpReq "GET" "/nope" "")
+  results := results.push (← check "unknown path is 404" (missing.status == 404))
+  let wrong ← dispatchServe state (httpReq "POST" "/health" "")
+  results := results.push (← check "wrong method is 405" (wrong.status == 405))
+  return results
+
 /-- All checks; the shard descriptor is closed even when a check throws. -/
 def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   let sh ← EngramShard.openPath testHook path.toString
@@ -204,6 +271,8 @@ def runOn (dir path shortPath : System.FilePath) : IO Bool := do
     sh.close
   results := results.push (← check "short shard rejected at open" (← fails (EngramShard.openPath testHook shortPath.toString)))
   results := results.push (← check "missing file rejected" (← fails (EngramShard.openPath testHook (dir / "missing.bin").toString)))
+  results := results ++ (← prefixCacheChecks dir)
+  results := results ++ (← serveChecks)
   let passed := results.filter id |>.size
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"
   return passed == results.size

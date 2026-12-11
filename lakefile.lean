@@ -62,7 +62,7 @@ lean_lib «LeanInferProofs» where
     `main`, so they cannot share one file) plus the backend libraries (`lake build LeanInferAudit`). -/
 lean_lib «LeanInferAudit» where
   roots := #[`LeanInfer.Audit.Driver, `LeanInfer.Audit.Cpu, `LeanInfer.Audit.Hexagon, `LeanInfer.Audit.Packer,
-    `LeanInfer.Audit.Host]
+    `LeanInfer.Audit.Host, `LeanInfer.Audit.Serve]
   globs := #[.submodules `LeanInfer.Audit]
 
 /-- Opt-in Wave 2 offline packer (`BF16 + Hessian → .linfer`) with `safetensors` / importance-matrix
@@ -104,6 +104,11 @@ lean_exe «linfer-cpu-test» where
 /-- Host runtime self-test: `O_DIRECT` page reads and Engram prefetch on a synthetic shard. -/
 lean_exe «linfer-host-test» where
   root := `LeanInfer.Host.HostTestCli
+  supportInterpreter := false
+
+/-- OpenAI-compatible HTTP server (`127.0.0.1:8090`). -/
+lean_exe «linfer-serve» where
+  root := `LeanInfer.Host.ServeCli
   supportInterpreter := false
 
 /-- Opt-in Wave 2 offline packer CLI (`linfer-pack selftest | pack | inspect | verify`). -/
