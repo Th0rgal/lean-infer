@@ -1,6 +1,6 @@
 # lean-infer roadmap
 
-Status against `origin/main` at `c49888d` (Wave 4 part 1, PR #9). Waves 1–2 are done. Wave 3 parts 1–5 are merged. Wave 4 part 1 (VTCM-pinned Gated DeltaNet) is merged. Wave 4 part 2 (block-4 QSA FlashAttention) is in review on `feat/w4-qsa-flash`. The on-device remainder stays blocked on weights, the Hexagon simulator, and Razr hardware.
+Status against `origin/main` at `3097905` (Wave 4 part 2, PR #10). Waves 1–2 are done. Wave 3 parts 1–5 are merged. Wave 4 parts 1–2 are merged. Wave 5 part 1 (in-CDSP `blk.40` MTP tree) is in review on `feat/w5-mtp-tree`. The on-device remainder stays blocked on weights, the Hexagon simulator, and Razr hardware. Wave 2 parity/PPL and the Wave 3–5 Razr gates stay open.
 
 ## Wave 1 — Done
 
@@ -28,18 +28,18 @@ PR #2, `9d32eb4`.
 
 **Remaining:** on-device folded Razr gate (0 MB page-cache growth, 0 `lmkd`/`adsp_ssr`, `>= 22 tok/s` raw decode). On-device/sim gates blocked on Motorola Razr 60 Ultra (`SM8750`), Hexagon SDK (`hexagon-sim`), and Qwen4 weights.
 
-## Wave 4 — Part 2 in review
+## Wave 4 — Done (on-device gate deferred)
 
 - **Part 1 merged** (PR #9, `c49888d`): VTCM-pinned 1 MB HMX chunked WY Gated DeltaNet (30L), causal MTP tree chunk plan, kernel proofs, CPU recurrent-vs-WY differential, freestanding Hexagon lowering.
-- **Part 2 in review** (`feat/w4-qsa-flash`): VTCM block-4 top-512 causal QSA FlashAttention (10L), RoPE-64 / QK-Norm / sigmoid gate, causal MTP tree mask, kernel proofs, CPU dense-vs-online-softmax differential, freestanding Hexagon lowering.
+- **Part 2 merged** (PR #10, `3097905`): VTCM block-4 top-512 causal QSA FlashAttention (10L), RoPE-64 / QK-Norm / sigmoid gate, causal MTP tree mask, kernel proofs, CPU dense-vs-online-softmax differential, freestanding Hexagon lowering.
 
 **Remaining:** the on-device `>= 350 tok/s` `pp512` prefill gate. Blocked on Razr, the Hexagon simulator, and Qwen4 weights. Wave 2 parity/PPL stays open on the same blockers.
 
-## Wave 5 — Blocked
+## Wave 5 — Part 1 in review
 
-Needs Razr + Hexagon simulator + Qwen4 weights.
+- **Part 1 in review** (`feat/w5-mtp-tree`): in-CDSP `M = 1..8` `blk.40` MTP speculative tree, kernel proofs, CPU speculative-vs-greedy differential.
 
-In-CDSP `M=1..8` `blk.40` MTP tree decode + 100% Lean 4 `linfer serve` (`LeanSys.Http` OpenAI SSE + `/health` + UFS prefix cache) + 11-run `receipts.json` auto-tuning (`>= 35–40+ tok/s` effective decode).
+**Remaining:** 100% Lean 4 `linfer serve` (`LeanSys.Http` OpenAI SSE + `/health` + UFS prefix cache) and 11-run `receipts.json` auto-tuning (`>= 35–40+ tok/s` effective decode). Blocked on Razr, the Hexagon simulator, and Qwen4 weights.
 
 ## Wave 6 — Blocked
 
