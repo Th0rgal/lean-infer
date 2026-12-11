@@ -5,8 +5,10 @@ import LeanInfer.Host.Serve
 
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]`
 
-Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. `--max-requests 0` serves until
-an accept times out. `--self-check` dispatches `/health` in process and exits.
+Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. `--max-requests 0` runs
+continuously as a daemon across idle polls; a positive count stops after serving that many
+connections (or after a 5 s idle accept timeout). `--self-check` dispatches `/health` in process
+and exits.
 -/
 
 namespace LeanInfer.Host.ServeCli
