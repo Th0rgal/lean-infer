@@ -12,6 +12,8 @@ import LeanInfer.Proofs.VtcmMoeProofs
 import LeanInfer.Proofs.DeltaNetProofs
 import LeanInfer.Proofs.QsaFlashProofs
 import LeanInfer.Proofs.MtpTreeProofs
+import LeanInfer.Proofs.TuneReceiptsProofs
+import LeanInfer.Proofs.PrefixCacheProofs
 import LeanInfer.Proofs.AuditCore
 import LeanInfer.Proofs.AxiomAudit
 

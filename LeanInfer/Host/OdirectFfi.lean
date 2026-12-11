@@ -11,6 +11,10 @@ namespace LeanInfer.Host
 @[extern "linfer_odirect_open"]
 opaque odirectOpen (path : @& String) : IO UInt32
 
+/-- Open `path` read-write with `O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC` (mode `0600`). -/
+@[extern "linfer_odirect_open_rw"]
+opaque odirectOpenRw (path : @& String) : IO UInt32
+
 /-- File size in bytes (`fstat`). -/
 @[extern "linfer_odirect_size"]
 opaque odirectSize (fd : UInt32) : IO UInt64
@@ -19,6 +23,11 @@ opaque odirectSize (fd : UInt32) : IO UInt64
     `0 < len ≤ 1 MiB`, and the whole range lies before end of file. -/
 @[extern "linfer_odirect_pread"]
 opaque odirectPread (fd : UInt32) (off : UInt64) (len : USize) : IO ByteArray
+
+/-- Write `data` at `offset` with `pwrite` on an `O_DIRECT` descriptor. Fails unless `offset` and
+    `data.size` are positive multiples of 4096. -/
+@[extern "linfer_odirect_pwrite"]
+opaque odirectPwrite (fd : UInt32) (offset : UInt64) (data : @& ByteArray) : IO Unit
 
 /-- Close the descriptor. -/
 @[extern "linfer_odirect_close"]

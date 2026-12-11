@@ -12,4 +12,6 @@ import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Contracts.DeltaNet
 import LeanInfer.Contracts.QsaFlash
 import LeanInfer.Contracts.MtpTree
+import LeanInfer.Contracts.TuneReceipts
+import LeanInfer.Contracts.PrefixCache
 import LeanInfer.Lint.TrustedGate

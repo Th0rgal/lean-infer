@@ -80,11 +80,11 @@ private theorem go_hazard (cfg : MoePingPongConfig) (hvalid : cfg.valid) :
   | _, [], _, hmem, _, _, _, _ => by simp [buildMoePingPongSchedule.go] at hmem
   | _, [_], step, hmem, _, _, _, hp => by
     simp [buildMoePingPongSchedule.go, MoeScheduleStep.epilogue] at hmem
-    simp [hmem, MoeScheduleStep.epilogue] at hp
+    simp [hmem] at hp
   | k, _ :: eNext :: more, step, hmem, e, f, hc, hp => by
     simp only [buildMoePingPongSchedule.go, List.mem_cons] at hmem
     rcases hmem with rfl | htail
-    · simp [MoeScheduleStep.steady, hc, hp, slotOf_ne cfg hvalid k, regions_of_valid cfg hvalid k]
+    · simp [MoeScheduleStep.steady, slotOf_ne cfg hvalid k, regions_of_valid cfg hvalid k]
     · exact go_hazard cfg hvalid (k + 1) (eNext :: more) step htail e f hc hp
 
 private theorem go_prefetch_mem (cfg : MoePingPongConfig) :
@@ -93,7 +93,7 @@ private theorem go_prefetch_mem (cfg : MoePingPongConfig) :
   | _, [], _, hmem, _, _ => by simp [buildMoePingPongSchedule.go] at hmem
   | _, [_], step, hmem, _, hp => by
     simp [buildMoePingPongSchedule.go, MoeScheduleStep.epilogue] at hmem
-    simp [hmem, MoeScheduleStep.epilogue] at hp
+    simp [hmem] at hp
   | k, _ :: eNext :: more, step, hmem, e, hp => by
     simp only [buildMoePingPongSchedule.go, List.mem_cons] at hmem
     rcases hmem with rfl | htail

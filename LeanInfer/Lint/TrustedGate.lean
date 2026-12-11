@@ -261,8 +261,9 @@ def allowedHashTokens : List String :=
     import `Lean`; the audit roots may import them but contain nothing besides imports and one
     audit command, so no code in a `Lean`-importing context escapes the `TRUSTED.md` lock. -/
 def auditRootFiles : List String :=
-  ["LeanInferProofs.lean", "LeanInfer/Audit/Driver.lean", "LeanInfer/Audit/Cpu.lean",
-   "LeanInfer/Audit/Hexagon.lean", "LeanInfer/Audit/Packer.lean", "LeanInfer/Audit/Host.lean"]
+   ["LeanInferProofs.lean", "LeanInfer/Audit/Driver.lean", "LeanInfer/Audit/Cpu.lean",
+    "LeanInfer/Audit/Hexagon.lean", "LeanInfer/Audit/Packer.lean", "LeanInfer/Audit/Host.lean",
+    "LeanInfer/Audit/Serve.lean"]
 
 /-- External (non-`LeanInfer`) module prefixes a repository Lean file may import. Their pinned
     package sources are followed transitively by `runLintGates`, which rejects any path to `Lean`
@@ -602,8 +603,9 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
     if rel.endsWith ".lean" && (!rel.contains '/' || rel.startsWith "LeanInfer/") then
       let txt := stripLeanCommentsAndStrings (← IO.FS.readFile (repoRoot / rel))
       importsOf := (modNameOfPath rel, parseImports txt) :: importsOf
-  let auditRoots := ["LeanInferProofs", "LeanInfer.Audit.Driver", "LeanInfer.Audit.Cpu",
-    "LeanInfer.Audit.Hexagon", "LeanInfer.Audit.Packer", "LeanInfer.Audit.Host"]
+   let auditRoots := ["LeanInferProofs", "LeanInfer.Audit.Driver", "LeanInfer.Audit.Cpu",
+    "LeanInfer.Audit.Hexagon", "LeanInfer.Audit.Packer", "LeanInfer.Audit.Host",
+    "LeanInfer.Audit.Serve"]
   for r in auditRoots do
     match importsOf.lookup r with
     | none => errors := errors ++ [s!"missing axiom-audit root {r}"]
