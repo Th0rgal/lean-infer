@@ -28,8 +28,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton
 
-`c/linfer_cdsp_skel.c`, 190 lines, fnv1a64=0x2d9a8b0223c75fab
-`c/hexagon_skel.lds`, 24 lines, fnv1a64=0xcf5ba8bc1ec27801
+`c/linfer_cdsp_skel.c`, 199 lines, fnv1a64=0x6a8f32b3f72f53e4
+`c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
   FastRPC unsigned-PD skeleton linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and `qsa.o`

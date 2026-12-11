@@ -18,6 +18,7 @@ SECTIONS {
   .dynamic : { *(.dynamic) } :data :dynamic
   .got : { *(.got) } :data
   .got.plt : { *(.got.plt) } :data
+  .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data
   .data : { *(.data .data.*) } :data
   .bss : { *(.bss .bss.* COMMON) } :data
   /DISCARD/ : { *(.eh_frame) *(.comment) *(.note.*) }

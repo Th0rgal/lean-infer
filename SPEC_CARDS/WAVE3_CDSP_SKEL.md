@@ -2,8 +2,8 @@
 
 - **Repo / pin:** `Th0rgal/lean-infer`, branch `feat/cdsp-v79-skel` off `origin/main` at `ff92fe2`.
 - **Files:**
-  - `c/linfer_cdsp_skel.c` (190 LOC, `-Wall -Wextra -Werror`, line + FNV-1a-64 locked in `TRUSTED.md`)
-  - `c/hexagon_skel.lds` (24 LOC, classic 3-PHDR QuRT linker script, line + FNV-1a-64 locked in `TRUSTED.md`)
+  - `c/linfer_cdsp_skel.c` (199 LOC, `-Wall -Wextra -Werror`, line + FNV-1a-64 locked in `TRUSTED.md`)
+  - `c/hexagon_skel.lds` (25 LOC, classic 3-PHDR QuRT linker script, line + FNV-1a-64 locked in `TRUSTED.md`)
   - `TRUSTED.md`
 
 ### Spec Card: Hexagon v79 Unsigned-PD Skeleton (`c/linfer_cdsp_skel.c`, `c/hexagon_skel.lds`)

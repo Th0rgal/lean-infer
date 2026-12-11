@@ -10,7 +10,7 @@
 #include <stddef.h>
 
 typedef struct { void *pv; size_t nLen; } remote_buf;
-typedef union { remote_buf buf; uint32_t h; } remote_arg;
+typedef union { remote_buf buf; uint32_t h; uint64_t h64; } remote_arg;
 
 extern void *HAP_request_VTCM(unsigned int size, unsigned int single_page_flag) __attribute__((weak));
 extern int HAP_release_VTCM(void *pVA) __attribute__((weak));
@@ -79,6 +79,8 @@ static int gemv_supertiles(uint32_t fmt, uint32_t rows, uint32_t cols, uint32_t 
                            float *y_out, size_t y_len, void *vtcm, size_t vtcm_bytes) {
     if (fmt > 3u || rows == 0 || cols == 0 || (rows & 63u) || (cols & 63u)) return -1;
     if (rows > 65536u || cols > 65536u) return -2;
+    if ((fmt <= 1u && had_block != 0u) || (fmt >= 2u && had_block != 0u && had_block != 64u))
+        return -6;
     uint32_t bits = (fmt == 0u) ? 8u : (fmt == 1u) ? 4u : (fmt == 2u) ? 3u : 2u;
     float offset = (fmt == 0u) ? -128.0f : (fmt == 1u) ? -8.0f : (fmt == 2u) ? -4.0f : -1.5f;
     uint32_t group_bytes = 8u * bits;
@@ -86,8 +88,10 @@ static int gemv_supertiles(uint32_t fmt, uint32_t rows, uint32_t cols, uint32_t 
     uint32_t total_st_bytes = plane_bytes + 128u;
     uint32_t col_tiles = cols >> 6;
     uint32_t row_tiles = rows >> 6;
-    size_t need_w = (size_t)row_tiles * (size_t)col_tiles * (size_t)total_st_bytes;
-    if (w_len < need_w || x_len < (size_t)cols * sizeof(float) || y_len < (size_t)rows * sizeof(float))
+    uint64_t need_w = (uint64_t)row_tiles * (uint64_t)col_tiles * (uint64_t)total_st_bytes;
+    uint64_t need_x = (uint64_t)cols * (uint64_t)sizeof(float);
+    uint64_t need_y = (uint64_t)rows * (uint64_t)sizeof(float);
+    if ((uint64_t)w_len < need_w || (uint64_t)x_len < need_x || (uint64_t)y_len < need_y)
         return -3;
 
     float *x_work = (vtcm != NULL && vtcm_bytes >= (size_t)cols * sizeof(float))
@@ -141,7 +145,8 @@ int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
 
     /* Method 0: probe 8 MB VTCM + HVX units + invoke Lean-emitted MoE/DeltaNet/QSA graphs. */
     if (method == 0u && n_out >= 1u && pra != NULL &&
-        pra[n_in].buf.pv != NULL && pra[n_in].buf.nLen >= 8u * sizeof(uint32_t)) {
+        pra[n_in].buf.pv != NULL && pra[n_in].buf.nLen >= 8u * sizeof(uint32_t) &&
+        (((uintptr_t)pra[n_in].buf.pv & 3u) == 0u)) {
         uint32_t *out = (uint32_t *)pra[n_in].buf.pv;
         uint32_t hvx_units = qurt_hvx_get_units ? (uint32_t)qurt_hvx_get_units() : 0u;
         uint32_t vtcm_ok = 0u;
@@ -164,7 +169,11 @@ int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
         if (n_in != 3u || n_out != 2u || pra == NULL ||
             !pra[0].buf.pv || pra[0].buf.nLen < 4u * sizeof(uint32_t) ||
             !pra[1].buf.pv || !pra[2].buf.pv || !pra[3].buf.pv ||
-            !pra[4].buf.pv || pra[4].buf.nLen < sizeof(uint64_t))
+            !pra[4].buf.pv || pra[4].buf.nLen < sizeof(uint64_t) ||
+            (((uintptr_t)pra[0].buf.pv & 3u) != 0u) ||
+            (((uintptr_t)pra[2].buf.pv & 3u) != 0u) ||
+            (((uintptr_t)pra[3].buf.pv & 3u) != 0u) ||
+            (((uintptr_t)pra[4].buf.pv & 7u) != 0u))
             return -5;
         const uint32_t *meta = (const uint32_t *)pra[0].buf.pv;
         void *vtcm = (HAP_request_VTCM && HAP_release_VTCM)
