@@ -1,5 +1,6 @@
 import LeanInfer.Contracts.MtpTree
 import LeanInfer.Contracts.TuneReceipts
+import LeanInfer.Host.CdspFastrpc
 import LeanInfer.Host.PrefixCache
 import LeanSys.Http
 import LeanSys.Posix
@@ -108,11 +109,34 @@ def natListJson (xs : List Nat) : String :=
 def modelObject (id : String) : String :=
   "{\"id\":\"" ++ jsonEscape id ++ "\",\"object\":\"model\",\"owned_by\":\"lean-infer\"}"
 
-def healthJson (prefixEntries : Nat) : String :=
+/-- Static server description. `cdspProbe` defaults to `none` so existing callers stay valid. -/
+structure ServerConfig where
+  prefixEntries : Nat
+  mtpWidth : Nat := 8
+  cdspProbe : Option CdspProbeReceipt := none
+  deriving Inhabited
+
+/-- Method 0 receipt that names a live unsigned-PD skel (`LINF`, VTCM mapped, `rcSum = 0`). -/
+def cdspReady (r : CdspProbeReceipt) : Bool :=
+  r.magic == 0x4C494E46 && r.vtcmOk == 1 && r.rcSum == 0
+
+def healthJson (cfg : ServerConfig) : String :=
   let aliases := joinComma (serveAliases.map fun a => "\"" ++ jsonEscape a ++ "\"")
+  let ready := match cfg.cdspProbe with
+    | some r => cdspReady r
+    | none => false
+  let hvx := match cfg.cdspProbe with
+    | some r => (r.hvxUnits >>> 8).toNat
+    | none => 0
+  let vtcm := match cfg.cdspProbe with
+    | some r => if r.vtcmOk == 1 then 8 else 0
+    | none => 0
   "{\"status\":\"ok\",\"model\":\"" ++ serveModelId ++ "\",\"aliases\":[" ++ aliases ++
     "],\"backend\":\"lean-infer\",\"mtp_max_width\":" ++ toString mtpMaxTreeNodes ++
-    ",\"prefix_cache_entries\":" ++ toString prefixEntries ++ "}"
+    ",\"prefix_cache_entries\":" ++ toString cfg.prefixEntries ++
+    ",\"cdsp_ready\":" ++ (if ready then "true" else "false") ++
+    ",\"hvx_units\":" ++ toString hvx ++
+    ",\"vtcm_mb\":" ++ toString vtcm ++ "}"
 
 def modelsJson : String :=
   "{\"object\":\"list\",\"data\":[" ++
@@ -165,14 +189,12 @@ def sseBody (tokens : List Nat) : String :=
     sseChunk [] true ++
     "data: [DONE]\n\n"
 
-structure ServeState where
-  prefixEntries : Nat
-  mtpWidth : Nat
+abbrev ServeState := ServerConfig
 
 def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
   let body := req.bodySlice.toStringLossy
   if req.method == "GET" && req.path == "/health" then
-    return HttpResponse.json 200 (healthJson state.prefixEntries)
+    return HttpResponse.json 200 (healthJson state)
   if req.method == "GET" && req.path == "/v1/models" then
     return HttpResponse.json 200 modelsJson
   if req.method == "POST" && req.path == "/v1/chat/completions" then

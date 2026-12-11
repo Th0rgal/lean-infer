@@ -247,7 +247,19 @@ def serveChecks : IO (Array Bool) := do
   let health ← dispatchServe state (httpReq "GET" "/health" "")
   let healthBody := String.fromUTF8! health.body
   results := results.push (← check "GET /health" (health.status == 200 &&
-    (healthBody.splitOn serveModelId).length > 1 && (healthBody.splitOn "\"prefix_cache_entries\":2").length > 1))
+    (healthBody.splitOn serveModelId).length > 1 && (healthBody.splitOn "\"prefix_cache_entries\":2").length > 1 &&
+    (healthBody.splitOn "\"cdsp_ready\":false").length > 1 && (healthBody.splitOn "\"hvx_units\":0").length > 1))
+  let cold := healthJson { prefixEntries := 0 }
+  results := results.push (← check "healthJson without a CDSP probe" (
+    (cold.splitOn "\"cdsp_ready\":false").length > 1 && (cold.splitOn "\"hvx_units\":0").length > 1 &&
+    (cold.splitOn "\"status\":\"ok\"").length > 1))
+  let live : CdspProbeReceipt :=
+    { magic := 0x4C494E46, arch := 0x79, hvxUnits := 0x600, vtcmOk := 1,
+      dmaCalls := 0, hmxCalls := 0, hvxCalls := 0, rcSum := 0 }
+  let hot := healthJson { prefixEntries := 0, cdspProbe := some live }
+  results := results.push (← check "healthJson with a valid CDSP receipt" (
+    (hot.splitOn "\"cdsp_ready\":true").length > 1 && (hot.splitOn "\"hvx_units\":6").length > 1 &&
+    (hot.splitOn "\"vtcm_mb\":8").length > 1))
   let models ← dispatchServe state (httpReq "GET" "/v1/models" "")
   results := results.push (← check "GET /v1/models" (models.status == 200 &&
     (String.fromUTF8! models.body |>.splitOn "qwen4-35b-a3b").length > 1))

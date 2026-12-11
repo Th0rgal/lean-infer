@@ -3,12 +3,15 @@ import LeanInfer.Host.Serve
 /-!
 # `linfer-serve`
 
-`linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]`
+`linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
+  [--cdsp | --cdsp-uri URI]`
 
 Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. `--max-requests 0` runs
 continuously as a daemon across idle polls; a positive count stops after serving that many
-connections (or after a 5 s idle accept timeout). `--self-check` dispatches `/health` in process
-and exits.
+connections (or after a 5 s idle accept timeout). `--cdsp` / `--cdsp-uri` probe the unsigned-PD
+skel once at startup and publish the receipt on `/health`; a missing `libcdsprpc.so` logs a
+warning and continues with `cdspProbe := none`. `--self-check` dispatches `/health` in process
+(no CDSP probe) and exits.
 -/
 
 namespace LeanInfer.Host.ServeCli
@@ -39,8 +42,35 @@ def argNat? (args : List String) (flag : String) (default : Nat) : Except String
     | some n => .ok n
     | none => .error s!"[linfer-serve] {flag} is not a number: {v}"
 
+/-- Default unsigned-PD skel URI (`--cdsp`). -/
+def defaultCdspUri : String :=
+  "file:///liblinfer_cdsp_skel.so?linfer_cdsp_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+
 def usage : String :=
-  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] [--self-check]"
+  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] [--cdsp | --cdsp-uri URI] [--self-check]"
+
+/-- Open, probe, and close. The handle is closed if the probe throws. A missing library or a
+    failed probe logs a warning and returns `none`. -/
+def probeCdspOnce (uri : String) : IO (Option CdspProbeReceipt) := do
+  let opened ← try
+    pure (some (← openCdsp uri))
+  catch e =>
+    IO.eprintln s!"[linfer-serve] WARNING: CDSP probe failed ({e}); continuing without cdsp_ready"
+    pure none
+  match opened with
+  | none => return none
+  | some h =>
+    try
+      let r ← probeCdsp h
+      return some r
+    catch e =>
+      IO.eprintln s!"[linfer-serve] WARNING: CDSP probe failed ({e}); continuing without cdsp_ready"
+      return none
+    finally
+      try
+        closeCdsp h
+      catch _ =>
+        pure ()
 
 /-- In-process check: `/health` is 200 and names the model. -/
 def selfCheck : IO UInt32 := do
@@ -62,6 +92,16 @@ def main (args : List String) : IO UInt32 := do
     return 0
   if args.contains "--self-check" then
     return (← selfCheck)
+  let cdspUri ← match argValue? args "--cdsp-uri" with
+    | some (some u) => pure (some u)
+    | some none =>
+      IO.eprintln "[linfer-serve] --cdsp-uri needs a value"
+      return 1
+    | none =>
+      pure (if args.contains "--cdsp" then some defaultCdspUri else none)
+  let probe ← match cdspUri with
+    | some uri => probeCdspOnce uri
+    | none => pure none
   let host ← match argValue? args "--host" with
     | some (some h) => pure h
     | some none =>
@@ -96,7 +136,8 @@ def main (args : List String) : IO UInt32 := do
     return 1
   IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width}"
   try
-    let bound ← serveBound host port.toUInt16 { prefixEntries := entries, mtpWidth := width } maxReq
+    let bound ← serveBound host port.toUInt16
+      { prefixEntries := entries, mtpWidth := width, cdspProbe := probe } maxReq
     IO.println s!"[linfer-serve] served on {bound}"
     return 0
   catch e =>
