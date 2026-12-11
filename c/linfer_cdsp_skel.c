@@ -72,7 +72,12 @@ static void fwht64_inplace(float *x) {
 }
 
 /* x_scale so every |x| fits in int8. codes stay uint8; offset is applied after the dot.
- * Writes a 128 B xb: int8[64] then 64 zero bytes so a single HVX load needs no per-group pad. */
+ * Layout of the 128 B xb (little-endian words):
+ *   bytes  0..31  xb_even = xq[0,2,...,62]
+ *   bytes 32..63  xb_odd  = xq[1,3,...,63]
+ *   bytes 64..127 zero
+ * HQ4 then dots low nibbles against even lanes and high nibbles against odd lanes
+ * with two vrmpybusv, so the nibble codes never have to be interleaved. */
 static float quant_x64_into(const float *xg, int8_t *xb, int32_t *sum_x) {
     float amax = 0.f;
     for (uint32_t i = 0; i < 64u; i++) {
@@ -84,52 +89,75 @@ static float quant_x64_into(const float *xg, int8_t *xb, int32_t *sum_x) {
     if (!(amax <= 3.4e38f)) amax = 3.4e38f;
     float xs = amax / 127.f; if (xs == 0.f) xs = 1.f;
     int32_t sum = 0;
+    int8_t qv[64];
     for (uint32_t i = 0; i < 64u; i++) {
         float x = xg[i];
         if (!(x == x)) x = 0.f;
         float q = x / xs;
         if (q > 127.f) q = 127.f; if (q < -128.f) q = -128.f;
         int8_t v = (int8_t)(q >= 0.f ? (int)(q + 0.5f) : (int)(q - 0.5f));
-        xb[i] = v;
+        qv[i] = v;
         sum += v;
     }
-    /* Volatile so LLVM cannot fold the pad into memset. */
+    /* Volatile so LLVM cannot fold the stores into memset. */
     {
-        volatile uint8_t *pad = (volatile uint8_t *)xb;
-        for (uint32_t i = 64u; i < 128u; i++) pad[i] = 0u;
+        volatile uint8_t *dst = (volatile uint8_t *)xb;
+        for (uint32_t i = 0; i < 32u; i++) {
+            dst[i] = (uint8_t)qv[2u * i];
+            dst[32u + i] = (uint8_t)qv[2u * i + 1u];
+        }
+        for (uint32_t i = 64u; i < 128u; i++) dst[i] = 0u;
     }
     *sum_x = sum;
     return xs;
 }
 
-/* Horizontal sum. V6_extractw_128B takes a byte offset and ignores bits [1:0].
- * xb[64..127] is zero, so only the first 16 words (byte offsets 0, 4, ..., 60) are live. */
+/* Horizontal sum of words 0..15. Words 16..31 are 0 (bytes 64..127 stay zero), so a
+ * 4-step word tree (vror + vaddw by 32, 16, 8, 4 bytes) leaves the total in word 0.
+ * One V6_extractw_128B; the byte offset ignores bits [1:0]. */
 static int32_t hvx_sum_words(HVX_Vector v) {
-    int32_t s = 0;
-    for (uint32_t i = 0; i < 16u; i++) s += HVX(extractw)(v, i * 4u);
-    return s;
+    /* Immediate rotates of 4 bytes fold to valign; a register keeps vror. */
+    uint32_t k = 32u;
+    v = HVX(vaddw)(v, HVX(vror)(v, k)); k = 16u;
+    v = HVX(vaddw)(v, HVX(vror)(v, k)); k = 8u;
+    v = HVX(vaddw)(v, HVX(vror)(v, k)); k = 4u;
+    v = HVX(vaddw)(v, HVX(vror)(v, k));
+    return HVX(extractw)(v, 0);
 }
 
-/* HQ4: nibble codes sit in a 128 B idx vector (bytes 64..127 zero). vrmpybusv consumes
- * that vector directly; V6_vlutvvb_128B is not an identity and must not rewrite the codes. */
+/* HQ4. gp[i] holds codes (xq[2i], xq[2i+1]) as (lo nibble, hi nibble). A word
+ * logical shift by 4 followed by 0x0F0F0F0F isolates every high nibble: byte k
+ * occupies bits [8k+7:8k], so >> 4 lands [8k+7:8k+4] in [8k+3:8k] and the mask
+ * drops the bits borrowed from byte k+1. xb is the even/odd split from quant_x64_into. */
 static int32_t hvx_dot_hq4(const uint8_t *gp, const int8_t *xb) {
-    uint8_t idx[128] __attribute__((aligned(128)));
-    *(HVX_Vector *)idx = HVX(vd0)();
-    for (uint32_t i = 0; i < 32u; i++) { idx[2u * i] = gp[i] & 0xFu; idx[2u * i + 1u] = gp[i] >> 4; }
-    HVX_Vector dot = HVX(vrmpybusv)(*(const HVX_Vector *)idx, *(const HVX_Vector *)xb);
+    uint8_t raw[128] __attribute__((aligned(128)));
+    *(HVX_Vector *)raw = HVX(vd0)();
+    {
+        volatile uint8_t *dst = (volatile uint8_t *)raw;
+        for (uint32_t i = 0; i < 32u; i++) dst[i] = gp[i];
+    }
+    HVX_Vector vgp = *(const HVX_Vector *)raw;
+    HVX_Vector nib = HVX(lvsplatb)(0x0F);
+    HVX_Vector vlo = HVX(vand)(vgp, nib);
+    HVX_Vector vhi = HVX(vand)(HVX(vlsrw)(vgp, 4), nib);
+    HVX_Vector vxb = *(const HVX_Vector *)xb;
+    HVX_Vector vodd = HVX(vror)(vxb, 32); /* right-rotate 32 B: bytes 32..63 (xb_odd) -> 0..31 */
+    HVX_Vector dot = HVX(vaddw)(HVX(vrmpybusv)(vlo, vxb), HVX(vrmpybusv)(vhi, vodd));
     return hvx_sum_words(dot);
 }
 
-/* Bit-planes: scalar {0,1} codes in idx (bytes 64..127 stay zero via vd0). Weight by 2^p
- * with a logical shift so a negative part never sign-extends into the high bits. */
+/* Bit-planes: {0,1} codes placed in the same even/odd layout as xb (bytes 64..127 stay zero via vd0).
+ * Weight by 2^p with a logical shift so a negative part never sign-extends into the high bits. */
 static int32_t hvx_dot_planes(const uint8_t *gp, uint32_t bits, const int8_t *xb) {
     uint8_t idx[128] __attribute__((aligned(128)));
     int32_t acc = 0;
     for (uint32_t p = 0; p < bits; p++) {
         *(HVX_Vector *)idx = HVX(vd0)();
         for (uint32_t b = 0; b < 8u; b++)
-            for (uint32_t j = 0; j < 8u; j++)
-                idx[8u * b + j] = (uint8_t)((gp[8u * p + b] >> j) & 1u);
+            for (uint32_t j = 0; j < 8u; j++) {
+                uint32_t k = 8u * b + j;
+                idx[(k & 1u) ? (32u + (k >> 1)) : (k >> 1)] = (uint8_t)((gp[8u * p + b] >> j) & 1u);
+            }
         int32_t part = hvx_sum_words(HVX(vrmpybusv)(*(const HVX_Vector *)idx, *(const HVX_Vector *)xb));
         acc += (int32_t)((uint32_t)part << p);
     }
