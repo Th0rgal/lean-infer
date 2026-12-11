@@ -6,11 +6,10 @@ import LeanInfer.Host.OdirectFfi
 
 A prefix cache is one file of `capacityBytes`, a multiple of 4096. Entries are stored only when
 `PrefixCacheLayout` accepts them: `offsetBytes` and `byteLen` are multiples of 4096, the span
-fits, and it does not overlap an entry already stored. Reads go through the read-only `O_DIRECT`
-shim (`odirectPread`). Writes use in-place positional I/O on an `IO.FS.Handle` opened
-`.readWrite` (no `O_TRUNC`): the file is created by writing zeroed 4 KB pages, and `writeEntry`
-seeks to `e.offsetBytes` and writes only `data`. `LeanSys.Posix` exposes `pread` / `writeAll`
-but not `pwrite`, `lseek`, or `ftruncate`, so the positional write stays on `IO.FS.Handle`.
+fits, and it does not overlap an entry already stored. Create, write and read all go through the
+`O_DIRECT` shim (`odirectOpenRw`, `odirectPwrite`, `odirectPread`): `create` writes zeroed 4 KB
+pages with `pwrite`, and `writeEntry` writes `data` in place at `e.offsetBytes`. No `FILE*` and
+no `IO.FS.Handle`, so a read is never followed by a write on the same stdio stream.
 -/
 
 namespace LeanInfer.Host
@@ -30,23 +29,25 @@ def prefixCacheError (msg : String) : IO.Error :=
 private def zeroPage : ByteArray :=
   ByteArray.mk (Array.replicate prefixPageBytes 0)
 
-/-- Write `page` exactly `pages` times at the current cursor. -/
-private def writePages (h : IO.FS.Handle) : Nat → IO Unit
+/-- Write `page` at offsets `0, page.size, …` for `pages` pages. `page.size` is 4096. -/
+private def writeZeroPages (fd : UInt32) (page : ByteArray) : Nat → IO Unit
   | 0 => pure ()
   | n + 1 => do
-    h.write zeroPage
-    writePages h n
+    odirectPwrite fd ((n * page.size).toUInt64) page
+    writeZeroPages fd page n
 
-/-- Create `path` as `capacityBytes` zero bytes, written 4 KB at a time (no `Array.replicate` of
-    the whole file), and open it `O_DIRECT`. `capacityBytes` must be a positive multiple of 4096.
-    The create handle is `.write` only to make the file; later writes reopen `.readWrite`. -/
+/-- Create `path` as `capacityBytes` zero bytes, written 4 KB at a time through `O_DIRECT`
+    `pwrite` (no `Array.replicate` of the whole file, no page-cache fill). `capacityBytes` must be
+    a positive multiple of 4096. -/
 def PrefixCacheStore.create (path : System.FilePath) (capacityBytes : Nat) : IO PrefixCacheStore := do
   if capacityBytes == 0 || capacityBytes % prefixPageBytes != 0 then
     throw (prefixCacheError s!"capacity {capacityBytes} is not a positive multiple of 4096")
-  let h ← IO.FS.Handle.mk path .write
-  writePages h (capacityBytes / prefixPageBytes)
-  h.flush
-  let fd ← odirectOpen path.toString
+  let fd ← odirectOpenRw path.toString
+  try
+    writeZeroPages fd zeroPage (capacityBytes / prefixPageBytes)
+  catch e =>
+    try odirectClose fd catch _ => pure ()
+    throw e
   return { path := path, fd := fd, layout := { capacityBytes := capacityBytes, entries := [] } }
 
 def PrefixCacheStore.close (st : PrefixCacheStore) : IO Unit :=
@@ -57,35 +58,17 @@ def PrefixCacheStore.accepts (st : PrefixCacheStore) (e : PrefixCacheEntry) (dat
   data.size == e.byteLen &&
     ({ st.layout with entries := st.layout.entries ++ [e] }).validBool
 
-/-- Move the read/write cursor to `off` without rewriting the prefix. `Handle` has no `seek`, so
-    this reads and discards `off` bytes from the start of a `.readWrite` handle (cursor starts at
-    0, and `.readWrite` does not set `O_TRUNC`). -/
-private def seekRead (h : IO.FS.Handle) (off : Nat) : IO Unit := do
-  if off == 0 then
-    pure ()
-  else
-    let got ← h.read off.toUSize
-    if got.size != off then
-      throw (prefixCacheError s!"seek read {got.size} bytes, wanted {off}")
-
-/-- Append `e` and write its pages in place at `e.offsetBytes`. Refuses an entry the layout
-    contract rejects, whose byte length does not match `data`, or whose span does not fit the
-    file that was created. Does not read the file into RAM and does not truncate it. -/
+/-- Append `e` and write its pages in place at `e.offsetBytes` with `odirectPwrite`. Refuses an
+    entry the layout contract rejects, whose byte length does not match `data`, or whose file is
+    not exactly `capacityBytes`. Does not read the file into RAM and does not truncate it. -/
 def PrefixCacheStore.writeEntry (st : PrefixCacheStore) (e : PrefixCacheEntry) (data : ByteArray) :
     IO PrefixCacheStore := do
   if !st.accepts e data then
     throw (prefixCacheError "entry rejected (alignment, overlap, bounds, or length)")
-  if st.layout.capacityBytes == 0 || st.layout.capacityBytes % prefixPageBytes != 0 then
-    throw (prefixCacheError s!"capacity {st.layout.capacityBytes} is not a positive multiple of 4096")
-  if e.offsetBytes + e.byteLen > st.layout.capacityBytes then
-    throw (prefixCacheError "entry span exceeds capacity")
   let fileBytes ← odirectSize st.fd
-  if fileBytes.toNat != st.layout.capacityBytes then
+  if fileBytes != st.layout.capacityBytes.toUInt64 then
     throw (prefixCacheError s!"file is {fileBytes.toNat} bytes, layout capacity is {st.layout.capacityBytes}")
-  let h ← IO.FS.Handle.mk st.path .readWrite
-  seekRead h e.offsetBytes
-  h.write data
-  h.flush
+  odirectPwrite st.fd e.offsetBytes.toUInt64 data
   return { st with layout := { st.layout with entries := st.layout.entries ++ [e] } }
 
 /-- Read `e.byteLen` bytes at `e.offsetBytes` through `O_DIRECT`. -/

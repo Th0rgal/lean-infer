@@ -28,26 +28,34 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim
 
-`c/linfer_host_shim.c`, 80 lines, fnv1a64=0xdddd3a0dc768bd97
-`LeanInfer/Host/OdirectFfi.lean`, 27 lines, fnv1a64=0xfa7b3791f2650e7a
+`c/linfer_host_shim.c`, 122 lines, fnv1a64=0x18e552fc5765371d
+`LeanInfer/Host/OdirectFfi.lean`, 36 lines, fnv1a64=0xef673eeb1d072f6c
 
-- **Does:** Four Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_size`,
-  `linfer_odirect_pread`, `linfer_odirect_close`) bound by `LeanInfer/Host/OdirectFfi.lean`, the
-  only module allowed to declare `@[extern]`. `linfer lint` checks that the bound symbols equal the
-  shim's `LEAN_EXPORT` symbols, that every `extern` token there is an `@[extern "sym"]` attribute, and
-  that each export takes as many C parameters as its Lean binding has binders (no `IO` world argument).
-  Those structural checks read raw source and are not a parser, so the binding module itself is also
-  line- and FNV-locked here (lint fails if it is not listed): any edit to it, including comments,
-  needs a `TRUSTED.md` update. Paths containing a NUL byte are rejected; `off_t` is 64-bit.
+- **Does:** Six Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+  `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`)
+  bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
+  `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
+  `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
+  parameters as its Lean binding has binders (no `IO` world argument). Those structural checks read
+  raw source and are not a parser, so the binding module itself is also line- and FNV-locked here
+  (lint fails if it is not listed): any edit to it, including comments, needs a `TRUSTED.md` update.
+  Paths containing a NUL byte are rejected; `off_t` is 64-bit.
   Built with `-Wall -Wextra -Werror` into `liblinfer_host_shim.a`.
-- **Trusted:** Files are opened `O_RDONLY | O_DIRECT | O_CLOEXEC` (no page-cache fill; the open fails
-  where `O_DIRECT` is unavailable, never silently falling back to buffered I/O). `pread` returns a
-  `ByteArray` of exactly `len` bytes or an IO error: it rejects offsets or lengths that are not
-  multiples of 4096, `len = 0`, `len > 1 MiB` and offset overflow, retries `EINTR`, fails on EOF, and
-  reads through a 4096-aligned `posix_memalign` bounce buffer (the `O_DIRECT` user-buffer rule).
+- **Trusted:** Read-only files are opened `O_RDONLY | O_DIRECT | O_CLOEXEC`. Prefix-cache files are
+  opened `O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC` with mode `0600` (`linfer_odirect_open_rw`; empty
+  paths rejected). The open fails where `O_DIRECT` is unavailable, never silently falling back to
+  buffered I/O. `pread` returns a `ByteArray` of exactly `len` bytes or an IO error: it rejects
+  offsets or lengths that are not multiples of 4096, `len = 0`, `len > 1 MiB` and offset overflow,
+  retries `EINTR`, fails on EOF, and reads through a 4096-aligned `posix_memalign` bounce buffer
+  (the `O_DIRECT` user-buffer rule). `pwrite` (`linfer_odirect_pwrite`) writes exactly `data.size`
+  bytes at `offset` or an IO error: it rejects a non-`ByteArray`, offsets or lengths that are not
+  multiples of 4096, `len = 0` and offset overflow (`offset > INT64_MAX - len`), copies into a
+  4096-aligned bounce buffer, retries `EINTR`, and loops until every byte is written (a zero-length
+  `pwrite` is an error). No `FILE*`, so a read is never followed by a write on one stdio stream.
 - **Tested:** `linfer-host-test` (synthetic 3-page shard: every row read back exactly, parallel and
   async prefetch, misaligned / zero / oversized / past-EOF / straddling-EOF reads, out-of-range rows
-  and heads, short and missing files all rejected).
+  and heads, short and missing files all rejected; prefix-cache create/write/read through
+  `O_DIRECT`, plus `odirectPwrite` rejecting offset `4095` and length `100`).
 - **Not tested:** UFS 4.0 latency and the 0 MB page-cache growth gate on the Razr (Wave 3 device gate).
 
 ## Axiom-audit modules

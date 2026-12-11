@@ -226,6 +226,10 @@ def prefixCacheChecks (dir : System.FilePath) : IO (Array Bool) := do
     let short := st.lookup [1, 2, 9]
     results := results.push (← check "prefix cache shorter fallback" (short == some e0))
     results := results.push (← check "prefix cache overlap rejected" (← fails (st.writeEntry overlap (prefixPage 1))))
+    results := results.push (← check "odirectPwrite unaligned offset rejected"
+      (← fails (odirectPwrite st.fd 4095 pageA)))
+    results := results.push (← check "odirectPwrite unaligned length rejected"
+      (← fails (odirectPwrite st.fd 0 (ByteArray.mk (Array.replicate 100 1)))))
     st.close
   finally
     try IO.FS.removeFile path catch _ => pure ()

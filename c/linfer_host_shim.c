@@ -1,9 +1,10 @@
 /*
  * linfer_host_shim.c — Host-side O_DIRECT page reader for lean-infer Engram shards.
  * Bound 1-to-1 by `LeanInfer/Host/OdirectFfi.lean`; line-count + FNV-1a-64 locked in `TRUSTED.md`.
- * Every read is page-aligned (offset and length multiples of 4096), bounded by LINFER_MAX_READ,
- * staged through a 4096-aligned bounce buffer (O_DIRECT user-buffer rule) and must be complete:
- * short reads (EOF) and misaligned requests fail closed with an IO error, never partial data.
+ * Every read and write is page-aligned (offset and length multiples of 4096). Reads are bounded by
+ * LINFER_MAX_READ, staged through a 4096-aligned bounce buffer (O_DIRECT user-buffer rule) and must
+ * be complete: short reads (EOF) and misaligned requests fail closed with an IO error, never
+ * partial data. Writes use pwrite on an O_RDWR | O_DIRECT descriptor (no FILE* seek/read/write).
  * Signatures follow the Lean v4.36 `IO` FFI convention: no world argument, scalars unboxed.
  */
 #ifndef __APPLE__
@@ -71,6 +72,47 @@ LEAN_EXPORT lean_obj_res linfer_odirect_pread(uint32_t fd, uint64_t off, size_t 
     memcpy(lean_sarray_cptr(ba), bounce, len);
     free(bounce);
     return lean_io_result_mk_ok(ba);
+}
+
+/* Open `path` read-write with O_DIRECT, creating it mode 0600 if absent (no page-cache fill). */
+LEAN_EXPORT lean_obj_res linfer_odirect_open_rw(b_lean_obj_arg path) {
+    const char *s = lean_string_cstr(path);
+    size_t n = strlen(s);
+    if (n == 0) return linfer_err("empty path", EINVAL);
+    if (n + 1 != lean_string_size(path))
+        return linfer_err("path contains a NUL byte", EINVAL);
+#ifdef O_DIRECT
+    int fd = open(s, O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC, 0600);
+    if (fd < 0) return linfer_err("open(O_RDWR|O_DIRECT) failed", errno);
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+#else
+    (void)path;
+    return linfer_err("O_DIRECT unsupported on this platform", ENOTSUP);
+#endif
+}
+
+/* Write exactly `len` bytes of `data` at `off` with pwrite. Requires off % 4096 == 0,
+ * len % 4096 == 0 and len > 0. Copies into a 4096-aligned bounce buffer first. */
+LEAN_EXPORT lean_obj_res linfer_odirect_pwrite(uint32_t fd, uint64_t off, b_lean_obj_arg data) {
+    if (!lean_is_sarray(data)) return linfer_err("pwrite data is not a ByteArray", EINVAL);
+    size_t len = lean_sarray_size(data);
+    if (len == 0 || len % LINFER_PAGE != 0 || off % LINFER_PAGE != 0)
+        return linfer_err("misaligned or empty O_DIRECT write", EINVAL);
+    if (off > (uint64_t)INT64_MAX - len) return linfer_err("offset overflow", EOVERFLOW);
+    void *bounce = NULL;
+    int rc = posix_memalign(&bounce, LINFER_PAGE, len);
+    if (rc != 0) return linfer_err("posix_memalign failed", rc);
+    memcpy(bounce, lean_sarray_cptr(data), len);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite((int)fd, (char *)bounce + done, len - done, (off_t)(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { int e = errno; free(bounce); return linfer_err("pwrite failed", e); }
+        if (n == 0) { free(bounce); return linfer_err("short write", EIO); }
+        done += (size_t)n;
+    }
+    free(bounce);
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 /* Close `fd`. */
