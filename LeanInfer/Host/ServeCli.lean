@@ -13,14 +13,29 @@ namespace LeanInfer.Host.ServeCli
 
 open LeanInfer.Host
 
-def argValue (args : List String) (flag : String) (default : String) : String :=
+/-- Value after `flag`, or `none` when the flag is absent. `some none` when the flag is present
+    but has no value (end of args, or the next token is another `--` flag). -/
+def argValue? (args : List String) (flag : String) : Option (Option String) :=
   match args with
-  | [] => default
-  | f :: v :: rest => if f == flag then v else argValue (v :: rest) flag default
-  | f :: rest => if f == flag then default else argValue rest flag default
+  | [] => none
+  | f :: rest =>
+    if f == flag then
+      match rest with
+      | [] => some none
+      | v :: _ =>
+        if v.startsWith "--" then some none else some (some v)
+    else
+      argValue? rest flag
 
-def argNat (args : List String) (flag : String) (default : Nat) : Nat :=
-  (argValue args flag (toString default)).toNat!
+/-- Natural after `flag`. Absent uses `default`. A missing or non-numeric value is an error. -/
+def argNat? (args : List String) (flag : String) (default : Nat) : Except String Nat :=
+  match argValue? args flag with
+  | none => .ok default
+  | some none => .error s!"[linfer-serve] {flag} needs a number"
+  | some (some v) =>
+    match v.toNat? with
+    | some n => .ok n
+    | none => .error s!"[linfer-serve] {flag} is not a number: {v}"
 
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] [--self-check]"
@@ -45,13 +60,37 @@ def main (args : List String) : IO UInt32 := do
     return 0
   if args.contains "--self-check" then
     return (← selfCheck)
-  let host := argValue args "--host" "127.0.0.1"
-  let port := argNat args "--port" 8090
-  let width := argNat args "--mtp-width" 8
-  let entries := argNat args "--prefix-entries" 0
-  let maxReq := argNat args "--max-requests" 0
+  let host ← match argValue? args "--host" with
+    | some (some h) => pure h
+    | some none =>
+      IO.eprintln "[linfer-serve] --host needs a value"
+      return 1
+    | none => pure "127.0.0.1"
+  let port ← match argNat? args "--port" 8090 with
+    | .ok n => pure n
+    | .error msg =>
+      IO.eprintln msg
+      return 1
+  let width ← match argNat? args "--mtp-width" 8 with
+    | .ok n => pure n
+    | .error msg =>
+      IO.eprintln msg
+      return 1
+  let entries ← match argNat? args "--prefix-entries" 0 with
+    | .ok n => pure n
+    | .error msg =>
+      IO.eprintln msg
+      return 1
+  let maxReq ← match argNat? args "--max-requests" 0 with
+    | .ok n => pure n
+    | .error msg =>
+      IO.eprintln msg
+      return 1
   if port > 65535 then
     IO.eprintln "[linfer-serve] port out of range"
+    return 1
+  if width < 1 || width > 8 then
+    IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"
     return 1
   IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width}"
   try

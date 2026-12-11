@@ -55,6 +55,64 @@ theorem not_better_tok_le (a b : TuneRunReceipt) (h : tuneBetterBool a b = false
   simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
   omega
 
+theorem not_tuneBetter_of_bool_false (a b : TuneRunReceipt) (h : tuneBetterBool a b = false) :
+    ¬ tuneBetter a b := by
+  intro hb
+  have := (tuneBetter_iff_bool a b).mp hb
+  simp [h] at this
+
+private theorem foldBetter_beats (best : TuneRunReceipt) :
+    ∀ rs, ¬ tuneBetter best (foldBetter best rs) ∧
+      ∀ r, r ∈ rs → ¬ tuneBetter r (foldBetter best rs)
+  | [] => by
+    simp only [foldBetter]
+    exact And.intro
+      (by
+        intro h
+        unfold tuneBetter at h
+        omega)
+      (by
+        intro _ hr
+        cases hr)
+  | r0 :: rs => by
+    cases hb : tuneBetterBool r0 best with
+    | false =>
+      have hnot : ¬ tuneBetter r0 best := not_tuneBetter_of_bool_false r0 best hb
+      have ih := foldBetter_beats best rs
+      have hfold : foldBetter best (r0 :: rs) = foldBetter best rs := by
+        simp [foldBetter, hb]
+      refine ⟨by rw [hfold]; exact ih.1, ?_⟩
+      intro r hr
+      rw [hfold]
+      cases List.mem_cons.mp hr with
+      | inl heq =>
+        subst heq
+        intro hbet
+        have hwin := ih.1
+        unfold tuneBetter at hbet hwin hnot
+        omega
+      | inr hmem =>
+        exact ih.2 r hmem
+    | true =>
+      have hbet0 : tuneBetter r0 best := (tuneBetter_iff_bool r0 best).mpr hb
+      have ih := foldBetter_beats r0 rs
+      have hfold : foldBetter best (r0 :: rs) = foldBetter r0 rs := by
+        simp [foldBetter, hb]
+      refine ⟨?_, ?_⟩
+      · rw [hfold]
+        intro hback
+        have hwin := ih.1
+        unfold tuneBetter at hback hwin hbet0
+        omega
+      · intro r hr
+        rw [hfold]
+        cases List.mem_cons.mp hr with
+        | inl heq =>
+          subst heq
+          exact ih.1
+        | inr hmem =>
+          exact ih.2 r hmem
+
 theorem foldBetter_ge (best : TuneRunReceipt) :
     ∀ rs r, r = best ∨ r ∈ rs → r.effectiveTokPerSec ≤ (foldBetter best rs).effectiveTokPerSec
   | [], r, hr => by
@@ -95,11 +153,12 @@ theorem foldBetter_ge (best : TuneRunReceipt) :
         | inr htail =>
           exact foldBetter_ge best rs r (Or.inr htail)
 
+/-- The selected receipt is a safe member, and no other safe run is `tuneBetter` than it
+    (throughput, then temperature, then `runId`). -/
 theorem selectBestReceipt_sound (c : TuneCampaign) (r : TuneRunReceipt)
     (h : selectBestReceipt c = some r) :
     r ∈ c.runs ∧ r.passesSafety c.limits ∧
-      ∀ r', r' ∈ c.runs → r'.passesSafety c.limits →
-        r'.effectiveTokPerSec ≤ r.effectiveTokPerSec := by
+      ∀ r', r' ∈ c.runs → r'.passesSafety c.limits → ¬ tuneBetter r' r := by
   unfold selectBestReceipt at h
   by_cases hv : c.validBool = true
   · simp only [hv, ite_true] at h
@@ -123,17 +182,20 @@ theorem selectBestReceipt_sound (c : TuneCampaign) (r : TuneRunReceipt)
       refine ⟨(hsub _ hmemFold).1,
         foldBetter_safe c.limits r0 ((hsub r0 List.mem_cons_self).2) rs
           (fun x hx => (hsub x (List.mem_cons_of_mem _ hx)).2), ?_⟩
-      intro r' hr' hs'
+      intro r' hr' hs' hbet
       have hpass : r'.passesSafetyBool c.limits = true :=
         (TuneRunReceipt.passesSafety_iff_bool c.limits r').mp hs'
       have hin : r' ∈ r0 :: rs := by
         have : r' ∈ c.runs.filter (fun y => y.passesSafetyBool c.limits) :=
           List.mem_filter.mpr ⟨hr', hpass⟩
         simpa [hsafe] using this
-      exact foldBetter_ge r0 rs r' (by
-        cases List.mem_cons.mp hin with
-        | inl heq => exact Or.inl heq
-        | inr hmem => exact Or.inr hmem)
+      have hbeats := foldBetter_beats r0 rs
+      cases List.mem_cons.mp hin with
+      | inl heq =>
+        subst heq
+        exact hbeats.1 hbet
+      | inr hmem =>
+        exact hbeats.2 r' hmem hbet
   · simp [hv] at h
 
 theorem selectBestReceipt_none_iff (c : TuneCampaign) :

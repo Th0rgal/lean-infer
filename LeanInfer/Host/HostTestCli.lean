@@ -2,6 +2,7 @@ import LeanInfer.Host.EngramIo
 import LeanInfer.Host.CdspDoorbell
 import LeanInfer.Host.PrefixCache
 import LeanInfer.Host.Serve
+import LeanInfer.Contracts.TuneReceipts
 
 /-!
 # `linfer-host-test`
@@ -220,8 +221,10 @@ def prefixCacheChecks (dir : System.FilePath) : IO (Array Bool) := do
     let got1 ← st.readEntry e1
     results := results.push (← check "prefix cache O_DIRECT readback"
       (got0.data == pageA.data && got1.data == data1.data))
-    let hit := st.lookup (prefixHashOf [1, 2, 3]) [1, 2, 3, 9]
+    let hit := st.lookup [1, 2, 3, 9]
     results := results.push (← check "prefix cache longest lookup" (hit == some e1))
+    let short := st.lookup [1, 2, 9]
+    results := results.push (← check "prefix cache shorter fallback" (short == some e0))
     results := results.push (← check "prefix cache overlap rejected" (← fails (st.writeEntry overlap (prefixPage 1))))
     st.close
   finally
@@ -246,7 +249,7 @@ def serveChecks : IO (Array Bool) := do
   let chat ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "{\"max_tokens\":4}")
   let chatBody := String.fromUTF8! chat.body
   results := results.push (← check "POST /v1/chat/completions" (chat.status == 200 &&
-    (chatBody.splitOn "chat.completion").length > 1 && (chatBody.splitOn "[5,1,7,9]").length > 1))
+    (chatBody.splitOn "chat.completion").length > 1 && (chatBody.splitOn "[1,5,1,7]").length > 1))
   let sse ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "{\"stream\":true,\"max_tokens\":2}")
   let sseBody := String.fromUTF8! sse.body
   results := results.push (← check "POST SSE stream" (sse.status == 200 &&
@@ -258,6 +261,40 @@ def serveChecks : IO (Array Bool) := do
   results := results.push (← check "unknown path is 404" (missing.status == 404))
   let wrong ← dispatchServe state (httpReq "POST" "/health" "")
   results := results.push (← check "wrong method is 405" (wrong.status == 405))
+  let mut decodeOk := true
+  for w in [1, 2, 4, 8] do
+    for n in [0, 1, 2, 5, 9] do
+      if decodeTokens w n != loopbackTokens [] n then decodeOk := false
+  results := results.push (← check "decodeTokens matches loopbackTokens" decodeOk)
+  let spaced ← dispatchServe state (httpReq "POST" "/v1/chat/completions" " \n{\"max_tokens\" : 4}\n ")
+  results := results.push (← check "whitespace JSON body" (spaced.status == 200 &&
+    (String.fromUTF8! spaced.body |>.splitOn "[1,5,1,7]").length > 1))
+  let limits : TuneGateLimits := { maxRssMiB := 2048, maxTempC := 85 }
+  let tuneRun (id width chunk depth tps temp : Nat) : TuneRunReceipt :=
+    { runId := id, mtpWidth := width, chunkTokens := chunk, engramPrefetchDepth := depth,
+      adspSsrCount := 0, lmkdKillCount := 0, pageCacheDeltaKb := 0,
+      peakRssMiB := 1024, peakTempC := temp, effectiveTokPerSec := tps }
+  let campaign : TuneCampaign :=
+    { limits := limits
+      runs :=
+        [ tuneRun 0 1 16 1 20 40
+        , tuneRun 1 2 16 1 28 41
+        , tuneRun 2 2 32 2 31 42
+        , tuneRun 3 4 32 2 36 44
+        , tuneRun 4 4 64 2 39 46
+        , tuneRun 5 8 32 3 41 50
+        , tuneRun 6 8 64 3 44 55
+        , tuneRun 7 8 64 4 48 52
+        , tuneRun 8 1 64 1 22 38
+        , tuneRun 9 4 16 4 33 43
+        , tuneRun 10 2 64 2 35 45 ] }
+  let json := campaign.toJson
+  let best := selectBestReceipt campaign
+  let short : TuneCampaign := { campaign with runs := campaign.runs.dropLast }
+  results := results.push (← check "11-run receipts.json and winner" (
+    (json.splitOn "\"runId\":7").length > 1 && (json.splitOn "\"runId\":10").length > 1 &&
+      best == some (tuneRun 7 8 64 4 48 52) &&
+      !short.valid && selectBestReceipt short == none))
   return results
 
 /-- All checks; the shard descriptor is closed even when a check throws. -/

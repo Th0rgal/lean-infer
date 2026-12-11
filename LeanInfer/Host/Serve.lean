@@ -55,29 +55,34 @@ def mtpStep (history : List Nat) (width : Nat) : List Nat :=
     | fuel + 1 =>
       if i ≥ w then draft
       else
-        let seen := (List.range i).map fun j => draft[j]!
+        let seen := draft.take i
         let tok := if i == 0 then anchor else loopbackNext (committed ++ seen)
         go fuel (i + 1) (draft ++ [tok])
   let draft := go w 0 []
   let target := List.range w |>.map fun i =>
-    loopbackNext (committed ++ (List.range (i + 1)).map fun j => draft[j]!)
+    loopbackNext (committed ++ draft.take (i + 1))
   let tree : MtpTreeSpec :=
     { nodes := w, parentIdx := List.range w |>.map fun i => if i == 0 then 0 else i - 1 }
   match verifyMtpDraft tree draft target with
   | some res => res.emittedTokens
   | none => loopbackTokens history w
 
-/-- Decode `count` tokens, `width` at a time. -/
+/-- Decode `count` tokens, `width` at a time. The first token is `loopbackNext []`, matching
+    `loopbackTokens [] count`. Each step may emit more than the remaining budget, so the result is
+    sliced to `count`. -/
 def decodeTokens (width count : Nat) : List Nat :=
-  let rec go (fuel : Nat) (history : List Nat) : List Nat :=
-    match fuel with
-    | 0 => history
-    | fuel + 1 =>
-      if history.length >= count then history
-      else
-        let step := mtpStep history (min width (count - history.length))
-        go fuel (history ++ step)
-  go count []
+  if count == 0 then
+    []
+  else
+    let rec go (fuel : Nat) (history : List Nat) : List Nat :=
+      match fuel with
+      | 0 => history
+      | fuel + 1 =>
+        if history.length >= count then history
+        else
+          let step := mtpStep history (min width (count - history.length))
+          go fuel (history ++ step)
+    (go count [loopbackNext []]).take count
 
 def jsonEscape (s : String) : String :=
   let rec go : List Char → String
@@ -116,20 +121,26 @@ def modelsJson : String :=
 def errorJson (msg : String) : String :=
   "{\"error\":{\"message\":\"" ++ jsonEscape msg ++ "\",\"type\":\"invalid_request_error\"}}"
 
+/-- Drop spaces, newlines, carriage returns, and tabs so `"stream" : true` still parses. -/
+def stripJsonWs (s : String) : String :=
+  String.ofList (s.toList.filter fun c => c != ' ' && c != '\n' && c != '\r' && c != '\t')
+
 /-- `true` when the JSON object contains `"stream":true` with optional whitespace. -/
 def jsonStreamFlag (body : String) : Bool :=
-  let compact := body.replace " " ""
+  let compact := stripJsonWs body
   (compact.splitOn "\"stream\":true").length > 1
 
 /-- Value of the first `"max_tokens":N` field, or `default`. -/
 def jsonMaxTokens (body : String) (default : Nat) : Nat := Id.run do
-  let compact := body.replace " " ""
+  let compact := stripJsonWs body
   let key := "\"max_tokens\":"
   let parts := compact.splitOn key
   match parts with
   | _ :: rest :: _ =>
     let digits := (rest.takeWhile fun c => '0' ≤ c && c ≤ '9')
-    if digits.isEmpty then default else digits.toNat!
+    match digits.toNat? with
+    | some n => n
+    | none => default
   | _ => default
 
 /-- Tokens requested for one completion. Capped at 32 so a request cannot loop. -/
@@ -165,7 +176,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
   if req.method == "GET" && req.path == "/v1/models" then
     return HttpResponse.json 200 modelsJson
   if req.method == "POST" && req.path == "/v1/chat/completions" then
-    if body.isEmpty || !body.startsWith "{" then
+    let trimmed := body.trimAscii.toString
+    if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
       return HttpResponse.json 400 (errorJson "malformed body")
     let tokens := decodeTokens state.mtpWidth (requestedTokens body)
     if jsonStreamFlag body then
