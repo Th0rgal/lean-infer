@@ -11,7 +11,8 @@ open LeanInfer.Contracts
 
 A valid tree builds a causal `nodes × nodes` mask (`qsaMaskCausal`) and a causal parent list
 (`MtpTreeParents.causal`). A successful `verifyMtpDraft` returns a non-empty accept path whose
-emitted tokens stay inside `1..nodes` and whose rollback node is inside the tree.
+emitted tokens stay inside `1..nodes`, equal the target tokens on that path, and whose rollback
+node is inside the tree.
 -/
 
 private theorem chain_le (t : MtpTreeSpec) (hv : t.valid) :
@@ -199,6 +200,93 @@ private theorem verifyWalk_path_le (t : MtpTreeSpec) (draft target : List Nat) :
           exact (Nat.add_one_le_iff).mpr (Nat.lt_of_le_of_lt hacc hlt)
         simpa [verifyMtpWalk, hchild] using
           verifyWalk_path_le t draft target fuel c (acc ++ [cur]) hcn hacc'
+
+private theorem mtpAcceptChild_match (t : MtpTreeSpec) (draft target : List Nat) (cur c : Nat)
+    (h : mtpAcceptChild t draft target cur = some c) :
+    draft[c]! = target[cur]! := by
+  have hpred : (decide (cur < c) && t.parentIdx[c]! == cur && draft[c]! == target[cur]!) = true := by
+    simpa [mtpAcceptChild] using List.find?_some h
+  simp only [Bool.and_eq_true, beq_iff_eq] at hpred
+  exact hpred.2
+
+/-- Consecutive accept steps: each node after the first was drafted as the target at its parent. -/
+private def chainMatched (draft target path : List Nat) : Prop :=
+  match path with
+  | [] => True
+  | [_] => True
+  | a :: b :: rest => draft[b]! = target[a]! ∧ chainMatched draft target (b :: rest)
+
+private theorem chainMatched_snoc (draft target : List Nat) (front : List Nat) (y z : Nat)
+    (h : chainMatched draft target (front ++ [y])) (hz : draft[z]! = target[y]!) :
+    chainMatched draft target (front ++ [y] ++ [z]) := by
+  induction front with
+  | nil =>
+    simpa [chainMatched] using hz
+  | cons a front ih =>
+    cases front with
+    | nil =>
+      simp only [List.cons_append, List.nil_append, chainMatched] at h ⊢
+      exact ⟨h.1, hz, trivial⟩
+    | cons b rest =>
+      simp only [List.cons_append, chainMatched] at h ⊢
+      exact ⟨h.1, ih h.2⟩
+
+private theorem emit_eq_of_chain (draft target : List Nat) (front : List Nat) (last : Nat)
+    (h : chainMatched draft target (front ++ [last])) :
+    (front ++ [last]).tail.map (fun i => draft[i]!) ++ [target[last]!] =
+      (front ++ [last]).map (fun i => target[i]!) := by
+  induction front with
+  | nil =>
+    simp only [List.nil_append, List.tail_cons, List.map_nil, List.nil_append, List.map_cons,
+      List.map_nil]
+  | cons a front ih =>
+    cases front with
+    | nil =>
+      simp only [List.cons_append, List.nil_append, chainMatched] at h
+      simp only [List.cons_append, List.nil_append, List.tail_cons, List.map_cons, List.map_nil,
+        List.cons_append, List.nil_append, h]
+    | cons b rest =>
+      simp only [List.cons_append, chainMatched] at h
+      have ih' := ih h.2
+      simp only [List.cons_append, List.tail_cons, List.map_cons, List.cons_append] at ih' ⊢
+      rw [h.1, ih']
+
+private theorem mtpFinish_greedy (draft target : List Nat) (cur : Nat) (acc : List Nat)
+    (h : chainMatched draft target (acc ++ [cur])) :
+    (mtpFinish draft target cur acc).emittedTokens =
+      (mtpFinish draft target cur acc).acceptedNodes.map (fun i => target[i]!) := by
+  simp only [mtpFinish]
+  exact emit_eq_of_chain draft target acc cur h
+
+private theorem verifyWalk_greedy (t : MtpTreeSpec) (draft target : List Nat) :
+    ∀ fuel cur acc, chainMatched draft target (acc ++ [cur]) →
+      (verifyMtpWalk t draft target fuel cur acc).emittedTokens =
+        (verifyMtpWalk t draft target fuel cur acc).acceptedNodes.map (fun i => target[i]!)
+  | 0, cur, acc, hacc => by
+      simpa [verifyMtpWalk] using mtpFinish_greedy draft target cur acc hacc
+  | fuel + 1, cur, acc, hacc => by
+      cases hchild : mtpAcceptChild t draft target cur with
+      | none =>
+        simpa [verifyMtpWalk, hchild] using mtpFinish_greedy draft target cur acc hacc
+      | some c =>
+        have hmatch : draft[c]! = target[cur]! := mtpAcceptChild_match t draft target cur c hchild
+        have hacc' : chainMatched draft target ((acc ++ [cur]) ++ [c]) :=
+          chainMatched_snoc draft target acc cur c hacc hmatch
+        simpa [verifyMtpWalk, hchild, List.append_assoc] using
+          verifyWalk_greedy t draft target fuel c (acc ++ [cur]) hacc'
+
+theorem verifyMtpDraft_greedy_equiv (t : MtpTreeSpec) (draft target : List Nat) (res : MtpVerifyResult)
+    (h : verifyMtpDraft t draft target = some res) :
+    res.emittedTokens = res.acceptedNodes.map (fun i => target[i]!) := by
+  unfold verifyMtpDraft at h
+  by_cases hok : (decide t.valid && draft.length == t.nodes && target.length == t.nodes) = true
+  · simp only [hok] at h
+    have hwalk : verifyMtpWalk t draft target t.nodes 0 [] = res := by
+      simpa using h
+    rw [← hwalk]
+    exact verifyWalk_greedy t draft target t.nodes 0 [] (by simp [chainMatched])
+  · simp only [hok] at h
+    cases h
 
 theorem verifyMtpDraft_bounds (t : MtpTreeSpec) (draft target : List Nat) (res : MtpVerifyResult)
     (h : verifyMtpDraft t draft target = some res) :
