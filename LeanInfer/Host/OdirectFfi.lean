@@ -33,4 +33,20 @@ opaque odirectPwrite (fd : UInt32) (offset : UInt64) (data : @& ByteArray) : IO 
 @[extern "linfer_odirect_close"]
 opaque odirectClose (fd : UInt32) : IO Unit
 
+/-- Open unsigned-PD FastRPC session `uri` on CDSP domain 3. Fails if `libcdsprpc.so` is absent. -/
+@[extern "linfer_cdsp_open"]
+opaque cdspOpen (uri : @& String) : IO UInt64
+
+/-- Method 0: 32-byte receipt (`magic, arch, hvx_units, vtcm_ok, dma, hmx, hvx, rc_sum`). -/
+@[extern "linfer_cdsp_probe"]
+opaque cdspProbe (h64 : UInt64) : IO ByteArray
+
+/-- Method 1 super-tile GEMV. `rows` must be a positive multiple of 64 and at most 65536. -/
+@[extern "linfer_cdsp_gemv"]
+opaque cdspGemv (h64 : UInt64) (fmt rows cols hadBlock : UInt32) (w x : @& ByteArray) : IO ByteArray
+
+/-- Close a FastRPC handle. -/
+@[extern "linfer_cdsp_close"]
+opaque cdspClose (h64 : UInt64) : IO Unit
+
 end LeanInfer.Host

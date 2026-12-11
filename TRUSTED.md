@@ -59,11 +59,12 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim
 
-`c/linfer_host_shim.c`, 122 lines, fnv1a64=0x18e552fc5765371d
-`LeanInfer/Host/OdirectFfi.lean`, 36 lines, fnv1a64=0xef673eeb1d072f6c
+`c/linfer_host_shim.c`, 204 lines, fnv1a64=0x21c4faf02f466dd2
+`LeanInfer/Host/OdirectFfi.lean`, 52 lines, fnv1a64=0xb4320d38e45105ce
 
-- **Does:** Six Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
-  `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`)
+- **Does:** Ten Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+  `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
+  `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`)
   bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
   `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
   `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
@@ -83,11 +84,24 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   multiples of 4096, `len = 0` and offset overflow (`offset > INT64_MAX - len`), copies into a
   4096-aligned bounce buffer, retries `EINTR`, and loops until every byte is written (a zero-length
   `pwrite` is an error). No `FILE*`, so a read is never followed by a write on one stdio stream.
+  The FastRPC exports `dlopen("libcdsprpc.so", RTLD_NOW)` by bare name (not a `/vendor/lib64` path)
+  and resolve `remote_session_control`, `remote_handle64_open`, `remote_handle64_invoke`, and
+  `remote_handle64_close` once into static globals. `linfer_cdsp_open` rejects an empty URI and a
+  URI containing a NUL byte, then calls `remote_session_control(2, &(struct {int d; int e;}){3, 1}, 8)`
+  (unsigned PD, CDSP domain 3) and `remote_handle64_open`. `linfer_cdsp_probe` invokes Method 0
+  (`sc = (0u << 24) | (0u << 16) | (1u << 8)`, `n_in = 0`, `n_out = 1`) into a 32-byte `uint32_t out[8]`
+  and returns those little-endian words (`magic, arch, hvx_units, vtcm_ok, dma_calls, hmx_calls,
+  hvx_calls, rc_sum`). `linfer_cdsp_gemv` requires both inputs to be `ByteArray`s and
+  `0 < rows ≤ 65536` with `rows` a multiple of 64, allocates `rows * 4` bytes (checked in
+  `uint64_t`), and invokes Method 1 (`sc = (1u << 24) | (3u << 16) | (2u << 8)`, `pra[0..2]` in,
+  `pra[3..4]` out). A missing library or a non-zero FastRPC `rc` is `IO.userError`, never a crash.
 - **Tested:** `linfer-host-test` (synthetic 3-page shard: every row read back exactly, parallel and
   async prefetch, misaligned / zero / oversized / past-EOF / straddling-EOF reads, out-of-range rows
   and heads, short and missing files all rejected; prefix-cache create/write/read through
-  `O_DIRECT`, plus `odirectPwrite` rejecting offset `4095` and length `100`).
+  `O_DIRECT`, plus `odirectPwrite` rejecting offset `4095` and length `100`; `openCdsp ""` rejected
+  and `openCdsp "file:///..."` a clean error where `libcdsprpc.so` is absent).
 - **Not tested:** UFS 4.0 latency and the 0 MB page-cache growth gate on the Razr (Wave 3 device gate).
+  On-device FastRPC open, Method 0, and Method 1 (this host has no `libcdsprpc.so`).
 
 ## Axiom-audit modules
 

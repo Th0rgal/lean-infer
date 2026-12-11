@@ -1,19 +1,13 @@
-/*
- * linfer_host_shim.c — Host-side O_DIRECT page reader for lean-infer Engram shards.
- * Bound 1-to-1 by `LeanInfer/Host/OdirectFfi.lean`; line-count + FNV-1a-64 locked in `TRUSTED.md`.
- * Every read and write is page-aligned (offset and length multiples of 4096). Reads are bounded by
- * LINFER_MAX_READ, staged through a 4096-aligned bounce buffer (O_DIRECT user-buffer rule) and must
- * be complete: short reads (EOF) and misaligned requests fail closed with an IO error, never
- * partial data. Writes use pwrite on an O_RDWR | O_DIRECT descriptor (no FILE* seek/read/write).
- * Signatures follow the Lean v4.36 `IO` FFI convention: no world argument, scalars unboxed.
- */
 #ifndef __APPLE__
 #define _GNU_SOURCE
 #endif
 #define _FILE_OFFSET_BITS 64
 #include <lean/lean.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +23,6 @@ static lean_obj_res linfer_err(const char *what, int e) {
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 
-/* Open `path` read-only with O_DIRECT (no page-cache fill). Fails closed where O_DIRECT is absent. */
 LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path) {
     if (strlen(lean_string_cstr(path)) + 1 != lean_string_size(path))
         return linfer_err("path contains a NUL byte", EINVAL);
@@ -43,7 +36,6 @@ LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path) {
 #endif
 }
 
-/* Size in bytes of the open file `fd` (fstat). */
 LEAN_EXPORT lean_obj_res linfer_odirect_size(uint32_t fd) {
     struct stat st;
     if (fstat((int)fd, &st) != 0) return linfer_err("fstat failed", errno);
@@ -51,8 +43,6 @@ LEAN_EXPORT lean_obj_res linfer_odirect_size(uint32_t fd) {
     return lean_io_result_mk_ok(lean_box_uint64((uint64_t)st.st_size));
 }
 
-/* Read exactly `len` bytes at `off` into a fresh ByteArray. Requires off % 4096 == 0,
- * len % 4096 == 0 and 0 < len <= LINFER_MAX_READ; any short read is an error. */
 LEAN_EXPORT lean_obj_res linfer_odirect_pread(uint32_t fd, uint64_t off, size_t len) {
     if (len == 0 || len > LINFER_MAX_READ || len % LINFER_PAGE != 0 || off % LINFER_PAGE != 0)
         return linfer_err("misaligned or oversized O_DIRECT read", EINVAL);
@@ -74,7 +64,6 @@ LEAN_EXPORT lean_obj_res linfer_odirect_pread(uint32_t fd, uint64_t off, size_t 
     return lean_io_result_mk_ok(ba);
 }
 
-/* Open `path` read-write with O_DIRECT, creating it mode 0600 if absent (no page-cache fill). */
 LEAN_EXPORT lean_obj_res linfer_odirect_open_rw(b_lean_obj_arg path) {
     const char *s = lean_string_cstr(path);
     size_t n = strlen(s);
@@ -91,8 +80,6 @@ LEAN_EXPORT lean_obj_res linfer_odirect_open_rw(b_lean_obj_arg path) {
 #endif
 }
 
-/* Write exactly `len` bytes of `data` at `off` with pwrite. Requires off % 4096 == 0,
- * len % 4096 == 0 and len > 0. Copies into a 4096-aligned bounce buffer first. */
 LEAN_EXPORT lean_obj_res linfer_odirect_pwrite(uint32_t fd, uint64_t off, b_lean_obj_arg data) {
     if (!lean_is_sarray(data)) return linfer_err("pwrite data is not a ByteArray", EINVAL);
     size_t len = lean_sarray_size(data);
@@ -115,8 +102,103 @@ LEAN_EXPORT lean_obj_res linfer_odirect_pwrite(uint32_t fd, uint64_t off, b_lean
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Close `fd`. */
 LEAN_EXPORT lean_obj_res linfer_odirect_close(uint32_t fd) {
     if (close((int)fd) != 0) return linfer_err("close failed", errno);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Host FastRPC: dlopen("libcdsprpc.so") (bare name; Android linker namespace). */
+typedef struct { void *pv; size_t nLen; } cdsp_buf;
+typedef union { cdsp_buf buf; uint32_t h; uint64_t h64; } cdsp_arg;
+typedef int (*cdsp_session_fn)(uint32_t, void *, uint32_t);
+typedef int (*cdsp_open_fn)(const char *, uint64_t *);
+typedef int (*cdsp_invoke_fn)(uint64_t, uint32_t, cdsp_arg *);
+typedef int (*cdsp_close_fn)(uint64_t);
+_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8, "64-bit host required");
+static pthread_mutex_t g_cdsp_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_cdsp;
+static cdsp_session_fn g_session; static cdsp_open_fn g_open;
+static cdsp_invoke_fn g_invoke; static cdsp_close_fn g_close;
+
+static lean_obj_res cdsp_miss(void) {
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("libcdsprpc.so unavailable"))); }
+
+static int cdsp_bind(void) {
+    if (__atomic_load_n(&g_cdsp, __ATOMIC_ACQUIRE)) return 0;
+    pthread_mutex_lock(&g_cdsp_mu);
+    int ok = 0;
+    if (!__atomic_load_n(&g_cdsp, __ATOMIC_RELAXED)) {
+        void *so = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+        if (!so) { ok = -1; }
+        else {
+            cdsp_session_fn f_sess = (cdsp_session_fn)dlsym(so, "remote_session_control");
+            cdsp_open_fn f_open = (cdsp_open_fn)dlsym(so, "remote_handle64_open");
+            cdsp_invoke_fn f_inv = (cdsp_invoke_fn)dlsym(so, "remote_handle64_invoke");
+            cdsp_close_fn f_close = (cdsp_close_fn)dlsym(so, "remote_handle64_close");
+            if (!f_sess || !f_open || !f_inv || !f_close) { dlclose(so); ok = -1; }
+            else {
+                g_session = f_sess; g_open = f_open; g_invoke = f_inv; g_close = f_close;
+                __atomic_store_n(&g_cdsp, so, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_cdsp_mu);
+    return ok;
+}
+
+static lean_obj_res cdsp_rc(int rc) {
+    char msg[64]; snprintf(msg, sizeof msg, "linfer_cdsp: rc %d", rc);
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+}
+
+LEAN_EXPORT lean_obj_res linfer_cdsp_open(b_lean_obj_arg uri_obj) {
+    const char *uri = lean_string_cstr(uri_obj);
+    size_t n = strlen(uri);
+    if (n == 0 || n + 1 != lean_string_size(uri_obj)) return linfer_err("empty or NUL URI", EINVAL);
+    if (cdsp_bind() != 0) return cdsp_miss();
+    struct { int d; int e; } req = {3, 1};
+    int rc = g_session(2, &req, 8);
+    if (rc) return cdsp_rc(rc);
+    uint64_t h64 = 0;
+    if ((rc = g_open(uri, &h64))) return cdsp_rc(rc);
+    return lean_io_result_mk_ok(lean_box_uint64(h64));
+}
+
+LEAN_EXPORT lean_obj_res linfer_cdsp_probe(uint64_t h64) {
+    if (cdsp_bind() != 0) return cdsp_miss();
+    uint32_t out[8] = {0}; cdsp_arg pra[1]; memset(pra, 0, sizeof pra);
+    pra[0].buf.pv = out; pra[0].buf.nLen = sizeof out;
+    int rc = g_invoke(h64, (0u << 24) | (0u << 16) | (1u << 8), pra);
+    if (rc) return cdsp_rc(rc);
+    lean_object *ba = lean_alloc_sarray(1, 32, 32);
+    memcpy(lean_sarray_cptr(ba), out, 32);
+    return lean_io_result_mk_ok(ba);
+}
+
+LEAN_EXPORT lean_obj_res linfer_cdsp_gemv(uint64_t h64, uint32_t fmt, uint32_t rows, uint32_t cols,
+                                         uint32_t had_block, b_lean_obj_arg w_obj, b_lean_obj_arg x_obj) {
+    if (!lean_is_sarray(w_obj) || !lean_is_sarray(x_obj))
+        return linfer_err("gemv buffer is not a ByteArray", EINVAL);
+    if (!rows || rows > 65536u || (rows & 63u)) return linfer_err("gemv rows rejected", EINVAL);
+    uint64_t y_bytes = (uint64_t)rows * 4u;
+    if (y_bytes > SIZE_MAX) return linfer_err("gemv y overflow", EOVERFLOW);
+    if (cdsp_bind() != 0) return cdsp_miss();
+    uint32_t meta[4] = {fmt, rows, cols, had_block}; uint64_t ticks = 0;
+    lean_object *y = lean_alloc_sarray(1, (size_t)y_bytes, (size_t)y_bytes);
+    memset(lean_sarray_cptr(y), 0, (size_t)y_bytes);
+    cdsp_arg pra[5]; memset(pra, 0, sizeof pra);
+    pra[0].buf.pv = meta; pra[0].buf.nLen = sizeof meta;
+    pra[1].buf.pv = lean_sarray_cptr(w_obj); pra[1].buf.nLen = lean_sarray_size(w_obj);
+    pra[2].buf.pv = lean_sarray_cptr(x_obj); pra[2].buf.nLen = lean_sarray_size(x_obj);
+    pra[3].buf.pv = lean_sarray_cptr(y); pra[3].buf.nLen = (size_t)y_bytes;
+    pra[4].buf.pv = &ticks; pra[4].buf.nLen = sizeof ticks;
+    int rc = g_invoke(h64, (1u << 24) | (3u << 16) | (2u << 8), pra);
+    if (rc) { lean_dec_ref(y); return cdsp_rc(rc); }
+    return lean_io_result_mk_ok(y);
+}
+
+LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
+    if (cdsp_bind() != 0) return cdsp_miss();
+    int rc = g_close(h64); if (rc) return cdsp_rc(rc);
     return lean_io_result_mk_ok(lean_box(0));
 }

@@ -1,4 +1,5 @@
 import LeanInfer.Host.EngramIo
+import LeanInfer.Host.CdspFastrpc
 import LeanInfer.Host.CdspDoorbell
 import LeanInfer.Host.PrefixCache
 import LeanInfer.Host.Serve
@@ -301,6 +302,26 @@ def serveChecks : IO (Array Bool) := do
       !short.valid && selectBestReceipt short == none))
   return results
 
+/-- Message of an IO failure, or `none` if it succeeds. -/
+def errorText {α : Type} (act : IO α) : IO (Option String) := do
+  try
+    discard act
+    return none
+  catch e =>
+    return some e.toString
+
+/-- FastRPC negative paths: empty URI is refused before `dlopen`; a missing `libcdsprpc.so`
+    (every non-Android host here) is a clean `IO.userError`, never a crash. -/
+def cdspChecks : IO (Array Bool) := do
+  let mut results : Array Bool := #[]
+  let empty ← errorText (openCdsp "")
+  results := results.push (← check "empty CDSP URI rejected" (
+    empty.any fun m => (m.splitOn "empty CDSP URI").length > 1))
+  let missing ← errorText (openCdsp "file:///linfer_cdsp_skel.so")
+  results := results.push (← check "missing libcdsprpc.so is a clean error" (
+    missing.any fun m => (m.splitOn "libcdsprpc.so unavailable").length > 1))
+  return results
+
 /-- All checks; the shard descriptor is closed even when a check throws. -/
 def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   let sh ← EngramShard.openPath testHook path.toString
@@ -314,6 +335,7 @@ def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   results := results.push (← check "missing file rejected" (← fails (EngramShard.openPath testHook (dir / "missing.bin").toString)))
   results := results ++ (← prefixCacheChecks dir)
   results := results ++ (← serveChecks)
+  results := results ++ (← cdspChecks)
   let passed := results.filter id |>.size
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"
   return passed == results.size
