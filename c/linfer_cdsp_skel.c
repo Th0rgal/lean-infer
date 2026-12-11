@@ -14,11 +14,12 @@ typedef long HVX_VectorPair __attribute__((__vector_size__(256))) __attribute__(
 typedef struct { void *pv; size_t nLen; } remote_buf;
 typedef union { remote_buf buf; uint32_t h; uint64_t h64; } remote_arg;
 
-/* Shared rpcmem doorbell. 64 B, 8 B aligned. cmd 0xFFFFFFFF = shutdown. */
+/* Shared rpcmem doorbell. 56 B payload, padded to 64 B, 8 B aligned. cmd 0xFFFFFFFF = shutdown. */
 typedef struct {
     uint32_t magic, cmd, seq, done_seq, fmt, rows, cols, had_block;
     uint32_t w_off, x_off, y_off, rc;
     uint64_t ticks;
+    uint32_t pad[2];
 } DoorbellState;
 
 extern void *HAP_request_VTCM(unsigned int size, unsigned int single_page_flag) __attribute__((weak));
@@ -34,7 +35,10 @@ extern int32_t linfer_cdsp_qsa_block4_flash(void *vtcm, void *kv, void *cs, void
 
 static volatile uint32_t g_dma_calls, g_hmx_calls, g_hvx_calls;
 static float g_x_fallback[4096];
-static int8_t g_xq[64] __attribute__((aligned(128)));
+/* Static .bss fallback for col_tiles <= 64 (cols <= 4096): 128 B xb (64 int8 + 64 zero pad) + scale + sum. */
+static int8_t g_xb_fallback[64 * 128] __attribute__((aligned(128)));
+static float g_xs_fallback[64];
+static int32_t g_sum_fallback[64];
 
 void linfer_vtcm_dma_transfer(void *a, void *b, int32_t c, int32_t d, int32_t e, int32_t f, int32_t g) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; g_dma_calls++; }
 void linfer_hvx_rmsnorm_fwht(void *a, void *b, void *c, void *d, int32_t e, int32_t f, int32_t g, int32_t h) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; g_hvx_calls++; }
@@ -68,16 +72,22 @@ static void fwht64_inplace(float *x) {
     for (uint32_t i = 0; i < 64u; i++) x[i] *= 0.125f;
 }
 
-/* x_scale so every |x| fits in int8. codes stay uint8; offset is applied after the dot. */
-static float quant_x64(const float *xg) {
+/* x_scale so every |x| fits in int8. codes stay uint8; offset is applied after the dot.
+ * Writes a 128 B xb: int8[64] then 64 zero bytes so a single HVX load needs no per-group pad. */
+static float quant_x64_into(const float *xg, int8_t *xb, int32_t *sum_x) {
     float amax = 0.f;
     for (uint32_t i = 0; i < 64u; i++) { float a = xg[i] < 0.f ? -xg[i] : xg[i]; if (a > amax) amax = a; }
     float xs = amax / 127.f; if (xs == 0.f) xs = 1.f;
+    int32_t sum = 0;
     for (uint32_t i = 0; i < 64u; i++) {
         float q = xg[i] / xs;
         if (q > 127.f) q = 127.f; if (q < -128.f) q = -128.f;
-        g_xq[i] = (int8_t)(q >= 0.f ? (int)(q + 0.5f) : (int)(q - 0.5f));
+        int8_t v = (int8_t)(q >= 0.f ? (int)(q + 0.5f) : (int)(q - 0.5f));
+        xb[i] = v;
+        sum += v;
     }
+    for (uint32_t i = 64u; i < 128u; i++) xb[i] = 0;
+    *sum_x = sum;
     return xs;
 }
 
@@ -93,44 +103,35 @@ static void zero128(void *p) {
     for (uint32_t i = 0; i < 32u; i++) w[i] = 0u;
 }
 
-/* HQ4: nibble unpack via vlut32, then vrmpy(ub, b) against int8 x. */
-static int32_t hvx_dot_hq4(const uint8_t *gp) {
+/* HQ4: nibble unpack via vlut32, then vrmpy(ub, b) against a pre-padded 128 B int8 xb. */
+static int32_t hvx_dot_hq4(const uint8_t *gp, const int8_t *xb) {
     static const uint8_t lut_lo[128] __attribute__((aligned(128))) = {
         0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
         0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
     uint8_t idx[128] __attribute__((aligned(128)));
     uint8_t codes[128] __attribute__((aligned(128)));
-    int8_t xb[128] __attribute__((aligned(128)));
-    zero128(idx); zero128(codes); zero128(xb);
+    zero128(idx); zero128(codes);
     for (uint32_t i = 0; i < 32u; i++) { idx[2u * i] = gp[i] & 0xFu; idx[2u * i + 1u] = gp[i] >> 4; }
     HVX_Vector unpacked = HVX(vlutvvb)(*(HVX_Vector *)idx, *(HVX_Vector *)lut_lo, 0);
     *(HVX_Vector *)codes = unpacked;
-    for (uint32_t i = 0; i < 64u; i++) xb[i] = g_xq[i];
     HVX_Vector dot = HVX(vrmpybusv)(*(HVX_Vector *)codes, *(HVX_Vector *)xb);
     return hvx_sum_words(dot);
 }
 
-/* Bit-planes: vdeal spreads a plane byte's bits; vlut maps {0,1} then vrmpy weights by 2^p. */
-static int32_t hvx_dot_planes(const uint8_t *gp, uint32_t bits) {
+/* Bit-planes: scalar {0,1} index (idx[64..127] zero), vlut, then vrmpy weights by 2^p.
+ * xb is the pre-quantized 128 B vector (upper 64 bytes already zero). */
+static int32_t hvx_dot_planes(const uint8_t *gp, uint32_t bits, const int8_t *xb) {
     static const uint8_t bit_lut[128] __attribute__((aligned(128))) = { 0, 1 };
-    uint8_t plane[128] __attribute__((aligned(128)));
     uint8_t idx[128] __attribute__((aligned(128)));
     uint8_t codes[128] __attribute__((aligned(128)));
-    int8_t xb[128] __attribute__((aligned(128)));
-    zero128(codes); zero128(xb);
+    zero128(idx); zero128(codes);
     int32_t acc = 0;
     for (uint32_t p = 0; p < bits; p++) {
-        for (uint32_t i = 0; i < 128u; i++) plane[i] = 0;
-        for (uint32_t b = 0; b < 8u; b++) plane[b] = gp[8u * p + b];
-        HVX_Vector dealt = HVX(vdealb)(*(HVX_Vector *)plane);
-        *(HVX_Vector *)idx = dealt;
-        /* Each source byte's bit j lands in lane j of its byte-group after vdeal; mask to {0,1}. */
         for (uint32_t b = 0; b < 8u; b++)
             for (uint32_t j = 0; j < 8u; j++)
                 idx[8u * b + j] = (uint8_t)((gp[8u * p + b] >> j) & 1u);
         HVX_Vector bits01 = HVX(vlutvvb)(*(HVX_Vector *)idx, *(HVX_Vector *)bit_lut, 0);
         *(HVX_Vector *)codes = bits01;
-        for (uint32_t i = 0; i < 64u; i++) xb[i] = g_xq[i];
         int32_t part = hvx_sum_words(HVX(vrmpybusv)(*(HVX_Vector *)codes, *(HVX_Vector *)xb));
         acc += part << p;
     }
@@ -151,12 +152,34 @@ static int gemv_supertiles(uint32_t fmt, uint32_t rows, uint32_t cols, uint32_t 
     uint64_t need_w = (uint64_t)row_tiles * col_tiles * total_st;
     if ((uint64_t)w_len < need_w || (uint64_t)x_len < (uint64_t)cols * 4u ||
         (uint64_t)y_len < (uint64_t)rows * 4u) return -3;
-    float *x_work = (vtcm && vtcm_bytes >= (size_t)cols * 4u) ? (float *)vtcm : g_x_fallback;
-    if (x_work == g_x_fallback && cols > 4096u) return -4;
+    /* x staging, then one 128 B xb + one float scale + one int32 sum per col tile. */
+    uint64_t x_bytes = (uint64_t)cols * 4u;
+    uint64_t q_bytes = (uint64_t)col_tiles * 128u + (uint64_t)col_tiles * 4u + (uint64_t)col_tiles * 4u;
+    int8_t *xb_all;
+    float *xs_all;
+    int32_t *sum_all;
+    float *x_work;
+    if (vtcm && (uint64_t)vtcm_bytes >= x_bytes + q_bytes && col_tiles <= 1024u) {
+        uint8_t *base = (uint8_t *)vtcm;
+        x_work = (float *)base;
+        xb_all = (int8_t *)(base + x_bytes);
+        xs_all = (float *)(base + x_bytes + (uint64_t)col_tiles * 128u);
+        sum_all = (int32_t *)(xs_all + col_tiles);
+    } else if (col_tiles <= 64u && cols <= 4096u) {
+        x_work = g_x_fallback;
+        xb_all = g_xb_fallback;
+        xs_all = g_xs_fallback;
+        sum_all = g_sum_fallback;
+    } else {
+        return -4;
+    }
     for (uint32_t c = 0; c < cols; c++) x_work[c] = x_in[c];
     if (had_block == 64u && fmt >= 2u)
         for (uint32_t cg = 0; cg < col_tiles; cg++) fwht64_inplace(x_work + (cg << 6));
-    int hvx_held = qurt_hvx_lock ? (qurt_hvx_lock(2), 1) : 0;
+    /* Quantize each col tile once. HVX is illegal unless qurt_hvx_lock(2) returns 0. */
+    if (!qurt_hvx_lock || qurt_hvx_lock(2) != 0) return -10;
+    for (uint32_t cg = 0; cg < col_tiles; cg++)
+        xs_all[cg] = quant_x64_into(x_work + (cg << 6), xb_all + (size_t)cg * 128u, &sum_all[cg]);
     for (uint32_t rt = 0; rt < row_tiles; rt++)
         for (uint32_t lr = 0; lr < 64u; lr++) {
             float acc = 0.f;
@@ -164,47 +187,53 @@ static int gemv_supertiles(uint32_t fmt, uint32_t rows, uint32_t cols, uint32_t 
                 const uint8_t *st = w_bytes + (size_t)(rt * col_tiles + cg) * total_st;
                 const uint8_t *gp = st + lr * group_bytes;
                 uint16_t sb = (uint16_t)st[plane_bytes + lr * 2u] | ((uint16_t)st[plane_bytes + lr * 2u + 1u] << 8);
-                float xs = quant_x64(x_work + (cg << 6));
-                int32_t dot = (fmt == 1u) ? hvx_dot_hq4(gp) : hvx_dot_planes(gp, bits);
-                int32_t sum_x = 0;
-                for (uint32_t i = 0; i < 64u; i++) sum_x += g_xq[i];
-                acc += fp16_to_f32(sb) * ((float)dot + offset * (float)sum_x) * xs;
+                const int8_t *xb = xb_all + (size_t)cg * 128u;
+                int32_t dot = (fmt == 1u) ? hvx_dot_hq4(gp, xb) : hvx_dot_planes(gp, bits, xb);
+                acc += fp16_to_f32(sb) * ((float)dot + offset * (float)sum_all[cg]) * xs_all[cg];
             }
             y_out[(rt << 6) + lr] = acc;
         }
-    if (hvx_held && qurt_hvx_unlock) qurt_hvx_unlock();
+    if (qurt_hvx_unlock) qurt_hvx_unlock();
     return 0;
 }
 
+static void doorbell_done(DoorbellState *db, uint32_t seq, uint32_t rc) {
+    db->rc = rc;
+    __atomic_store_n(&db->done_seq, seq, __ATOMIC_RELEASE);
+}
+
 static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
+    void *vtcm = (HAP_request_VTCM && HAP_release_VTCM) ? HAP_request_VTCM(8u << 20, 1u) : NULL;
+    size_t vtcm_bytes = vtcm ? (8u << 20) : 0u;
     uint32_t seen = 0, idle = 0;
+    int rc_loop = 0;
     for (;;) {
         uint32_t seq = __atomic_load_n(&db->seq, __ATOMIC_ACQUIRE);
         if (seq == seen) {
-            if (++idle > 1000000u) return 0;
+            if (++idle > 1000000u) { rc_loop = 0; break; }
             (void)__builtin_HEXAGON_Y6_dmpause();
             continue;
         }
         idle = 0; seen = seq;
         uint32_t cmd = db->cmd;
-        if (cmd == 0xFFFFFFFFu) { db->done_seq = seq; db->rc = 0; return 0; }
+        if (cmd == 0xFFFFFFFFu) { doorbell_done(db, seq, 0u); rc_loop = 0; break; }
         uint64_t w_off = db->w_off, x_off = db->x_off, y_off = db->y_off;
         uint64_t rows = db->rows, cols = db->cols, alen = arena_len;
         int bad = ((w_off | x_off | y_off) & 3u) || rows > 65536u || cols > 65536u ||
                   w_off >= alen || x_off > alen || y_off > alen ||
                   cols > (alen - x_off) / 4u || rows > (alen - y_off) / 4u;
-        if (bad) {
-            db->rc = (uint32_t)-7; db->done_seq = seq; continue;
-        }
+        if (bad) { doorbell_done(db, seq, (uint32_t)-7); continue; }
         uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0;
         int rc = gemv_supertiles(db->fmt, db->rows, db->cols, db->had_block,
                                  arena + w_off, arena_len - (size_t)w_off,
                                  (float *)(arena + x_off), (size_t)(cols * 4u),
-                                 (float *)(arena + y_off), (size_t)(rows * 4u), NULL, 0);
+                                 (float *)(arena + y_off), (size_t)(rows * 4u), vtcm, vtcm_bytes);
         uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0;
-        db->rc = (uint32_t)rc; db->ticks = t1 - t0;
-        __atomic_store_n(&db->done_seq, seq, __ATOMIC_RELEASE);
+        db->ticks = t1 - t0;
+        doorbell_done(db, seq, (uint32_t)rc);
     }
+    if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
+    return rc_loop;
 }
 
 int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {

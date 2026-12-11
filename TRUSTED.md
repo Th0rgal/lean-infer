@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton
 
-`c/linfer_cdsp_skel.c`, 259 lines, fnv1a64=0xa878e50f742bec49
+`c/linfer_cdsp_skel.c`, 288 lines, fnv1a64=0xfa6f2423f6b706c5
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -37,12 +37,14 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   Qualcomm Hexagon SDK headers or libraries). Exposes `linfer_cdsp_skel_handle_invoke` with Method 0
   (8 MB VTCM probe + HVX unit count + live invocation of the Lean-emitted MoE/DeltaNet/QSA graphs) and
   Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM,
-  inner group-64 dot on HVX 128 B) and Method 2 (persistent `rpcmem` doorbell poll).
+  inner group-64 dot on HVX 128 B; `x` quantized once per column tile into a 128 B zero-padded `xb`)
+  and Method 2 (persistent `rpcmem` doorbell poll; 8 MB VTCM acquired for the whole loop).
 - **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `qurt_hvx_get_units`,
   `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_sysclock_get_hw_ticks`) resolved at load time by
   `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`, bounds checks on FastRPC `remote_arg` buffers, the
-  HVX 128 B group-64 dot (`vlut32` nibble / bit-plane unpack + `vrmpy` against int8 `x_q`), and the
-  Method 2 `DoorbellState` offset checks.
+  HVX 128 B group-64 dot (`vlut32` nibble / bit-plane unpack + `vrmpy` against int8 `x_q`, executed
+  only when `qurt_hvx_lock(2)` returns `0`), the 64 B `DoorbellState` (56 B payload + `pad[2]`), and
+  the Method 2 offset checks plus `__ATOMIC_RELEASE` stores of `done_seq` on every exit path.
 - **Tested:** Compiled with LLVM 23.1.7 (`-Wall -Wextra -Werror`) and executed live on a folded
   Motorola Razr 60 Ultra (`SM8750` Hexagon v79 CDSP, 6 × 128 B HVX, 8 MB VTCM) on real
   `Qwen/Qwen4-35B-A3B` Layer-0 BF16 weights (`HQ8` cosine `0.999929`, `HQ4` `0.990977`, `HQ3_HAD`
