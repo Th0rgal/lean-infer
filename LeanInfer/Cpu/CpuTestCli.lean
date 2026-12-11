@@ -12,6 +12,7 @@ def main (args : List String) : IO UInt32 := do
     let tiles ← LeanInfer.Cpu.runCpuTileSelfTests
     let swizzle ← LeanInfer.Cpu.testSwizzleScheduleParity
     let codec ← LeanInfer.Cpu.testCodecDifferential
+    let hvx ← LeanInfer.Cpu.testHvxGemvCosine
     let moe := !LeanInfer.Cpu.moePingPongDiffers
     let deltanet := LeanInfer.Cpu.deltaNetAgrees && LeanInfer.Cpu.deltaNetBranchDiffers &&
       LeanInfer.Cpu.deltaNetFutureRefused && LeanInfer.Cpu.deltaNetFinite
@@ -20,7 +21,7 @@ def main (args : List String) : IO UInt32 := do
     let mtp := LeanInfer.Cpu.mtpMatchAgrees && LeanInfer.Cpu.mtpRollbackAgrees &&
       LeanInfer.Cpu.mtpGarbageDrafterAgrees && LeanInfer.Cpu.mtpBranchAgrees &&
       LeanInfer.Cpu.mtpShortDraftRefused
-    if tiles && swizzle && codec && moe && deltanet && qsa && mtp then
+    if tiles && swizzle && codec && hvx && moe && deltanet && qsa && mtp then
       IO.println "[linfer-cpu-test] PASS"
       return 0
     else

@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton
 
-`c/linfer_cdsp_skel.c`, 199 lines, fnv1a64=0x6a8f32b3f72f53e4
+`c/linfer_cdsp_skel.c`, 259 lines, fnv1a64=0xa878e50f742bec49
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -36,17 +36,19 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF layout, zero
   Qualcomm Hexagon SDK headers or libraries). Exposes `linfer_cdsp_skel_handle_invoke` with Method 0
   (8 MB VTCM probe + HVX unit count + live invocation of the Lean-emitted MoE/DeltaNet/QSA graphs) and
-  Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM).
+  Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM,
+  inner group-64 dot on HVX 128 B) and Method 2 (persistent `rpcmem` doorbell poll).
 - **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `qurt_hvx_get_units`,
-  `qurt_sysclock_get_hw_ticks`) resolved at load time by `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`,
-  bounds checks on FastRPC `remote_arg` buffers, and the scalar baseline super-tile GEMV + `FWHT_64`
-  implementation.
+  `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_sysclock_get_hw_ticks`) resolved at load time by
+  `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`, bounds checks on FastRPC `remote_arg` buffers, the
+  HVX 128 B group-64 dot (`vlut32` nibble / bit-plane unpack + `vrmpy` against int8 `x_q`), and the
+  Method 2 `DoorbellState` offset checks.
 - **Tested:** Compiled with LLVM 23.1.7 (`-Wall -Wextra -Werror`) and executed live on a folded
   Motorola Razr 60 Ultra (`SM8750` Hexagon v79 CDSP, 6 × 128 B HVX, 8 MB VTCM) on real
   `Qwen/Qwen4-35B-A3B` Layer-0 BF16 weights (`HQ8` cosine `0.999929`, `HQ4` `0.990977`, `HQ3_HAD`
   `0.985138`, `HQ2_HAD` `0.944241`; `0 adsp_ssr`, `0 lmkd`).
-- **Not tested:** Vectorized HVX/HMX micro-kernel throughput and full 40-layer on-device decode/prefill
-  gates (tracked in subsequent Wave 3–5 PRs).
+- **Not tested:** On-device HVX throughput (the host cross-check is `tools/hvx_gemv_check.c`, cosine
+  `>= 0.9999` against the scalar FP32 group dot) and full 40-layer decode/prefill gates.
 
 ## Host O_DIRECT shim
 
