@@ -190,7 +190,41 @@ private def cosine (a b : Array Float) : Float :=
   let nb := b.foldl (fun s y => s + y * y) 0.0
   d / Float.sqrt (na * nb)
 
-/-- The int8 HVX group dot must stay within cosine `0.9999` of the scalar FP32 group dot. -/
+/-- HQ4 fast path: `vlsrw` by 4 then `& 0x0F0F0F0F` on each little-endian word of `gp`,
+    dotted against the even/odd split of `xq`. Must equal `hvxGroup` bit for bit. -/
+private def hq4FastGroup (gp : Array Nat) (offset : Float) (xg : Array Float) : Float :=
+  let amax := xg.foldl (fun a x => max a (Float.abs x)) 0.0
+  let xs := if amax == 0.0 then 1.0 else amax / 127.0
+  let xq := xg.map (quantX · xs)
+  let rec words : Nat → Int
+    | 0 => 0
+    | n + 1 =>
+      let b0 := gp[4 * n]! % 256
+      let b1 := gp[4 * n + 1]! % 256
+      let b2 := gp[4 * n + 2]! % 256
+      let b3 := gp[4 * n + 3]! % 256
+      let w := b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+      let hi := (w >>> 4) &&& 0x0F0F0F0F
+      let lo0 := b0 &&& 0xF
+      let lo1 := b1 &&& 0xF
+      let lo2 := b2 &&& 0xF
+      let lo3 := b3 &&& 0xF
+      let hi0 := hi &&& 0xFF
+      let hi1 := (hi >>> 8) &&& 0xFF
+      let hi2 := (hi >>> 16) &&& 0xFF
+      let hi3 := (hi >>> 24) &&& 0xFF
+      let qe i := xq[2 * i]!
+      let qo i := xq[2 * i + 1]!
+      let base := 4 * n
+      (lo0 * qe base + hi0 * qo base) + (lo1 * qe (base + 1) + hi1 * qo (base + 1)) +
+        (lo2 * qe (base + 2) + hi2 * qo (base + 2)) + (lo3 * qe (base + 3) + hi3 * qo (base + 3)) +
+        words n
+  let dot := words 8
+  let sumx := xq.foldl (· + ·) 0
+  (Float.ofInt dot + offset * Float.ofInt sumx) * xs
+
+/-- The int8 HVX group dot must stay within cosine `0.9999` of the scalar FP32 group dot,
+    and the `vlsrw >> 4 & 0x0F0F0F0F` even/odd HQ4 formula must match `hvxGroup` exactly. -/
 def testHvxGemvCosine : IO Bool := do
   let mut ok := true
   for (fmt, offset) in [(TileFmt.hq4, -8.0), (.hq8, -128.0), (.hq3Had, -4.0), (.hq2Had, -1.5)] do
@@ -212,6 +246,18 @@ def testHvxGemvCosine : IO Bool := do
     let cs := cosine hvx ref
     ok := (← checkP s!"{fmt.name} HVX int8 group dot cosine >= 0.9999" (cs >= 0.9999)
       s!"cosine={cs}") && ok
+  let mut delta := 0
+  for g in List.range 64 do
+    let gp := Array.ofFn (n := 32) fun i =>
+      (intNoise (UInt64.ofNat (9100 + g)) i.val 0 255).toNat
+    let codes := Array.ofFn (n := 64) fun i =>
+      let b := gp[i.val / 2]!
+      if i.val % 2 == 0 then b % 16 else b / 16
+    let xg := Array.ofFn (n := 64) fun i =>
+      Float.ofInt (intNoise (UInt64.ofNat (9200 + g)) i.val (-2000) 2000) / 40.0
+    if hq4FastGroup gp (-8.0) xg != hvxGroup codes (-8.0) xg then delta := delta + 1
+  ok := (← checkP "HQ4 vlsrw>>4 & 0x0F0F0F0F even/odd dot matches hvxGroup (Δ = 0)" (delta == 0)
+    s!"Δ={delta}") && ok
   return ok
 
 end LeanInfer.Cpu

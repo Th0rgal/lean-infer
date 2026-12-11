@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton
 
-`c/linfer_cdsp_skel.c`, 298 lines, fnv1a64=0xdba31122ce11f98f
+`c/linfer_cdsp_skel.c`, 324 lines, fnv1a64=0xd4b2e4f8f7ed339f
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -37,13 +37,17 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   Qualcomm Hexagon SDK headers or libraries). Exposes `linfer_cdsp_skel_handle_invoke` with Method 0
   (8 MB VTCM probe + HVX unit count + live invocation of the Lean-emitted MoE/DeltaNet/QSA graphs) and
   Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM,
-  inner group-64 dot on HVX 128 B; `x` quantized once per column tile into a 128 B zero-padded `xb`)
+   inner group-64 dot on HVX 128 B; `x` quantized once per column tile into a 128 B `xb`
+   with even lanes, odd lanes, then 64 zero bytes)
   and Method 2 (persistent `rpcmem` doorbell poll; 8 MB VTCM acquired for the whole loop).
 - **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `qurt_hvx_get_units`,
   `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_sysclock_get_hw_ticks`) resolved at load time by
   `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`, bounds checks on FastRPC `remote_arg` buffers, the
-   HVX 128 B group-64 dot (nibble / bit-plane codes in a 128 B `idx` fed straight to `vrmpy` against
-   int8 `x_q`; `V6_extractw_128B` summed at byte offsets `0, 4, …, 60`; executed only when both
+   HVX 128 B group-64 dot (HQ4: `vlsrw` by 4 and `& 0x0F` split nibbles, then
+   `vrmpybusv` of low nibbles against even `x_q` lanes and high nibbles against odd lanes
+   (`vror` by 96 B); bit-plane codes in a 128 B `idx` fed straight to `vrmpy`; words reduced by
+   a `vror`+`vaddw` tree of `32, 16, 8, 4` bytes and one `V6_extractw_128B` at offset `0`;
+   executed only when both
    `qurt_hvx_lock` and `qurt_hvx_unlock` resolve and `qurt_hvx_lock(1)` (`QURT_HVX_MODE_128B`) returns
    `0`), the 64 B `DoorbellState` (56 B payload + `pad[2]`), and the Method 2 offset checks plus
    `__ATOMIC_RELEASE` stores of `done_seq` on every exit path. Method 2 reads `fmt`/`rows`/`cols`/
