@@ -120,24 +120,20 @@ static cdsp_invoke_fn g_invoke; static cdsp_close_fn g_close;
 static lean_obj_res cdsp_miss(void) {
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("libcdsprpc.so unavailable"))); }
 
-static lean_obj_res cdsp_bind(void) {
-    if (g_cdsp) return lean_box(0);
+static int cdsp_bind(void) {
+    if (__atomic_load_n(&g_cdsp, __ATOMIC_ACQUIRE)) return 0;
     void *so = dlopen("libcdsprpc.so", RTLD_NOW);
-    if (!so) return cdsp_miss();
-    g_session = (cdsp_session_fn)dlsym(so, "remote_session_control");
-    g_open = (cdsp_open_fn)dlsym(so, "remote_handle64_open");
-    g_invoke = (cdsp_invoke_fn)dlsym(so, "remote_handle64_invoke");
-    g_close = (cdsp_close_fn)dlsym(so, "remote_handle64_close");
-    if (!g_session || !g_open || !g_invoke || !g_close) { dlclose(so); return cdsp_miss(); }
-    g_cdsp = so;
-    return lean_box(0);
+    if (!so) return -1;
+    cdsp_session_fn f_sess = (cdsp_session_fn)dlsym(so, "remote_session_control");
+    cdsp_open_fn f_open = (cdsp_open_fn)dlsym(so, "remote_handle64_open");
+    cdsp_invoke_fn f_inv = (cdsp_invoke_fn)dlsym(so, "remote_handle64_invoke");
+    cdsp_close_fn f_close = (cdsp_close_fn)dlsym(so, "remote_handle64_close");
+    if (!f_sess || !f_open || !f_inv || !f_close) { dlclose(so); return -1; }
+    g_session = f_sess; g_open = f_open; g_invoke = f_inv; g_close = f_close;
+    __atomic_store_n(&g_cdsp, so, __ATOMIC_RELEASE);
+    return 0;
 }
 
-static lean_obj_res cdsp_use(void) {
-    lean_obj_res b = cdsp_bind();
-    if (!lean_io_result_is_error(b)) lean_dec_ref(b);
-    return b;
-}
 static lean_obj_res cdsp_rc(int rc) {
     char msg[64]; snprintf(msg, sizeof msg, "linfer_cdsp: rc %d", rc);
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
@@ -147,8 +143,7 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_open(b_lean_obj_arg uri_obj) {
     const char *uri = lean_string_cstr(uri_obj);
     size_t n = strlen(uri);
     if (n == 0 || n + 1 != lean_string_size(uri_obj)) return linfer_err("empty or NUL URI", EINVAL);
-    lean_obj_res b = cdsp_use();
-    if (lean_io_result_is_error(b)) return b;
+    if (cdsp_bind() != 0) return cdsp_miss();
     struct { int d; int e; } req = {3, 1};
     int rc = g_session(2, &req, 8);
     if (rc) return cdsp_rc(rc);
@@ -158,8 +153,7 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_open(b_lean_obj_arg uri_obj) {
 }
 
 LEAN_EXPORT lean_obj_res linfer_cdsp_probe(uint64_t h64) {
-    lean_obj_res b = cdsp_use();
-    if (lean_io_result_is_error(b)) return b;
+    if (cdsp_bind() != 0) return cdsp_miss();
     uint32_t out[8] = {0}; cdsp_arg pra[1]; memset(pra, 0, sizeof pra);
     pra[0].buf.pv = out; pra[0].buf.nLen = sizeof out;
     int rc = g_invoke(h64, (0u << 24) | (0u << 16) | (1u << 8), pra);
@@ -176,8 +170,7 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_gemv(uint64_t h64, uint32_t fmt, uint32_t r
     if (!rows || rows > 65536u || (rows & 63u)) return linfer_err("gemv rows rejected", EINVAL);
     uint64_t y_bytes = (uint64_t)rows * 4u;
     if (y_bytes > SIZE_MAX) return linfer_err("gemv y overflow", EOVERFLOW);
-    lean_obj_res b = cdsp_use();
-    if (lean_io_result_is_error(b)) return b;
+    if (cdsp_bind() != 0) return cdsp_miss();
     uint32_t meta[4] = {fmt, rows, cols, had_block}; uint64_t ticks = 0;
     lean_object *y = lean_alloc_sarray(1, (size_t)y_bytes, (size_t)y_bytes);
     cdsp_arg pra[5]; memset(pra, 0, sizeof pra);
@@ -192,7 +185,7 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_gemv(uint64_t h64, uint32_t fmt, uint32_t r
 }
 
 LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
-    lean_obj_res b = cdsp_use(); if (lean_io_result_is_error(b)) return b;
+    if (cdsp_bind() != 0) return cdsp_miss();
     int rc = g_close(h64); if (rc) return cdsp_rc(rc);
     return lean_io_result_mk_ok(lean_box(0));
 }
