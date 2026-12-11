@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +114,8 @@ typedef int (*cdsp_session_fn)(uint32_t, void *, uint32_t);
 typedef int (*cdsp_open_fn)(const char *, uint64_t *);
 typedef int (*cdsp_invoke_fn)(uint64_t, uint32_t, cdsp_arg *);
 typedef int (*cdsp_close_fn)(uint64_t);
+_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8, "64-bit host required");
+static pthread_mutex_t g_cdsp_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *g_cdsp;
 static cdsp_session_fn g_session; static cdsp_open_fn g_open;
 static cdsp_invoke_fn g_invoke; static cdsp_close_fn g_close;
@@ -122,16 +125,25 @@ static lean_obj_res cdsp_miss(void) {
 
 static int cdsp_bind(void) {
     if (__atomic_load_n(&g_cdsp, __ATOMIC_ACQUIRE)) return 0;
-    void *so = dlopen("libcdsprpc.so", RTLD_NOW);
-    if (!so) return -1;
-    cdsp_session_fn f_sess = (cdsp_session_fn)dlsym(so, "remote_session_control");
-    cdsp_open_fn f_open = (cdsp_open_fn)dlsym(so, "remote_handle64_open");
-    cdsp_invoke_fn f_inv = (cdsp_invoke_fn)dlsym(so, "remote_handle64_invoke");
-    cdsp_close_fn f_close = (cdsp_close_fn)dlsym(so, "remote_handle64_close");
-    if (!f_sess || !f_open || !f_inv || !f_close) { dlclose(so); return -1; }
-    g_session = f_sess; g_open = f_open; g_invoke = f_inv; g_close = f_close;
-    __atomic_store_n(&g_cdsp, so, __ATOMIC_RELEASE);
-    return 0;
+    pthread_mutex_lock(&g_cdsp_mu);
+    int ok = 0;
+    if (!__atomic_load_n(&g_cdsp, __ATOMIC_RELAXED)) {
+        void *so = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+        if (!so) { ok = -1; }
+        else {
+            cdsp_session_fn f_sess = (cdsp_session_fn)dlsym(so, "remote_session_control");
+            cdsp_open_fn f_open = (cdsp_open_fn)dlsym(so, "remote_handle64_open");
+            cdsp_invoke_fn f_inv = (cdsp_invoke_fn)dlsym(so, "remote_handle64_invoke");
+            cdsp_close_fn f_close = (cdsp_close_fn)dlsym(so, "remote_handle64_close");
+            if (!f_sess || !f_open || !f_inv || !f_close) { dlclose(so); ok = -1; }
+            else {
+                g_session = f_sess; g_open = f_open; g_invoke = f_inv; g_close = f_close;
+                __atomic_store_n(&g_cdsp, so, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_cdsp_mu);
+    return ok;
 }
 
 static lean_obj_res cdsp_rc(int rc) {
@@ -173,6 +185,7 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_gemv(uint64_t h64, uint32_t fmt, uint32_t r
     if (cdsp_bind() != 0) return cdsp_miss();
     uint32_t meta[4] = {fmt, rows, cols, had_block}; uint64_t ticks = 0;
     lean_object *y = lean_alloc_sarray(1, (size_t)y_bytes, (size_t)y_bytes);
+    memset(lean_sarray_cptr(y), 0, (size_t)y_bytes);
     cdsp_arg pra[5]; memset(pra, 0, sizeof pra);
     pra[0].buf.pv = meta; pra[0].buf.nLen = sizeof meta;
     pra[1].buf.pv = lean_sarray_cptr(w_obj); pra[1].buf.nLen = lean_sarray_size(w_obj);
