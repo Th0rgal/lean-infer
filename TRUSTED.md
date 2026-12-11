@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton
 
-`c/linfer_cdsp_skel.c`, 324 lines, fnv1a64=0xd4b2e4f8f7ed339f
+`c/linfer_cdsp_skel.c`, 326 lines, fnv1a64=0xa9814ca1ca5de10a
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)

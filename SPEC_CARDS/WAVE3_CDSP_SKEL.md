@@ -2,7 +2,7 @@
 
 - **Repo / pin:** `Th0rgal/lean-infer`, branch `feat/cdsp-hvx-fast` off `origin/main` at `7620411`.
 - **Files:**
-   - `c/linfer_cdsp_skel.c` (324 LOC, `-Wall -Wextra -Werror`, line + FNV-1a-64 locked in `TRUSTED.md`)
+   - `c/linfer_cdsp_skel.c` (326 LOC, `-Wall -Wextra -Werror`, line + FNV-1a-64 locked in `TRUSTED.md`)
    - `c/hexagon_skel.lds` (25 LOC, classic 3-PHDR QuRT linker script, line + FNV-1a-64 locked in `TRUSTED.md`)
    - `c/linfer_host_shim.c` (204 LOC, host `dlopen("libcdsprpc.so")` FastRPC bindings, line + FNV-1a-64 locked in `TRUSTED.md`)
    - `LeanInfer/Host/OdirectFfi.lean` (the only `@[extern]` module; also binds `linfer_cdsp_{open,probe,gemv,close}`)

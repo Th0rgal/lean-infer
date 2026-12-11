@@ -141,21 +141,23 @@ static int32_t hvx_dot_hq4(const uint8_t *gp, const int8_t *xb) {
     HVX_Vector vlo = HVX(vand)(vgp, nib);
     HVX_Vector vhi = HVX(vand)(HVX(vlsrw)(vgp, 4), nib);
     HVX_Vector vxb = *(const HVX_Vector *)xb;
-    HVX_Vector ve = HVX(vror)(vxb, 96); /* bytes 32..63 -> 0..31; 96..127 (zero) -> 32..63 */
-    HVX_Vector dot = HVX(vaddw)(HVX(vrmpybusv)(vlo, vxb), HVX(vrmpybusv)(vhi, ve));
+    HVX_Vector vodd = HVX(vror)(vxb, 32); /* right-rotate 32 B: bytes 32..63 (xb_odd) -> 0..31 */
+    HVX_Vector dot = HVX(vaddw)(HVX(vrmpybusv)(vlo, vxb), HVX(vrmpybusv)(vhi, vodd));
     return hvx_sum_words(dot);
 }
 
-/* Bit-planes: scalar {0,1} codes in idx (bytes 64..127 stay zero via vd0). Weight by 2^p
- * with a logical shift so a negative part never sign-extends into the high bits. */
+/* Bit-planes: {0,1} codes placed in the same even/odd layout as xb (bytes 64..127 stay zero via vd0).
+ * Weight by 2^p with a logical shift so a negative part never sign-extends into the high bits. */
 static int32_t hvx_dot_planes(const uint8_t *gp, uint32_t bits, const int8_t *xb) {
     uint8_t idx[128] __attribute__((aligned(128)));
     int32_t acc = 0;
     for (uint32_t p = 0; p < bits; p++) {
         *(HVX_Vector *)idx = HVX(vd0)();
         for (uint32_t b = 0; b < 8u; b++)
-            for (uint32_t j = 0; j < 8u; j++)
-                idx[8u * b + j] = (uint8_t)((gp[8u * p + b] >> j) & 1u);
+            for (uint32_t j = 0; j < 8u; j++) {
+                uint32_t k = 8u * b + j;
+                idx[(k & 1u) ? (32u + (k >> 1)) : (k >> 1)] = (uint8_t)((gp[8u * p + b] >> j) & 1u);
+            }
         int32_t part = hvx_sum_words(HVX(vrmpybusv)(*(const HVX_Vector *)idx, *(const HVX_Vector *)xb));
         acc += (int32_t)((uint32_t)part << p);
     }
