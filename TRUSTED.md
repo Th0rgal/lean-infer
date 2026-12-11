@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton
 
-`c/linfer_cdsp_skel.c`, 199 lines, fnv1a64=0x6a8f32b3f72f53e4
+`c/linfer_cdsp_skel.c`, 298 lines, fnv1a64=0xdba31122ce11f98f
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -36,17 +36,26 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF layout, zero
   Qualcomm Hexagon SDK headers or libraries). Exposes `linfer_cdsp_skel_handle_invoke` with Method 0
   (8 MB VTCM probe + HVX unit count + live invocation of the Lean-emitted MoE/DeltaNet/QSA graphs) and
-  Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM).
+  Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM,
+  inner group-64 dot on HVX 128 B; `x` quantized once per column tile into a 128 B zero-padded `xb`)
+  and Method 2 (persistent `rpcmem` doorbell poll; 8 MB VTCM acquired for the whole loop).
 - **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `qurt_hvx_get_units`,
-  `qurt_sysclock_get_hw_ticks`) resolved at load time by `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`,
-  bounds checks on FastRPC `remote_arg` buffers, and the scalar baseline super-tile GEMV + `FWHT_64`
-  implementation.
+  `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_sysclock_get_hw_ticks`) resolved at load time by
+  `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`, bounds checks on FastRPC `remote_arg` buffers, the
+   HVX 128 B group-64 dot (nibble / bit-plane codes in a 128 B `idx` fed straight to `vrmpy` against
+   int8 `x_q`; `V6_extractw_128B` summed at byte offsets `0, 4, …, 60`; executed only when both
+   `qurt_hvx_lock` and `qurt_hvx_unlock` resolve and `qurt_hvx_lock(1)` (`QURT_HVX_MODE_128B`) returns
+   `0`), the 64 B `DoorbellState` (56 B payload + `pad[2]`), and the Method 2 offset checks plus
+   `__ATOMIC_RELEASE` stores of `done_seq` on every exit path. Method 2 reads `fmt`/`rows`/`cols`/
+   `had_block`/`w_off`/`x_off`/`y_off` once, accepts only `cmd == 1` (GEMV) and `cmd == 0xFFFFFFFF`
+   (shutdown, else `-11`), starts from the current `seq`, and expects uncached `rpcmem`
+   (`RPCMEM_FLAG_UNCACHED`). `xb` is used for HVX only when `vtcm` is 128 B aligned.
 - **Tested:** Compiled with LLVM 23.1.7 (`-Wall -Wextra -Werror`) and executed live on a folded
   Motorola Razr 60 Ultra (`SM8750` Hexagon v79 CDSP, 6 × 128 B HVX, 8 MB VTCM) on real
   `Qwen/Qwen4-35B-A3B` Layer-0 BF16 weights (`HQ8` cosine `0.999929`, `HQ4` `0.990977`, `HQ3_HAD`
   `0.985138`, `HQ2_HAD` `0.944241`; `0 adsp_ssr`, `0 lmkd`).
-- **Not tested:** Vectorized HVX/HMX micro-kernel throughput and full 40-layer on-device decode/prefill
-  gates (tracked in subsequent Wave 3–5 PRs).
+- **Not tested:** On-device HVX throughput (the host cross-check is `tools/hvx_gemv_check.c`, cosine
+  `>= 0.9999` against the scalar FP32 group dot) and full 40-layer decode/prefill gates.
 
 ## Host O_DIRECT shim
 

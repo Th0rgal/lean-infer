@@ -167,4 +167,51 @@ def testCodecDifferential : IO Bool := do
     (swapped != (packGroup64 .hq4 codes).map (·.toNat))) && ok
   return ok
 
+/-- Int8 quantization of one activation, matching `quant_x64` in `c/linfer_cdsp_skel.c`. -/
+private def quantX (x : Float) (xs : Float) : Int :=
+  let q := (x / xs).round
+  if q > 127.0 then 127 else if q < -128.0 then -128 else q.toInt8.toInt
+
+/-- HVX `vrmpy` group dot: `Σ code·x_q`, then `(dot + offset·Σ x_q)·x_scale`. -/
+private def hvxGroup (codes : Array Nat) (offset : Float) (xg : Array Float) : Float :=
+  let amax := xg.foldl (fun a x => max a (Float.abs x)) 0.0
+  let xs := if amax == 0.0 then 1.0 else amax / 127.0
+  let xq := xg.map (quantX · xs)
+  let dot := (codes.zip xq).foldl (fun s (c, q) => s + (Int.ofNat c) * q) 0
+  let sumx := xq.foldl (· + ·) 0
+  (Float.ofInt dot + offset * Float.ofInt sumx) * xs
+
+private def refGroup (codes : Array Nat) (offset : Float) (xg : Array Float) : Float :=
+  (codes.zip xg).foldl (fun s (c, x) => s + (Float.ofNat c + offset) * x) 0.0
+
+private def cosine (a b : Array Float) : Float :=
+  let d := (a.zip b).foldl (fun s (x, y) => s + x * y) 0.0
+  let na := a.foldl (fun s x => s + x * x) 0.0
+  let nb := b.foldl (fun s y => s + y * y) 0.0
+  d / Float.sqrt (na * nb)
+
+/-- The int8 HVX group dot must stay within cosine `0.9999` of the scalar FP32 group dot. -/
+def testHvxGemvCosine : IO Bool := do
+  let mut ok := true
+  for (fmt, offset) in [(TileFmt.hq4, -8.0), (.hq8, -128.0), (.hq3Had, -4.0), (.hq2Had, -1.5)] do
+    let mut hvx : Array Float := #[]
+    let mut ref : Array Float := #[]
+    for r in List.range 32 do
+      let mut a := 0.0
+      let mut b := 0.0
+      for cg in List.range 4 do
+        let codes := Array.ofFn (n := 64) fun i =>
+          (intNoise (UInt64.ofNat (7000 + r * 4 + cg)) i.val 0 (Int.ofNat (2 ^ fmt.bits - 1))).toNat
+        let xg := Array.ofFn (n := 64) fun i =>
+          Float.ofInt (intNoise (UInt64.ofNat (8000 + cg)) i.val (-1000) 1000) / 50.0
+        let sc := 0.01 * Float.ofNat (1 + r % 7)
+        a := a + sc * hvxGroup codes offset xg
+        b := b + sc * refGroup codes offset xg
+      hvx := hvx.push a
+      ref := ref.push b
+    let cs := cosine hvx ref
+    ok := (← checkP s!"{fmt.name} HVX int8 group dot cosine >= 0.9999" (cs >= 0.9999)
+      s!"cosine={cs}") && ok
+  return ok
+
 end LeanInfer.Cpu
