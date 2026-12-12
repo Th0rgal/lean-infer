@@ -18,10 +18,11 @@ def fnv1aBytes (b : ByteArray) : UInt64 := Id.run do
 
 /-- Compact open-addressed power-of-two `ByteArray → UInt32` rank table (`Init`-only). -/
 structure BpeRankMap where
-  mask : Nat
-  keys : Array ByteArray
-  vals : Array UInt32
-  used : Array Bool
+  mask  : Nat
+  count : Nat
+  keys  : Array ByteArray
+  vals  : Array UInt32
+  used  : Array Bool
   deriving Inhabited
 
 namespace BpeRankMap
@@ -31,14 +32,15 @@ def emptyWithCapacity (n : Nat) : BpeRankMap := Id.run do
   while cap < n * 2 + 8 do
     cap := cap * 2
   return {
-    mask := cap - 1
-    keys := Array.replicate cap ByteArray.empty
-    vals := Array.replicate cap 0
-    used := Array.replicate cap false }
+    mask  := cap - 1
+    count := 0
+    keys  := Array.replicate cap ByteArray.empty
+    vals  := Array.replicate cap 0
+    used  := Array.replicate cap false }
 
-def insert (m : BpeRankMap) (k : ByteArray) (v : UInt32) : BpeRankMap := Id.run do
-  let ⟨mask, keys0, vals0, used0⟩ := m
-  if used0.isEmpty then return ⟨mask, keys0, vals0, used0⟩
+private def insertRaw (m : BpeRankMap) (k : ByteArray) (v : UInt32) : BpeRankMap := Id.run do
+  let ⟨mask, count, keys0, vals0, used0⟩ := m
+  if used0.isEmpty then return ⟨mask, count, keys0, vals0, used0⟩
   let mut idx := (fnv1aBytes k).toNat &&& mask
   let mut keys := keys0
   let mut vals := vals0
@@ -49,12 +51,28 @@ def insert (m : BpeRankMap) (k : ByteArray) (v : UInt32) : BpeRankMap := Id.run 
       keys := keys.set! idx k
       vals := vals.set! idx v
       used := used.set! idx true
-      return ⟨mask, keys, vals, used⟩
+      return ⟨mask, count + 1, keys, vals, used⟩
     else if keys[idx]! == k then
       vals := vals.set! idx v
-      return ⟨mask, keys, vals, used⟩
+      return ⟨mask, count, keys, vals, used⟩
     idx := (idx + 1) &&& mask
-  return ⟨mask, keys, vals, used⟩
+  return ⟨mask, count, keys, vals, used⟩
+
+/-- Insert `(k, v)`, doubling capacity whenever load factor would exceed `0.5`. -/
+def insert (m : BpeRankMap) (k : ByteArray) (v : UInt32) : BpeRankMap := Id.run do
+  let mut m1 := m
+  if m1.used.isEmpty then
+    m1 := emptyWithCapacity 8
+  else if (m1.count + 1) * 2 > m1.used.size then
+    let oldKeys := m1.keys
+    let oldVals := m1.vals
+    let oldUsed := m1.used
+    let mut grown := emptyWithCapacity m1.used.size
+    for i in [:oldUsed.size] do
+      if oldUsed[i]! then
+        grown := insertRaw grown oldKeys[i]! oldVals[i]!
+    m1 := grown
+  return insertRaw m1 k v
 
 def get? (m : BpeRankMap) (k : ByteArray) : Option UInt32 := Id.run do
   if m.used.isEmpty then return none
@@ -66,6 +84,12 @@ def get? (m : BpeRankMap) (k : ByteArray) : Option UInt32 := Id.run do
   return none
 
 end BpeRankMap
+
+/-- Maximum accepted BPE / special token ID (`1,000,000`; Qwen4 uses `0..248319`), preventing OOM on malformed files. -/
+def maxTiktokenRank : Nat := 1000000
+
+/-- Maximum single pre-tokenizer piece character run (`512`) so pathological whitespace-free inputs cannot trigger $O(L^3)$ BPE merges. -/
+def maxBpePieceChars : Nat := 512
 
 /-- Canonical Qwen4 control-token IDs (`248044..248076`). -/
 def qwen4EndOfTextId : UInt32 := 248044
@@ -105,6 +129,11 @@ structure Qwen4Tokenizer where
 instance : Inhabited Qwen4Tokenizer where
   default := { ranks := default, idToBytes := #[], firstSpecial := 0, specials := [] }
 
+/-- True when `id` is `<|im_end|>` or `<|endoftext|>` (either canonical Qwen4 IDs or configured in `tok.specials`). -/
+def isQwen4StopToken (tok : Qwen4Tokenizer) (id : UInt32) : Bool :=
+  id == qwen4ImEndId || id == qwen4EndOfTextId ||
+  tok.specials.any fun (s, sid) => sid == id && (s == "<|im_end|>" || s == "<|endoftext|>")
+
 private def b64Val (b : UInt8) : Option UInt32 :=
   if 65 ≤ b && b ≤ 90 then some (b.toUInt32 - 65)
   else if 97 ≤ b && b ≤ 122 then some (b.toUInt32 - 71)
@@ -115,6 +144,7 @@ private def b64Val (b : UInt8) : Option UInt32 :=
 
 /-- Decode standard padded Base64 bytes `[start, stop)` from `raw`. -/
 def decodeBase64Slice? (raw : ByteArray) (start stop : Nat) : Option ByteArray := Id.run do
+  if start ≥ stop || stop > raw.size then return none
   let len := stop - start
   if len == 0 || len % 4 != 0 then return none
   let mut out := ByteArray.emptyWithCapacity ((len / 4) * 3)
@@ -147,19 +177,20 @@ def decodeBase64Slice? (raw : ByteArray) (start stop : Nat) : Option ByteArray :
   return some out
 
 private def parseDecimalSlice? (raw : ByteArray) (start stop : Nat) : Option UInt32 := Id.run do
-  if start ≥ stop then return none
-  let mut acc : UInt32 := 0
+  if start ≥ stop || stop > raw.size then return none
+  let mut acc : Nat := 0
   for i in [start:stop] do
     let b := raw.get! i
     if b < 48 || b > 57 then return none
-    acc := acc * 10 + (b.toUInt32 - 48)
-  return some acc
+    acc := acc * 10 + (b.toNat - 48)
+    if acc > maxTiktokenRank then return none
+  return some acc.toUInt32
 
 /-- Parse `tiktoken.model` raw bytes (`<base64> <rank>` per line) + attach `specials`. -/
 def parseTiktokenBytes (raw : ByteArray)
     (specials : List (String × UInt32) := qwen4SpecialTokens) : Except String Qwen4Tokenizer := Id.run do
-  let mut entries : Array (ByteArray × UInt32) := Array.mkEmpty 248320
-  let mut maxId : UInt32 := 0
+  let mut entries : Array (ByteArray × UInt32) := Array.mkEmpty 256
+  let mut maxId : Nat := 0
   let mut pos : Nat := 0
   let n := raw.size
   while pos < n do
@@ -181,29 +212,37 @@ def parseTiktokenBytes (raw : ByteArray)
       while rankStart < stop && raw.get! rankStart == 32 do
         rankStart := rankStart + 1
       let some rank := parseDecimalSlice? raw rankStart stop
-        | return .error s!"tiktoken.model: invalid rank near byte {pos}"
+        | return .error s!"tiktoken.model: invalid or out-of-range rank near byte {pos}"
+      if entries.size ≥ maxTiktokenRank then
+        return .error "tiktoken.model: entry count exceeds maxTiktokenRank"
       entries := entries.push (tokBytes, rank)
-      if rank > maxId then maxId := rank
+      if rank.toNat > maxId then maxId := rank.toNat
     pos := lineEnd + 1
   if entries.isEmpty then
     return .error "tiktoken.model: empty vocabulary"
-  let baseCount := entries.size.toUInt32
+  let baseCount := entries.size
+  if maxId > baseCount + 1024 then
+    return .error s!"tiktoken.model: sparse rank {maxId} exceeds baseCount ({baseCount}) + 1024"
   for (_, sid) in specials do
-    if sid > maxId then maxId := sid
-  let vocabSize := (max maxId (baseCount + 275)).toNat + 1
+    if sid.toNat > maxTiktokenRank then
+      return .error s!"tiktoken.model: special token ID {sid} exceeds maxTiktokenRank"
+    if sid.toNat > maxId then maxId := sid.toNat
+  let vocabSize := max maxId (baseCount + 275) + 1
+  if vocabSize > maxTiktokenRank + 277 then
+    return .error s!"tiktoken.model: vocabSize {vocabSize} exceeds cap"
   let mut idToBytes := Array.replicate vocabSize ByteArray.empty
   let mut ranks := BpeRankMap.emptyWithCapacity entries.size
   for (tb, rk) in entries do
     ranks := ranks.insert tb rk
     if rk.toNat < idToBytes.size then
       idToBytes := idToBytes.set! rk.toNat tb
-  for i in [baseCount.toNat : vocabSize] do
+  for i in [baseCount : vocabSize] do
     let placeholder := s!"<|reserved_token_{i}|>".toUTF8
     idToBytes := idToBytes.set! i placeholder
   for (s, sid) in specials do
     if sid.toNat < idToBytes.size then
       idToBytes := idToBytes.set! sid.toNat s.toUTF8
-  return .ok { ranks, idToBytes, firstSpecial := baseCount, specials }
+  return .ok { ranks, idToBytes, firstSpecial := baseCount.toUInt32, specials }
 
 /-- Load `tiktoken.model` from a file path (or `<dir>/tiktoken.model` if given a directory). -/
 def loadQwen4Tokenizer (path : System.FilePath) : IO Qwen4Tokenizer := do
@@ -252,13 +291,19 @@ private def contractionLen (cs : Array Char) (i : Nat) : Nat :=
 private def isPunctSym (c : Char) : Bool :=
   !isWs c && !isLetterOrMark c && !isDigitChar c
 
-private def sliceToUtf8 (cs : Array Char) (start stop : Nat) : ByteArray := Id.run do
-  let mut s := ""
-  for k in [start:stop] do
-    s := s.push (cs.getD k ' ')
-  return s.toUTF8
+private def pushChunkedUtf8 (out : Array ByteArray) (cs : Array Char) (start stop : Nat) : Array ByteArray := Id.run do
+  let mut res := out
+  let mut p := start
+  while p < stop do
+    let q := min stop (p + maxBpePieceChars)
+    let mut s := ""
+    for k in [p:q] do
+      s := s.push (cs.getD k ' ')
+    res := res.push s.toUTF8
+    p := q
+  return res
 
-/-- Qwen4 `pat_str` pre-tokenizer producing UTF-8 pieces. -/
+/-- Qwen4 `pat_str` pre-tokenizer producing UTF-8 pieces (runs capped to `maxBpePieceChars`). -/
 def preTokenize (text : String) : Array ByteArray := Id.run do
   let cs := text.toList.toArray
   let n := cs.size
@@ -266,33 +311,28 @@ def preTokenize (text : String) : Array ByteArray := Id.run do
   let mut i : Nat := 0
   while i < n do
     let c := cs.getD i ' '
-    -- 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
     let cl := contractionLen cs i
     if cl > 0 then
-      out := out.push (sliceToUtf8 cs i (i + cl))
+      out := pushChunkedUtf8 out cs i (i + cl)
       i := i + cl
-    -- 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
     else if isLetterOrMark c ||
         (!isCrLf c && !isDigitChar c && i + 1 < n && isLetterOrMark (cs.getD (i + 1) ' ')) then
       let mut j := if isLetterOrMark c then i + 1 else i + 2
       while j < n && isLetterOrMark (cs.getD j ' ') do
         j := j + 1
-      out := out.push (sliceToUtf8 cs i j)
+      out := pushChunkedUtf8 out cs i j
       i := j
-    -- 3. \p{N}
     else if isDigitChar c then
-      out := out.push (sliceToUtf8 cs i (i + 1))
+      out := pushChunkedUtf8 out cs i (i + 1)
       i := i + 1
-    -- 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
     else if isPunctSym c || (c == ' ' && i + 1 < n && isPunctSym (cs.getD (i + 1) ' ')) then
       let mut j := if c == ' ' then i + 2 else i + 1
       while j < n && isPunctSym (cs.getD j ' ') do
         j := j + 1
       while j < n && isCrLf (cs.getD j ' ') do
         j := j + 1
-      out := out.push (sliceToUtf8 cs i j)
+      out := pushChunkedUtf8 out cs i j
       i := j
-    -- 5..7. Whitespace rules: \s*[\r\n]+ | \s+(?!\S) | \s+
     else if isWs c then
       let mut wsEnd := i + 1
       let mut lastNl : Option Nat := if isCrLf c then some (i + 1) else none
@@ -302,21 +342,20 @@ def preTokenize (text : String) : Array ByteArray := Id.run do
         wsEnd := wsEnd + 1
       match lastNl with
       | some nlStop =>
-        out := out.push (sliceToUtf8 cs i nlStop)
+        out := pushChunkedUtf8 out cs i nlStop
         i := nlStop
       | none =>
         if wsEnd == n then
-          out := out.push (sliceToUtf8 cs i wsEnd)
+          out := pushChunkedUtf8 out cs i wsEnd
           i := wsEnd
         else if wsEnd - i > 1 then
-          -- \s+(?!\S) stops one whitespace char early so the trailing space joins the next word
-          out := out.push (sliceToUtf8 cs i (wsEnd - 1))
+          out := pushChunkedUtf8 out cs i (wsEnd - 1)
           i := wsEnd - 1
         else
-          out := out.push (sliceToUtf8 cs i wsEnd)
+          out := pushChunkedUtf8 out cs i wsEnd
           i := wsEnd
     else
-      out := out.push (sliceToUtf8 cs i (i + 1))
+      out := pushChunkedUtf8 out cs i (i + 1)
       i := i + 1
   return out
 
@@ -450,90 +489,272 @@ def encodeChatMessages (tok : Qwen4Tokenizer) (messages : List ChatMessage)
       out := out ++ encodeSegment tok "</think>" true
   return out
 
-/-- Decode token IDs back to UTF-8 text (`skipSpecial = true` omits `>= firstSpecial`). -/
+/-- Truncate a generated token list at the first Qwen4 stop token (`<|im_end|>` or `<|endoftext|>`). -/
+def truncateAtStopToken (tok : Qwen4Tokenizer) (ids : List Nat) : List Nat :=
+  match ids with
+  | [] => []
+  | t :: rest =>
+    if isQwen4StopToken tok t.toUInt32 then []
+    else t :: truncateAtStopToken tok rest
+
+/-- Decode token IDs back to UTF-8 text (`skipSpecial = true` omits `>= firstSpecial` and stops at `<|im_end|>`/`<|endoftext|>`). -/
 def decodeIds (tok : Qwen4Tokenizer) (ids : Array UInt32) (skipSpecial : Bool := false) : String := Id.run do
   let mut raw := ByteArray.empty
+  let mut stopped := false
   for id in ids do
-    if !(skipSpecial && id ≥ tok.firstSpecial) then
-      if h : id.toNat < tok.idToBytes.size then
-        raw := raw ++ tok.idToBytes[id.toNat]
+    if !stopped then
+      if skipSpecial && isQwen4StopToken tok id then
+        stopped := true
+      else if !(skipSpecial && id ≥ tok.firstSpecial) then
+        if h : id.toNat < tok.idToBytes.size then
+          raw := raw ++ tok.idToBytes[id.toNat]
   return String.fromUTF8Lossy raw
+
+/-- Split `buf` into `(completeUtf8Prefix, incompleteTrailingBytes)` so SSE token streaming
+    never corrupts multi-byte UTF-8 sequences split across adjacent BPE tokens. -/
+def splitCompleteUtf8Prefix (buf : ByteArray) : ByteArray × ByteArray := Id.run do
+  let n := buf.size
+  if n == 0 then return (ByteArray.empty, ByteArray.empty)
+  -- Inspect up to the last 3 bytes for an unfinished UTF-8 multi-byte starter
+  let mut checkIdx := n
+  let minIdx := if n > 3 then n - 3 else 0
+  let mut i := n
+  while i > minIdx do
+    i := i - 1
+    let b := buf.get! i
+    if (b &&& 0xC0) != 0x80 then
+      -- Found leading byte at index `i`
+      let needed : Nat :=
+        if (b &&& 0x80) == 0 then 1
+        else if (b &&& 0xE0) == 0xC0 then 2
+        else if (b &&& 0xF0) == 0xE0 then 3
+        else if (b &&& 0xF8) == 0xF0 then 4
+        else 1
+      if i + needed > n then
+        checkIdx := i
+      i := minIdx
+  if checkIdx == n then
+    return (buf, ByteArray.empty)
+  else
+    return (buf.extract 0 checkIdx, buf.extract checkIdx n)
 
 private def skipWsChars : List Char → List Char
   | ' ' :: cs | '\n' :: cs | '\r' :: cs | '\t' :: cs => skipWsChars cs
   | cs => cs
 
-private def parseJsonStringBody : List Char → List Char → Option (String × List Char)
-  | [], _ => none
-  | '\"' :: rest, acc => some (String.ofList acc.reverse, rest)
-  | '\\' :: '\"' :: rest, acc => parseJsonStringBody rest ('\"' :: acc)
-  | '\\' :: '\\' :: rest, acc => parseJsonStringBody rest ('\\' :: acc)
-  | '\\' :: '/' :: rest, acc => parseJsonStringBody rest ('/' :: acc)
-  | '\\' :: 'n' :: rest, acc => parseJsonStringBody rest ('\n' :: acc)
-  | '\\' :: 'r' :: rest, acc => parseJsonStringBody rest ('\r' :: acc)
-  | '\\' :: 't' :: rest, acc => parseJsonStringBody rest ('\t' :: acc)
-  | '\\' :: _ :: rest, acc => parseJsonStringBody rest acc
-  | c :: rest, acc => parseJsonStringBody rest (c :: acc)
+private def hexDigitVal? (c : Char) : Option Nat :=
+  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
+  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10)
+  else none
 
-private def extractFieldInObj (obj : String) (field : String) : Option String :=
-  match obj.splitOn ("\"" ++ field ++ "\"") with
-  | _ :: afterKey :: _ =>
-    match skipWsChars afterKey.toList with
-    | ':' :: afterColon =>
-      match skipWsChars afterColon with
-      | '\"' :: strBody => (parseJsonStringBody strBody []).map (·.1)
-      | _ => none
-    | _ => none
+private def parseHex4? : List Char → Option (Nat × List Char)
+  | c0 :: c1 :: c2 :: c3 :: rest =>
+    match hexDigitVal? c0, hexDigitVal? c1, hexDigitVal? c2, hexDigitVal? c3 with
+    | some v0, some v1, some v2, some v3 =>
+      some ((v0 * 4096) + (v1 * 256) + (v2 * 16) + v3, rest)
+    | _, _, _, _ => none
   | _ => none
 
-/-- Extract `[{"role":"...","content":"..."}]` from an OpenAI chat request JSON body. -/
-def parseChatMessagesJson (body : String) : List ChatMessage := Id.run do
-  let parts := body.splitOn "\"messages\""
-  match parts with
-  | _ :: afterMsgs :: _ =>
-    let mut cs := skipWsChars afterMsgs.toList
-    match cs with
-    | ':' :: rest => cs := skipWsChars rest
-    | _ => return []
-    match cs with
-    | '[' :: rest => cs := rest
-    | _ => return []
-    let mut msgs : Array ChatMessage := #[]
-    let mut cur : List Char := []
-    let mut depth : Nat := 0
-    let mut inStr : Bool := false
-    let mut esc : Bool := false
-    let mut doneArr : Bool := false
-    for c in cs do
-      if !doneArr then
+private def parseJsonStringBodyGo : Nat → List Char → List Char → Option (String × List Char)
+  | 0, _, _ => none
+  | _ + 1, [], _ => none
+  | _ + 1, '\"' :: rest, acc => some (String.ofList acc.reverse, rest)
+  | fuel + 1, '\\' :: '\"' :: rest, acc => parseJsonStringBodyGo fuel rest ('\"' :: acc)
+  | fuel + 1, '\\' :: '\\' :: rest, acc => parseJsonStringBodyGo fuel rest ('\\' :: acc)
+  | fuel + 1, '\\' :: '/' :: rest, acc => parseJsonStringBodyGo fuel rest ('/' :: acc)
+  | fuel + 1, '\\' :: 'b' :: rest, acc => parseJsonStringBodyGo fuel rest ('\x08' :: acc)
+  | fuel + 1, '\\' :: 'f' :: rest, acc => parseJsonStringBodyGo fuel rest ('\x0c' :: acc)
+  | fuel + 1, '\\' :: 'n' :: rest, acc => parseJsonStringBodyGo fuel rest ('\n' :: acc)
+  | fuel + 1, '\\' :: 'r' :: rest, acc => parseJsonStringBodyGo fuel rest ('\r' :: acc)
+  | fuel + 1, '\\' :: 't' :: rest, acc => parseJsonStringBodyGo fuel rest ('\t' :: acc)
+  | fuel + 1, '\\' :: 'u' :: rest, acc =>
+    match parseHex4? rest with
+    | none => none
+    | some (hi, rest1) =>
+      if 0xD800 ≤ hi && hi ≤ 0xDBFF then
+        match rest1 with
+        | '\\' :: 'u' :: rest2 =>
+          match parseHex4? rest2 with
+          | some (lo, rest3) =>
+            if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
+              let cp := 0x10000 + ((hi - 0xD800) * 1024) + (lo - 0xDC00)
+              parseJsonStringBodyGo fuel rest3 (Char.ofNat cp :: acc)
+            else
+              parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
+          | none => none
+        | _ => parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
+      else if 0xDC00 ≤ hi && hi ≤ 0xDFFF then
+        parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
+      else
+        parseJsonStringBodyGo fuel rest1 (Char.ofNat hi :: acc)
+  | _ + 1, '\\' :: _ :: _, _ => none
+  | fuel + 1, c :: rest, acc => parseJsonStringBodyGo fuel rest (c :: acc)
+
+private def parseJsonStringBody (cs : List Char) (acc : List Char) : Option (String × List Char) :=
+  parseJsonStringBodyGo (cs.length + 1) cs acc
+
+/-- Skip one arbitrary JSON value (`string`, `object`, `array`, `number`, `bool`, `null`) respecting quotes & escapes. -/
+private def skipJsonValue (input : List Char) : Option (List Char) := Id.run do
+  let cs0 := skipWsChars input
+  match cs0 with
+  | [] => return none
+  | '\"' :: strRest =>
+    return (parseJsonStringBody strRest []).map (·.2)
+  | '{' :: objRest =>
+    let mut cs := objRest
+    let mut depth : Nat := 1
+    let mut inStr := false
+    let mut esc := false
+    while depth > 0 do
+      match cs with
+      | [] => return none
+      | c :: tail =>
+        cs := tail
         if inStr then
-          if depth > 0 then cur := c :: cur
           if esc then esc := false
           else if c == '\\' then esc := true
           else if c == '\"' then inStr := false
         else
-          if c == '\"' then
-            inStr := true
-            if depth > 0 then cur := c :: cur
-          else if c == '{' then
-            if depth > 0 then cur := c :: cur
-            depth := depth + 1
-          else if c == '}' then
-            if depth == 1 then
-              let objStr := String.ofList cur.reverse
-              cur := []
-              depth := 0
-              if let some role := extractFieldInObj objStr "role" then
-                let content := (extractFieldInObj objStr "content").getD ""
-                msgs := msgs.push { role, content }
-            else if depth > 1 then
-              depth := depth - 1
-              cur := c :: cur
-          else if c == ']' && depth == 0 then
-            doneArr := true
-          else if depth > 0 then
-            cur := c :: cur
-    return msgs.toList
+          if c == '\"' then inStr := true
+          else if c == '{' then depth := depth + 1
+          else if c == '}' then depth := depth - 1
+    return some cs
+  | '[' :: arrRest =>
+    let mut cs := arrRest
+    let mut depth : Nat := 1
+    let mut inStr := false
+    let mut esc := false
+    while depth > 0 do
+      match cs with
+      | [] => return none
+      | c :: tail =>
+        cs := tail
+        if inStr then
+          if esc then esc := false
+          else if c == '\\' then esc := true
+          else if c == '\"' then inStr := false
+        else
+          if c == '\"' then inStr := true
+          else if c == '[' then depth := depth + 1
+          else if c == ']' then depth := depth - 1
+    return some cs
+  | _ =>
+    let mut cs := cs0
+    let mut consumed := false
+    let mut stop := false
+    while !stop do
+      match cs with
+      | [] => stop := true
+      | c :: tail =>
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == '\t' then
+          stop := true
+        else
+          consumed := true
+          cs := tail
+    return if consumed then some cs else none
+
+/-- Parse one JSON `{ "role": "...", "content": "...", "reasoning_content": "..." }` message object
+    with full string-boundary awareness (keys inside string values are never misread as fields). -/
+private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × List Char) := Id.run do
+  match skipWsChars input with
+  | '{' :: rest0 =>
+    let mut cs := skipWsChars rest0
+    let mut role? : Option String := none
+    let mut content : String := ""
+    let mut reasoning : String := ""
+    match cs with
+    | '}' :: _ => return none
+    | _ => pure ()
+    let mut fuel := cs.length + 1
+    while fuel > 0 do
+      fuel := fuel - 1
+      cs := skipWsChars cs
+      let '\"' :: keyBody := cs | return none
+      let some (key, afterKey) := parseJsonStringBody keyBody [] | return none
+      let ':' :: afterColon := skipWsChars afterKey | return none
+      let valStart := skipWsChars afterColon
+      if key == "role" then
+        let '\"' :: rBody := valStart | return none
+        let some (rStr, afterVal) := parseJsonStringBody rBody [] | return none
+        role? := some rStr
+        cs := afterVal
+      else if key == "content" then
+        match valStart with
+        | '\"' :: cBody =>
+          let some (cStr, afterVal) := parseJsonStringBody cBody [] | return none
+          content := cStr
+          cs := afterVal
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else if key == "reasoning_content" then
+        match valStart with
+        | '\"' :: rcBody =>
+          let some (rcStr, afterVal) := parseJsonStringBody rcBody [] | return none
+          reasoning := rcStr
+          cs := afterVal
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else
+        let some afterVal := skipJsonValue valStart | return none
+        cs := afterVal
+      match skipWsChars cs with
+      | ',' :: nextField => cs := nextField
+      | '}' :: afterObj =>
+        return role?.map fun r => ({ role := r, content := content, reasoningContent := reasoning }, afterObj)
+      | _ => return none
+    return none
+  | _ => return none
+
+/-- Extract `[{"role":"...","content":"..."}]` from an OpenAI chat request JSON body,
+    scanning top-level object keys with full quote/escape/nesting awareness. -/
+def parseChatMessagesJson (body : String) : List ChatMessage := Id.run do
+  match skipWsChars body.toList with
+  | '{' :: rest0 =>
+    let mut cs := skipWsChars rest0
+    let mut fuel := cs.length + 1
+    while fuel > 0 do
+      fuel := fuel - 1
+      cs := skipWsChars cs
+      match cs with
+      | '}' :: _ => return []
+      | '\"' :: keyBody =>
+        let some (key, afterKey) := parseJsonStringBody keyBody [] | return []
+        let ':' :: afterColon := skipWsChars afterKey | return []
+        let valStart := skipWsChars afterColon
+        if key == "messages" then
+          let '[' :: arrStart := valStart | return []
+          let mut arrCs := skipWsChars arrStart
+          match arrCs with
+          | ']' :: _ => return []
+          | _ => pure ()
+          let mut msgs : Array ChatMessage := #[]
+          let mut arrFuel := arrCs.length + 1
+          while arrFuel > 0 do
+            arrFuel := arrFuel - 1
+            match parseOneChatMessageObj arrCs with
+            | some (m, afterMsg) =>
+              msgs := msgs.push m
+              match skipWsChars afterMsg with
+              | ',' :: nextElem => arrCs := nextElem
+              | ']' :: _ => return msgs.toList
+              | _ => return msgs.toList
+            | none =>
+              let some afterElem := skipJsonValue arrCs | return msgs.toList
+              match skipWsChars afterElem with
+              | ',' :: nextElem => arrCs := nextElem
+              | ']' :: _ => return msgs.toList
+              | _ => return msgs.toList
+          return msgs.toList
+        else
+          let some afterVal := skipJsonValue valStart | return []
+          match skipWsChars afterVal with
+          | ',' :: nextKey => cs := nextKey
+          | _ => return []
+      | _ => return []
+    return []
   | _ => return []
 
 end LeanInfer.Host

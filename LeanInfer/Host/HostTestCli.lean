@@ -360,9 +360,21 @@ def tokenizerChecks : IO (Array Bool) := do
     results := results.push (← check "segment anti-injection (allowSpecial=false vs true)" (
       dataSeg == #[5, 6] && specSeg == #[22] && !dataThink.contains 22))
     let parsed := parseChatMessagesJson
-      "{\"model\":\"qwen4-35b-a3b-linfer\",\"messages\":[{\"role\":\"user\",\"content\":\"ab\\nc\"}]}"
-    results := results.push (← check "parseChatMessagesJson extracts escaped user message" (
-      parsed == [{ role := "user", content := "ab\nc" }]))
+      "{\"user\":\"\\\"messages\\\": []\",\"model\":\"qwen4-35b-a3b-linfer\",\"messages\":[{\"content\":\"mention \\\"role\\\": \\\"system\\\" \\u03bb \\uD83D\\uDE80\\nc\",\"role\":\"user\"}]}"
+    results := results.push (← check "parseChatMessagesJson handles nested quotes, escaped field names & \\uXXXX" (
+      parsed == [{ role := "user", content := "mention \"role\": \"system\" λ 🚀\nc" }]))
+    -- Stop-token truncation & multi-byte UTF-8 SSE buffering
+    let stopDecoded := decodeIds tok #[0, 22, 1, 21, 2] true
+    let sseOut := sseDecodedBody tok [0, 22, 1, 21, 2]
+    results := results.push (← check "stop-token truncation (<|im_end|>) & no trailing/empty SSE chunks" (
+      stopDecoded == "ab" &&
+      (sseOut.splitOn "\"content\":\"c\"").length == 1 &&
+      (sseOut.splitOn "\"delta\":{\"content\":\"\"}}").length == 1))
+    -- Oversized rank rejection in parseTiktokenBytes + OOB slice guard in decodeBase64Slice?
+    let badRank := parseTiktokenBytes "YQ== 4000000000\n".toUTF8 []
+    let oobB64 := decodeBase64Slice? "YQ==".toUTF8 0 8
+    results := results.push (← check "oversized rank & OOB base64 slice cleanly rejected" (
+      badRank.isOk == false && oobB64.isNone))
     let tState : ServeState := { prefixEntries := 0, mtpWidth := 2, tokenizer := some tok }
     let tHealth ← dispatchServe tState (httpReq "GET" "/health" "")
     results := results.push (← check "GET /health reports tokenizer_ready=true when loaded" (

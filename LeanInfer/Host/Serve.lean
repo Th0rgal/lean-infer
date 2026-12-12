@@ -198,27 +198,57 @@ def sseBody (tokens : List Nat) : String :=
     sseChunk [] true ++
     "data: [DONE]\n\n"
 
-def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) : String :=
-  (tokens.map fun t => sseTextChunk (decodeIds tok #[t.toUInt32] true) false).foldl (· ++ ·) "" ++
-    sseTextChunk "" true ++
-    "data: [DONE]\n\n"
+def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) : String := Id.run do
+  let valid := truncateAtStopToken tok tokens
+  let mut pending := ByteArray.empty
+  let mut chunks := ""
+  for t in valid do
+    let tid := t.toUInt32
+    if tid < tok.firstSpecial then
+      if h : tid.toNat < tok.idToBytes.size then
+        pending := pending ++ tok.idToBytes[tid.toNat]
+        let (ready, rem) := splitCompleteUtf8Prefix pending
+        pending := rem
+        if !ready.isEmpty then
+          let piece := String.fromUTF8Lossy ready
+          if !piece.isEmpty then
+            chunks := chunks ++ sseTextChunk piece false
+  if !pending.isEmpty then
+    let tail := String.fromUTF8Lossy pending
+    if !tail.isEmpty then
+      chunks := chunks ++ sseTextChunk tail false
+  return chunks ++ sseTextChunk "" true ++ "data: [DONE]\n\n"
 
-/-- Decode `count` tokens seeded from tokenized `promptIds` when a tokenizer is present. -/
-def decodeTokensSeeded (promptIds : Array UInt32) (width count : Nat) : List Nat :=
+/-- Decode up to `count` tokens seeded from `promptIds`, halting early on Qwen4 stop tokens. -/
+def decodeTokensSeeded (promptIds : Array UInt32) (width count : Nat)
+    (tok? : Option Qwen4Tokenizer := none) : List Nat :=
+  let isStop (t : Nat) : Bool :=
+    match tok? with
+    | some tok => isQwen4StopToken tok t.toUInt32
+    | none => t == qwen4ImEndId.toNat || t == qwen4EndOfTextId.toNat
+  let rec takeUntilStop : List Nat → List Nat
+    | [] => []
+    | x :: xs => if isStop x then [] else x :: takeUntilStop xs
   if count == 0 then []
-  else if promptIds.isEmpty then decodeTokens width count
+  else if promptIds.isEmpty then takeUntilStop (decodeTokens width count)
   else
     let seedHist := promptIds.toList.map (·.toNat)
     let first := loopbackNext seedHist
-    let rec go (fuel : Nat) (gen : List Nat) : List Nat :=
-      match fuel with
-      | 0 => gen
-      | fuel + 1 =>
-        if gen.length >= count then gen
-        else
-          let step := mtpStep (seedHist ++ gen) (min width (count - gen.length))
-          go fuel (gen ++ step)
-    (go count [first]).take count
+    if isStop first then []
+    else
+      let rec go (fuel : Nat) (gen : List Nat) : List Nat :=
+        match fuel with
+        | 0 => gen
+        | fuel + 1 =>
+          if gen.length >= count then gen
+          else
+            let rawStep := mtpStep (seedHist ++ gen) (min width (count - gen.length))
+            let cleanStep := takeUntilStop rawStep
+            if cleanStep.length < rawStep.length then
+              gen ++ cleanStep
+            else
+              go fuel (gen ++ cleanStep)
+      (go count [first]).take count
 
 abbrev ServeState := ServerConfig
 
@@ -229,6 +259,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
   if req.method == "GET" && req.path == "/v1/models" then
     return HttpResponse.json 200 modelsJson
   if req.method == "POST" && req.path == "/v1/chat/completions" then
+    if body.utf8ByteSize > 262144 then
+      return HttpResponse.json 413 (errorJson "request body too large")
     let trimmed := body.trimAscii.toString
     if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
       return HttpResponse.json 400 (errorJson "malformed body")
@@ -242,7 +274,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
     | some tok =>
       let msgs := parseChatMessagesJson body
       let promptIds := encodeChatMessages tok msgs true "high"
-      let tokens := decodeTokensSeeded promptIds state.mtpWidth (requestedTokens body)
+      let tokens := decodeTokensSeeded promptIds state.mtpWidth (requestedTokens body) (some tok)
       if jsonStreamFlag body then
         return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }
       else
