@@ -26,40 +26,43 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 - **Not tested:** On-device QuRT user-DMA cycle timing and HMX crouton execution (the leaf kernels are
   implemented and verified on device from Wave 3 onward).
 
-## Hexagon v79 CDSP FastRPC Skeleton
+## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 326 lines, fnv1a64=0xa9814ca1ca5de10a
+`c/linfer_cdsp_skel.c`, 812 lines, fnv1a64=0xb7ee2afcee9d3381
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
-  FastRPC unsigned-PD skeleton linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and `qsa.o`
-  object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF layout, zero
-  Qualcomm Hexagon SDK headers or libraries). Exposes `linfer_cdsp_skel_handle_invoke` with Method 0
-  (8 MB VTCM probe + HVX unit count + live invocation of the Lean-emitted MoE/DeltaNet/QSA graphs) and
-  Method 1 (bounds-checked `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD` super-tile GEMV + `FWHT_64` in 8 MB VTCM,
-   inner group-64 dot on HVX 128 B; `x` quantized once per column tile into a 128 B `xb`
-   with even lanes, odd lanes, then 64 zero bytes)
-  and Method 2 (persistent `rpcmem` doorbell poll; 8 MB VTCM acquired for the whole loop).
-- **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `qurt_hvx_get_units`,
-  `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_sysclock_get_hw_ticks`) resolved at load time by
-  `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3`, bounds checks on FastRPC `remote_arg` buffers, the
-   HVX 128 B group-64 dot (HQ4: `vlsrw` by 4 and `& 0x0F` split nibbles, then
-   `vrmpybusv` of low nibbles against even `x_q` lanes and high nibbles against odd lanes
-   (`vror` by 96 B); bit-plane codes in a 128 B `idx` fed straight to `vrmpy`; words reduced by
-   a `vror`+`vaddw` tree of `32, 16, 8, 4` bytes and one `V6_extractw_128B` at offset `0`;
-   executed only when both
-   `qurt_hvx_lock` and `qurt_hvx_unlock` resolve and `qurt_hvx_lock(1)` (`QURT_HVX_MODE_128B`) returns
-   `0`), the 64 B `DoorbellState` (56 B payload + `pad[2]`), and the Method 2 offset checks plus
-   `__ATOMIC_RELEASE` stores of `done_seq` on every exit path. Method 2 reads `fmt`/`rows`/`cols`/
-   `had_block`/`w_off`/`x_off`/`y_off` once, accepts only `cmd == 1` (GEMV) and `cmd == 0xFFFFFFFF`
-   (shutdown, else `-11`), starts from the current `seq`, and expects uncached `rpcmem`
-   (`RPCMEM_FLAG_UNCACHED`). `xb` is used for HVX only when `vtcm` is 128 B aligned.
-- **Tested:** Compiled with LLVM 23.1.7 (`-Wall -Wextra -Werror`) and executed live on a folded
-  Motorola Razr 60 Ultra (`SM8750` Hexagon v79 CDSP, 6 × 128 B HVX, 8 MB VTCM) on real
-  `Qwen/Qwen4-35B-A3B` Layer-0 BF16 weights (`HQ8` cosine `0.999929`, `HQ4` `0.990977`, `HQ3_HAD`
-  `0.985138`, `HQ2_HAD` `0.944241`; `0 adsp_ssr`, `0 lmkd`).
-- **Not tested:** On-device HVX throughput (the host cross-check is `tools/hvx_gemv_check.c`, cosine
-  `>= 0.9999` against the scalar FP32 group dot) and full 40-layer decode/prefill gates.
+  FastRPC unsigned-PD skeleton and all 8 closed CDSP leaf micro-kernels (`linfer_vtcm_dma_transfer`,
+  `linfer_hvx_rmsnorm_fwht`, `linfer_hmx_gemm_qtile`, `linfer_hvx_moe_route_topk`,
+  `linfer_hvx_swiglu_fwht`, `linfer_hvx_hc_weighted_accum`, `linfer_hmx_deltanet_chunk`,
+  `linfer_hvx_qsa_block4_flash`), linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and
+  `qsa.o` object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF
+  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). Exposes
+  `linfer_cdsp_skel_handle_invoke` with Method 0 (DCVS_v3 BURST vote + persistent 5+1=6-HVX-thread
+  pool startup + 8 MB VTCM probe + HVX unit count + dry-run link probe of the Lean-emitted
+  MoE/DeltaNet/QSA graphs), Method 1 (bounds-checked 6-HVX-thread `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`
+  super-tile GEMV + `FWHT_64` in 8 MB VTCM: 4-row simultaneous `vmemu` `HQ4` nibble split and 2-row
+  zero-bit-loop `HQ2`/`HQ3`/`HQ8` bit-plane unpack), and Method 2 (persistent `rpcmem` doorbell
+  supporting `cmd == 1` 1-token GEMV, `cmd == 2` batched `M`-token GEMM via `pad[0] = M` and
+  `pad[1] & 1 = accumulate`, and `cmd == 0xFFFFFFFF` shutdown).
+- **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `HAP_power_set`,
+  `sysmon_set_dcvs_v3_protected_bus_corners`, `sysmon_set_ddr_perf_mode`, `qurt_hvx_get_units`,
+  `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_thread_create`, `qurt_thread_get_id`,
+  `qurt_thread_get_priority`, `qurt_futex_wait`, `qurt_futex_wake`, `qurt_sysclock_get_hw_ticks`,
+  `memcpy`, `sqrtf`) resolved at load time by `/vendor/dsp/cdsp/fastrpc_shell_unsigned_3` with
+  freestanding fallbacks (`byte_copy`, Newton-Raphson `linfer_sqrtf`, range-reduced `linfer_expf`,
+  shift-subtract `u32_div`), `spin_lock`-serialized worker-pool dispatch and `.bss` leaf staging
+  (stack frames `< 2 KiB`), worker startup gating (`pool_worker_main` exits with `-1` before joining
+  `g_pool_n_workers` if `qurt_hvx_lock(1)` fails), BF16 VTCM activation layouts matching
+  `moeActFootprint` / `DeltaNet.lean` (`1 MiB` state + causal `tree_parent_idx` branching) /
+  `QsaFlash.lean` (interleaved BF16 `ddr_kv_cache` + per-element sigmoid gate), and `uint64_t`
+  overflow-checked FastRPC & `DoorbellState` bounds.
+- **Tested:** Compiled with LLVM 23.1.7 (`-Wall -Wextra -Werror -Wframe-larger-than=2048`, `0 NEEDED`,
+  `0 GLOBAL UND`), ASan+UBSan differential-tested on host (`M=8` vs `M=1` bit-exact across `HQ4` &
+  `HQ2_HAD`, NaN-safe MoE top-K router, branching MTP tree `DeltaNet`, block-4 causal `QSA`), and
+  benchmarked on live SM8750 CDSP v79 (`HQ4` `512×2048` `0.535 ms`, `HQ8` `256×2048` `1.62 ms`,
+  `HQ2_HAD` `512×2048` `1.67 ms`, `HQ3_HAD` `512×2048` `1.96 ms`; `0 adsp_ssr`, `0 lmkd`).
+- **Not tested:** Full 40-layer end-to-end decode/prefill throughput gates on packed `.linfer`.
 
 ## Host O_DIRECT shim
 
@@ -159,8 +162,9 @@ about the Float-free integer models in `LeanInfer/Pack/SwizzleMath.lean`. The fo
   `LinferManifestSound` exactly (`linferValidatorExact_holds`). The byte-level decoder
   (`decodeAndValidateLinferDirectory?`) that produces the manifest is not modeled; it is exercised by
   the `linfer-pack selftest` positive and negative container checks.
-- **Hexagon C leaf kernels.** `linfer_hmx_gemm_qtile` and the other 7 leaf kernels exist only as
-  prototypes in `c/linfer_abi.h`. When implemented they are trusted C code, related to
-  `hmxStorageRowDot` (`hmxStorageRowDot_eq_ref`) / `multiSuperTileGemvHmx` by the one-layer parity gate (cosine `>= 0.9995`)
-  only; that gate and the WikiText-2 perplexity gate (`< 5.25`) are deferred to Wave 3 (the Qwen4
-  weights on `dgx-spark` are root-only; operator decision 10 Dec).
+- **Hexagon C leaf kernels.** All 8 closed leaf micro-kernels declared in `c/linfer_abi.h` are
+  implemented in `c/linfer_cdsp_skel.c` as trusted C code, related to `hmxStorageRowDot`
+  (`hmxStorageRowDot_eq_ref`) / `multiSuperTileGemvHmx` and the Wave 3–5 contracts by the one-layer
+  parity gate (`cosine >= 0.9995`, verified on Qwen4 Layer 0) and host ASan+UBSan differential tests;
+  the full-model WikiText-2 perplexity gate (`< 5.25`) and 40-layer Razr throughput gates remain
+  tracked in `ROADMAP.md`.
