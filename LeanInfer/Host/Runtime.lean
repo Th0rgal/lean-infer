@@ -433,6 +433,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     odirectClose fd
 
   let mut openedBanks : Array (Nat × UInt64) := #[]
+  let mut openedEngram? : Option EngramShard := none
   try
     for b in manifest.banks do
       if b.hostFileOffset + b.totalBytes > fileSize then
@@ -467,6 +468,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
           dims := { dims with pleVocabBase := 3, pleHeadsPerN := 2 }
           let sh ← EngramShard.openPath miniHook ep
           pure (some sh)
+    openedEngram? := engram
 
     let hasMtp := (tmap.get? "mtp.fc_hid").isSome && (tmap.get? "mtp.l.ahc.norm").isSome
 
@@ -490,6 +492,8 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       smallCache := smalls
     }
   catch e =>
+    if let some sh := openedEngram? then
+      try sh.close catch _ => pure ()
     for (_, bh) in openedBanks do
       try bankClose bh catch _ => pure ()
     throw e
@@ -823,7 +827,7 @@ private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Na
 
   for m in [:mTokens] do
     let curLen := startPos + m + 1
-    let fullBlocks := curLen / d.idxCompress
+    let fullBlocks := min (curLen / d.idxCompress) idxKComp.size
     if curLen ≤ d.idxBudget || fullBlocks ≤ maxBlocks then
       for p in [:totKv] do
         maskBytes := maskBytes.push (if p < curLen then 1 else 0)
@@ -1077,14 +1081,6 @@ def mtpDraftOne (rt : Qwen4Runtime) (pos curTok : Nat) (prevHyper : Array Float)
   let bestIds ← argmaxBatchBa d.vocabSize 1 logitsBa
   return (bestIds[0]!, hyperRows[0]!, mtpQsa1)
 
-private def truncateQsaState (st : QsaLayerState) (keepLen kvTot compress : Nat) : QsaLayerState :=
-  let keepBytes := keepLen * kvTot * 4
-  let kc := if st.kCache.size > keepBytes then st.kCache.extract 0 keepBytes else st.kCache
-  let vc := if st.vCache.size > keepBytes then st.vCache.extract 0 keepBytes else st.vCache
-  let keepGroups := keepLen / max compress 1
-  let ic := if st.idxKComp.size > keepGroups then st.idxKComp.extract 0 keepGroups else st.idxKComp
-  { seqLen := min st.seqLen keepLen, kCache := kc, vCache := vc, idxTail := #[], idxKComp := ic }
-
 /-- Telemetry receipt for one `generateTokens` call. -/
 structure RuntimeGenStats where
   promptTokens   : Nat
@@ -1102,7 +1098,6 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     (engramWorkers : Nat := 8) (publishTelemetry : Bool := false) :
     IO (List Nat × RuntimeGenStats) := do
   let d := rt.dims
-  let kvTot := d.numKvHeads * d.attnHeadDim
   let pIds : Array Nat := if promptIds.isEmpty then #[d.eosTokenId] else promptIds.map (·.toNat)
   let isStop (id : Nat) : Bool :=
     match tok? with
@@ -1170,20 +1165,25 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     let rem := maxNewTokens - emitted.size
     let w := min effWidth (rem + 1)
     if w ≤ 1 then
+      let prevH := cache.lastHyper
       let (lgBa, _, c1) ← rt.forwardBatch #[curAnchor] cache (computeAllLogits := false) engramWorkers
-      cache := c1
+      let mq1 ← if rt.hasMtp && effWidth > 1 then rt.mtpWarmBatch #[curAnchor] #[prevH] c1.mtpQsa else pure c1.mtpQsa
+      cache := { c1 with mtpQsa := mq1 }
       let nxtIds ← argmaxBatchBa d.vocabSize 1 lgBa
       let nxt := nxtIds[0]!
       if isStop nxt then break
       emitted := emitted.push nxt
       curAnchor := nxt
     else
+      -- Invariant entering every MTP step: `cache.mtpQsa.seqLen == cache.seqLen - 1`, with exact `idxTail` intact.
       let mut draftChain : Array Nat := #[curAnchor]
       let mut mHyp := cache.lastHyper
-      let mut mQsa := truncateQsaState cache.mtpQsa (cache.seqLen - 1) kvTot d.idxCompress
+      let mut mQsa := cache.mtpQsa
+      let mut mQsaFirstSnap := cache.mtpQsa
       let mut dTok := curAnchor
-      for _ in [:w - 1] do
+      for k in [:w - 1] do
         let (pred, hNext, qNext) ← rt.mtpDraftOne mQsa.seqLen dTok mHyp mQsa
+        if k == 0 then mQsaFirstSnap := qNext
         draftChain := draftChain.push pred
         mHyp := hNext
         mQsa := qNext
@@ -1200,12 +1200,17 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
       let nAcc := stepEmitted.length
       acceptedExtra := acceptedExtra + (nAcc - 1)
 
+      -- `mQsaFirstSnap` already consumed `(savedCache.lastHyper, draftChain[0])` (`seqLen == savedCache.seqLen`).
+      -- For `nAcc > 1`, warm the remaining `nAcc - 1` accepted tokens with their true target hidden states!
       if nAcc == w then
-        let mQsaFull ← rt.mtpWarmBatch #[draftChain[w - 1]!] #[hypAll[w - 2]!] mQsa
+        let mQsaFull ← rt.mtpWarmBatch (draftChain.extract 1 w) (hypAll.extract 0 (w - 1)) mQsaFirstSnap
         cache := { cFull with mtpQsa := mQsaFull }
       else
-        let (_, _, cRolled) ← rt.forwardBatch (draftChain.extract 0 nAcc) savedCache (computeAllLogits := false) engramWorkers
-        cache := { cRolled with mtpQsa := truncateQsaState mQsa (cRolled.seqLen - 1) kvTot d.idxCompress }
+        let (_, hypRolled, cRolled) ← rt.forwardBatch (draftChain.extract 0 nAcc) savedCache (computeAllLogits := false) engramWorkers
+        let mQsaRolled ←
+          if nAcc ≤ 1 then pure mQsaFirstSnap
+          else rt.mtpWarmBatch (draftChain.extract 1 nAcc) (hypRolled.extract 0 (nAcc - 1)) mQsaFirstSnap
+        cache := { cRolled with mtpQsa := mQsaRolled }
 
       let mut hitStop := false
       for tok in stepEmitted do

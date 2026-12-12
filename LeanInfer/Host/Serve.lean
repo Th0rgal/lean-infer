@@ -382,14 +382,20 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
               discard <| IO.wait prev
             let t ← IO.asTask (prio := .dedicated) do
               try
-                let resp ← dispatchServe state req
+                let resp ← try
+                  dispatchServe state req
+                catch e =>
+                  pure (HttpResponse.json 500 (errorJson (toString e)))
                 discard <| writeAll clientFd resp.toWireBytes false
               finally
                 discard <| closeFd clientFd
             activePost? := some t
           else
             try
-              let resp ← dispatchServe state req
+              let resp ← try
+                dispatchServe state req
+              catch e =>
+                pure (HttpResponse.json 500 (errorJson (toString e)))
               discard <| writeAll clientFd resp.toWireBytes false
             finally
               discard <| closeFd clientFd

@@ -479,10 +479,12 @@ LEAN_EXPORT lean_obj_res linfer_bank_read_f32(uint64_t bank_id, uint64_t in_bank
 }
 
 LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_bank_off, uint32_t fmt_tag, uint32_t rows, uint32_t cols, uint32_t had_block, uint32_t row_idx) {
-    if (!rows || !cols || cols > 65536u || row_idx >= rows) return linfer_err("invalid embed_row args", EINVAL);
+    if (!rows || rows > (1u << 24) || !cols || cols > 65536u || row_idx >= rows)
+        return linfer_err("invalid embed_row args", EINVAL);
     if (fmt_tag == 5u || fmt_tag == 6u) {
-        uint64_t eb = (fmt_tag == 5u) ? 2u : 4u;
-        return linfer_bank_read_f32(bank_id, in_bank_off + (uint64_t)row_idx * cols * eb, cols, fmt_tag);
+        uint64_t eb = (fmt_tag == 5u) ? 2u : 4u, delta = (uint64_t)row_idx * cols * eb;
+        if (delta > UINT64_MAX - in_bank_off) return linfer_err("embed_row offset overflow", EOVERFLOW);
+        return linfer_bank_read_f32(bank_id, in_bank_off + delta, cols, fmt_tag);
     }
     if (fmt_tag > 3u) return linfer_err("unsupported embed fmt_tag", EINVAL);
     uint32_t cdsp_fmt = 3u - fmt_tag;

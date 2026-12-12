@@ -66,7 +66,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim, VA-Bank Loader, & Parallel Host/CDSP Runtime Kernels
 
-`c/linfer_host_shim.c`, 997 lines, fnv1a64=0x8e5ebe1d41ee0be3
+`c/linfer_host_shim.c`, 999 lines, fnv1a64=0x8aa01479773e7a8e
 `LeanInfer/Host/OdirectFfi.lean`, 93 lines, fnv1a64=0x31dcad90d4e6d22c
 
 - **Does:** Twenty Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,

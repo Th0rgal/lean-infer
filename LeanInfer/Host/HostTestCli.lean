@@ -594,6 +594,18 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let (toksW4, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
       results := results.push (← check "blk.40 MTP width=4 matches width=1 greedy target exactly" (
         toksW1.length == 5 && toksW1 == toksW4))
+      -- Regression for sparse indexer + MTP rollback past idxBudget (idxCompress = 4, idxBudget = 4)
+      let rtSparse : Qwen4Runtime := { rtPre with dims := { rtPre.dims with idxBudget := 4, idxCompress := 4 } }
+      let (spW1, _) ← rtSparse.generateTokens #[1, 2, 3, 4, 5, 6] 6 1 none 3 2 false
+      let (spW4, _) ← rtSparse.generateTokens #[1, 2, 3, 4, 5, 6] 6 4 none 3 2 false
+      results := results.push (← check "blk.40 MTP width=4 == width=1 past idxBudget sparse block-4 boundary" (
+        spW1.length == 6 && spW1 == spW4))
+      -- Regression for bankEmbedRow uint32 pad_rows overflow & uint64 offset wrap rejection
+      let b0h := (rtPre.bankIds.find? (fun p => p.1 == 0)).map (·.2) |>.getD 0
+      let ovfRows ← fails (bankEmbedRow b0h 0 2 0xFFFFFFFF 64 0 0)
+      let ovfOff  ← fails (bankEmbedRow b0h 0xFFFFFFFFFFFFFFFC 6 64 64 0 1)
+      results := results.push (← check "bankEmbedRow rejects oversized rows & uint64 offset wrap" (
+        ovfRows && ovfOff))
       let rtPaged ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 true
       let toksPaged ← try
         let (tp, _) ← rtPaged.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
