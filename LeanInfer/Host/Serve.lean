@@ -2,6 +2,7 @@ import LeanInfer.Contracts.MtpTree
 import LeanInfer.Contracts.TuneReceipts
 import LeanInfer.Host.CdspFastrpc
 import LeanInfer.Host.PrefixCache
+import LeanInfer.Host.Tokenizer
 import LeanSys.Http
 import LeanSys.Posix
 
@@ -109,11 +110,12 @@ def natListJson (xs : List Nat) : String :=
 def modelObject (id : String) : String :=
   "{\"id\":\"" ++ jsonEscape id ++ "\",\"object\":\"model\",\"owned_by\":\"lean-infer\"}"
 
-/-- Static server description. `cdspProbe` defaults to `none` so existing callers stay valid. -/
+/-- Static server description. `cdspProbe` and `tokenizer` default to `none` so existing callers stay valid. -/
 structure ServerConfig where
   prefixEntries : Nat
   mtpWidth : Nat := 8
   cdspProbe : Option CdspProbeReceipt := none
+  tokenizer : Option Qwen4Tokenizer := none
   deriving Inhabited
 
 /-- Method 0 receipt that names a live unsigned-PD skel (`LINF`, VTCM mapped, `rcSum = 0`). -/
@@ -136,7 +138,8 @@ def healthJson (cfg : ServerConfig) : String :=
     ",\"prefix_cache_entries\":" ++ toString cfg.prefixEntries ++
     ",\"cdsp_ready\":" ++ (if ready then "true" else "false") ++
     ",\"hvx_units\":" ++ toString hvx ++
-    ",\"vtcm_mb\":" ++ toString vtcm ++ "}"
+    ",\"vtcm_mb\":" ++ toString vtcm ++
+    ",\"tokenizer_ready\":" ++ (if cfg.tokenizer.isSome then "true" else "false") ++ "}"
 
 def modelsJson : String :=
   "{\"object\":\"list\",\"data\":[" ++
@@ -172,22 +175,50 @@ def requestedTokens (body : String) : Nat :=
   let n := jsonMaxTokens body 8
   if n == 0 then 1 else min n 32
 
-def completionJson (tokens : List Nat) : String :=
+def completionTextJson (text : String) : String :=
   "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ serveModelId ++
     "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++
-    jsonEscape (natListJson tokens) ++ "\"},\"finish_reason\":\"stop\"}]}"
+    jsonEscape text ++ "\"},\"finish_reason\":\"stop\"}]}"
 
-def sseChunk (tokens : List Nat) (finish : Bool) : String :=
+def completionJson (tokens : List Nat) : String :=
+  completionTextJson (natListJson tokens)
+
+def sseTextChunk (piece : String) (finish : Bool) : String :=
   let finishField := if finish then ",\"finish_reason\":\"stop\"" else ""
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
     serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++
-    jsonEscape (natListJson tokens) ++ "\"}" ++ finishField ++ "}]}\n\n"
+    jsonEscape piece ++ "\"}" ++ finishField ++ "}]}\n\n"
+
+def sseChunk (tokens : List Nat) (finish : Bool) : String :=
+  sseTextChunk (natListJson tokens) finish
 
 /-- SSE body: one chunk per emitted token, then the stop chunk, then `[DONE]`. -/
 def sseBody (tokens : List Nat) : String :=
   (tokens.map fun t => sseChunk [t] false).foldl (· ++ ·) "" ++
     sseChunk [] true ++
     "data: [DONE]\n\n"
+
+def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) : String :=
+  (tokens.map fun t => sseTextChunk (decodeIds tok #[t.toUInt32] true) false).foldl (· ++ ·) "" ++
+    sseTextChunk "" true ++
+    "data: [DONE]\n\n"
+
+/-- Decode `count` tokens seeded from tokenized `promptIds` when a tokenizer is present. -/
+def decodeTokensSeeded (promptIds : Array UInt32) (width count : Nat) : List Nat :=
+  if count == 0 then []
+  else if promptIds.isEmpty then decodeTokens width count
+  else
+    let seedHist := promptIds.toList.map (·.toNat)
+    let first := loopbackNext seedHist
+    let rec go (fuel : Nat) (gen : List Nat) : List Nat :=
+      match fuel with
+      | 0 => gen
+      | fuel + 1 =>
+        if gen.length >= count then gen
+        else
+          let step := mtpStep (seedHist ++ gen) (min width (count - gen.length))
+          go fuel (gen ++ step)
+    (go count [first]).take count
 
 abbrev ServeState := ServerConfig
 
@@ -201,11 +232,22 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
     let trimmed := body.trimAscii.toString
     if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
       return HttpResponse.json 400 (errorJson "malformed body")
-    let tokens := decodeTokens state.mtpWidth (requestedTokens body)
-    if jsonStreamFlag body then
-      return { status := 200, contentType := "text/event-stream", body := sseBody tokens |>.toUTF8 }
-    else
-      return HttpResponse.json 200 (completionJson tokens)
+    match state.tokenizer with
+    | none =>
+      let tokens := decodeTokens state.mtpWidth (requestedTokens body)
+      if jsonStreamFlag body then
+        return { status := 200, contentType := "text/event-stream", body := sseBody tokens |>.toUTF8 }
+      else
+        return HttpResponse.json 200 (completionJson tokens)
+    | some tok =>
+      let msgs := parseChatMessagesJson body
+      let promptIds := encodeChatMessages tok msgs true "high"
+      let tokens := decodeTokensSeeded promptIds state.mtpWidth (requestedTokens body)
+      if jsonStreamFlag body then
+        return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }
+      else
+        let text := decodeIds tok (tokens.toArray.map (·.toUInt32)) true
+        return HttpResponse.json 200 (completionTextJson text)
   if req.path == "/health" || req.path == "/v1/models" || req.path == "/v1/chat/completions" then
     return HttpResponse.json 405 (errorJson "method not allowed")
   return HttpResponse.json 404 (errorJson "not found")

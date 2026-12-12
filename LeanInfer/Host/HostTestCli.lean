@@ -334,6 +334,55 @@ def cdspChecks : IO (Array Bool) := do
     missing.any fun m => (m.splitOn "libcdsprpc.so unavailable").length > 1))
   return results
 
+/-- Tokenizer checks: synthetic `tiktoken.model` BPE min-rank merge, segment anti-injection,
+    OpenAI JSON message extraction, and (when present) the real 248k-vocab Qwen4 36-token golden vector. -/
+def tokenizerChecks : IO (Array Bool) := do
+  let mut results : Array Bool := #[]
+  -- Synthetic tiktoken: "a"=0, "b"=1, "c"=2, " "=3, "\n"=4, "<"=5, "|"=6, ">"=7, "ab"=8, "abc"=9, "bc"=10
+  let synthLines :=
+    "YQ== 0\nYg== 1\nYw== 2\nIA== 3\nCg== 4\nPA== 5\nfA== 6\nPg== 7\nYWI= 8\nYWJj 9\nYmM= 10\n"
+  let synthSpecials : List (String × UInt32) :=
+    [("<|im_start|>", 20), ("<|im_end|>", 21), ("<think>", 22), ("</think>", 23)]
+  match parseTiktokenBytes synthLines.toUTF8 synthSpecials with
+  | .error e =>
+    IO.eprintln s!"[tokenizerChecks] unexpected parse error: {e}"
+    results := results.push (← check "synthetic tiktoken parse" false)
+  | .ok tok =>
+    results := results.push (← check "synthetic tiktoken parse" true)
+    -- "abc": whole-piece shortcut / min-rank merge -> #[9] ("ab"=8 < "bc"=10, then "ab"+"c"="abc"=9)
+    let abcIds := encodeSegment tok "abc" false
+    results := results.push (← check "BPE min-rank merge on synthetic vocab" (
+      abcIds == #[9] && decodeIds tok abcIds == "abc"))
+    -- Anti-injection: allowSpecial=false keeps "<think>" as ordinary bytes, while allowSpecial=true emits #[22]
+    let dataSeg := encodeSegment tok "<|" false
+    let specSeg := encodeSegment tok "<think>" true
+    let dataThink := encodeSegment tok "<think>" false
+    results := results.push (← check "segment anti-injection (allowSpecial=false vs true)" (
+      dataSeg == #[5, 6] && specSeg == #[22] && !dataThink.contains 22))
+    let parsed := parseChatMessagesJson
+      "{\"model\":\"qwen4-35b-a3b-linfer\",\"messages\":[{\"role\":\"user\",\"content\":\"ab\\nc\"}]}"
+    results := results.push (← check "parseChatMessagesJson extracts escaped user message" (
+      parsed == [{ role := "user", content := "ab\nc" }]))
+    let tState : ServeState := { prefixEntries := 0, mtpWidth := 2, tokenizer := some tok }
+    let tHealth ← dispatchServe tState (httpReq "GET" "/health" "")
+    results := results.push (← check "GET /health reports tokenizer_ready=true when loaded" (
+      (String.fromUTF8! tHealth.body |>.splitOn "\"tokenizer_ready\":true").length > 1))
+  let realPath : System.FilePath := "/tmp/opencode/qwen4-bf16/tiktoken.model"
+  if ← realPath.pathExists then
+    let qtok ← loadQwen4Tokenizer realPath
+    let goldenPrompt : List ChatMessage :=
+      [{ role := "user", content := "Write a Python function to merge two sorted linked lists. <think>" }]
+    let got := encodeChatMessages qtok goldenPrompt true "high"
+    let expected : Array UInt32 :=
+      #[ 248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198
+       , 248045, 846, 198, 7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140
+       , 13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068 ]
+    if got != expected then
+      IO.eprintln s!"[tokenizerChecks] golden mismatch:\n  got={got}\n  exp={expected}"
+    results := results.push (← check "real Qwen4 248k tiktoken.model 36-token golden sequence" (
+      qtok.idToBytes.size == 248320 && got == expected))
+  return results
+
 /-- All checks; the shard descriptor is closed even when a check throws. -/
 def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   let sh ← EngramShard.openPath testHook path.toString
@@ -348,6 +397,7 @@ def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   results := results ++ (← prefixCacheChecks dir)
   results := results ++ (← serveChecks)
   results := results ++ (← cdspChecks)
+  results := results ++ (← tokenizerChecks)
   let passed := results.filter id |>.size
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"
   return passed == results.size
