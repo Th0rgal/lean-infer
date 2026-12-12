@@ -64,14 +64,17 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `HQ2_HAD` `512×2048` `1.67 ms`, `HQ3_HAD` `512×2048` `1.96 ms`; `0 adsp_ssr`, `0 lmkd`).
 - **Not tested:** Full 40-layer end-to-end decode/prefill throughput gates on packed `.linfer`.
 
-## Host O_DIRECT shim
+## Host O_DIRECT shim, VA-Bank Loader, & Parallel Host/CDSP Runtime Kernels
 
-`c/linfer_host_shim.c`, 204 lines, fnv1a64=0x21c4faf02f466dd2
-`LeanInfer/Host/OdirectFfi.lean`, 52 lines, fnv1a64=0xb4320d38e45105ce
+`c/linfer_host_shim.c`, 999 lines, fnv1a64=0x8aa01479773e7a8e
+`LeanInfer/Host/OdirectFfi.lean`, 93 lines, fnv1a64=0x31dcad90d4e6d22c
 
-- **Does:** Ten Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+- **Does:** Twenty Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
-  `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`)
+  `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`,
+  `linfer_bank_open`, `linfer_bank_close`, `linfer_bank_read_f32`, `linfer_bank_embed_row`,
+  `linfer_bank_gemm`, `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`,
+  `linfer_telemetry_set`, `linfer_telemetry_get`)
   bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
   `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
   `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
@@ -79,36 +82,40 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   raw source and are not a parser, so the binding module itself is also line- and FNV-locked here
   (lint fails if it is not listed): any edit to it, including comments, needs a `TRUSTED.md` update.
   Paths containing a NUL byte are rejected; `off_t` is 64-bit.
-  Built with `-Wall -Wextra -Werror` into `liblinfer_host_shim.a`.
-- **Trusted:** Read-only files are opened `O_RDONLY | O_DIRECT | O_CLOEXEC`. Prefix-cache files are
-  opened `O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC` with mode `0600` (`linfer_odirect_open_rw`; empty
-  paths rejected). The open fails where `O_DIRECT` is unavailable, never silently falling back to
-  buffered I/O. `pread` returns a `ByteArray` of exactly `len` bytes or an IO error: it rejects
-  offsets or lengths that are not multiples of 4096, `len = 0`, `len > 1 MiB` and offset overflow,
-  retries `EINTR`, fails on EOF, and reads through a 4096-aligned `posix_memalign` bounce buffer
-  (the `O_DIRECT` user-buffer rule). `pwrite` (`linfer_odirect_pwrite`) writes exactly `data.size`
-  bytes at `offset` or an IO error: it rejects a non-`ByteArray`, offsets or lengths that are not
-  multiples of 4096, `len = 0` and offset overflow (`offset > INT64_MAX - len`), copies into a
-  4096-aligned bounce buffer, retries `EINTR`, and loops until every byte is written (a zero-length
-  `pwrite` is an error). No `FILE*`, so a read is never followed by a write on one stdio stream.
-  The FastRPC exports `dlopen("libcdsprpc.so", RTLD_NOW)` by bare name (not a `/vendor/lib64` path)
-  and resolve `remote_session_control`, `remote_handle64_open`, `remote_handle64_invoke`, and
-  `remote_handle64_close` once into static globals. `linfer_cdsp_open` rejects an empty URI and a
-  URI containing a NUL byte, then calls `remote_session_control(2, &(struct {int d; int e;}){3, 1}, 8)`
-  (unsigned PD, CDSP domain 3) and `remote_handle64_open`. `linfer_cdsp_probe` invokes Method 0
-  (`sc = (0u << 24) | (0u << 16) | (1u << 8)`, `n_in = 0`, `n_out = 1`) into a 32-byte `uint32_t out[8]`
-  and returns those little-endian words (`magic, arch, hvx_units, vtcm_ok, dma_calls, hmx_calls,
-  hvx_calls, rc_sum`). `linfer_cdsp_gemv` requires both inputs to be `ByteArray`s and
-  `0 < rows ≤ 65536` with `rows` a multiple of 64, allocates `rows * 4` bytes (checked in
-  `uint64_t`), and invokes Method 1 (`sc = (1u << 24) | (3u << 16) | (2u << 8)`, `pra[0..2]` in,
-  `pra[3..4]` out). A missing library or a non-zero FastRPC `rc` is `IO.userError`, never a crash.
-- **Tested:** `linfer-host-test` (synthetic 3-page shard: every row read back exactly, parallel and
-  async prefetch, misaligned / zero / oversized / past-EOF / straddling-EOF reads, out-of-range rows
-  and heads, short and missing files all rejected; prefix-cache create/write/read through
-  `O_DIRECT`, plus `odirectPwrite` rejecting offset `4095` and length `100`; `openCdsp ""` rejected
-  and `openCdsp "file:///..."` a clean error where `libcdsprpc.so` is absent).
-- **Not tested:** UFS 4.0 latency and the 0 MB page-cache growth gate on the Razr (Wave 3 device gate).
-  On-device FastRPC open, Method 0, and Method 1 (this host has no `libcdsprpc.so`).
+  Built with `-O3 -pthread -Wall -Wextra -Werror` into `liblinfer_host_shim.a`.
+- **Trusted:** Read-only files and `.linfer` VA banks are opened `O_RDONLY | O_DIRECT | O_CLOEXEC`.
+  Prefix-cache files are opened `O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC` with mode `0600`
+  (`linfer_odirect_open_rw`; empty paths rejected). The open fails where `O_DIRECT` is unavailable,
+  never silently falling back to buffered I/O. `pread` returns a `ByteArray` of exactly `len` bytes or
+  an IO error: it rejects offsets or lengths that are not multiples of 4096, `len = 0`, `len > 1 MiB`
+  and offset overflow, retries `EINTR`, fails on EOF, and reads through a 4096-aligned `posix_memalign`
+  bounce buffer. `pwrite` (`linfer_odirect_pwrite`) writes exactly `data.size` bytes at `offset` or an
+  IO error through a 4096-aligned bounce buffer. No `FILE*` is ever used.
+  The FastRPC exports `dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL)` by bare name under `g_cdsp_mu`
+  and resolve `remote_session_control`, `remote_handle64_open`, `remote_handle64_invoke`,
+  `remote_handle64_close`, and optional `rpcmem_init` / `rpcmem_alloc` / `rpcmem_free` once.
+  `linfer_bank_open` / `linfer_bank_close` manage a 32-slot generation-counted and reference-counted
+  (`active_ops` + condition variable) VA-bank table (`paged = 0` preloads via `O_DIRECT` into `rpcmem`
+  when `cdsp_h64 != 0` and `alen <= 1850 MiB`, or 4096-aligned anonymous RAM; `paged = 1` keeps the
+  `O_DIRECT` descriptor for on-demand 4096-aligned `odirect_read_span` reads). `linfer_bank_read_f32`,
+  `linfer_bank_embed_row`, and `linfer_bank_gemm` validate `uint64_t` slice bounds against `byte_len`,
+  use `memcpy`/byte loads (zero strict-aliasing UB), dispatch zero-copy `rpcmem` super-tile GEMVs
+  (`>= 4M` weights, 65536-row strips) to CDSP Method 1 when `cdsp_h64 != 0`, and otherwise execute
+  `HQ2_HAD`/`HQ3_HAD`/`HQ4`/`HQ8`/`BF16`/`F32` `M`-token batched GEMMs on a persistent `<= 16`-thread
+  POSIX worker pool (`par_run`, startup-barrier synchronized). `linfer_deltanet_step`,
+  `linfer_qsa_attend`, and `linfer_logits_eval` check exact `ByteArray` tags and `uint64_t` byte sizes,
+  never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
+  run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, and argmax / double-precision
+  log-sum-exp NLL across `par_run`. `linfer_telemetry_set` / `linfer_telemetry_get` publish `/health`
+  `(phase, tok_s, tokens_generated)` counters via C11 `__atomic` loads/stores (zero cross-thread
+  `IO.Ref` sharing).
+- **Tested:** `linfer-host-test` (62/62 checks: `O_DIRECT` Engram shard + negative boundary tests,
+  doorbell state machine, `O_DIRECT` prefix cache, `/health` & `/v1/chat/completions` & SSE, Qwen4
+  248k `tiktoken.model` 36-token golden sequence, and end-to-end 2-layer miniature `.linfer` + `HQ_PAGE`
+  runtime test covering `sm8750HexagonV79` `LinferManifestSound`, lossless `blk.40` MTP `width=4 == width=1`
+  greedy equivalence with prompt warmup and rollback, `--paged-moe` parity, `evalPerplexity`, 11-run
+  `runLiveTuneCampaign`, and `linfer-serve` with loaded `Qwen4Runtime`).
+- **Not tested:** Full 40-layer Qwen4 WikiText-2 PPL `< 5.25` and folded-Razr Wave 3–5 throughput gates.
 
 ## Axiom-audit modules
 

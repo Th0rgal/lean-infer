@@ -77,7 +77,7 @@ target linfer_host_shim_o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "linfer_host_shim.o"
   let srcJob ← inputTextFile <| pkg.dir / "c" / "linfer_host_shim.c"
   let leanIncludeDir ← getLeanIncludeDir
-  buildO oFile srcJob #["-I", leanIncludeDir.toString] #["-O2", "-fPIC", "-Wall", "-Wextra", "-Werror"] "cc"
+  buildO oFile srcJob #["-I", leanIncludeDir.toString] #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"] "cc"
 
 extern_lib liblinfer_host_shim pkg := do
   let o ← linfer_host_shim_o.fetch
@@ -87,7 +87,7 @@ extern_lib liblinfer_host_shim pkg := do
 lean_lib «LeanInferHost» where
   roots := #[`LeanInferHost]
   globs := #[.one `LeanInferHost, .submodules `LeanInfer.Host]
-  moreLinkArgs := #["-ldl"]
+  moreLinkArgs := #["-ldl", "-pthread"]
 
 @[default_target]
 lean_exe «linfer» where
@@ -106,13 +106,13 @@ lean_exe «linfer-cpu-test» where
 lean_exe «linfer-host-test» where
   root := `LeanInfer.Host.HostTestCli
   supportInterpreter := false
-  moreLinkArgs := #["-ldl"]
+  moreLinkArgs := #["-ldl", "-pthread"]
 
 /-- OpenAI-compatible HTTP server (`127.0.0.1:8090`). -/
 lean_exe «linfer-serve» where
   root := `LeanInfer.Host.ServeCli
   supportInterpreter := false
-  moreLinkArgs := #["-ldl"]
+  moreLinkArgs := #["-ldl", "-pthread"]
 
 /-- Opt-in Wave 2 offline packer CLI (`linfer-pack selftest | pack | inspect | verify`). -/
 lean_exe «linfer-pack» where
