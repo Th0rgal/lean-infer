@@ -4,18 +4,19 @@ import LeanInfer.Host.Serve
 # `linfer-serve`
 
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
-  [--cdsp | --cdsp-uri URI]`
+  [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH.linfer] [--engram PATH.hqpage]
+  [--paged-moe] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N]]
+  [--tune-out RECEIPTS.json [--tune-tokens N]] [--self-check]`
 
-Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. `--max-requests 0` runs
-continuously as a daemon across idle polls; a positive count stops after serving that many
-connections (or after a 5 s idle accept timeout). `--cdsp` / `--cdsp-uri` probe the unsigned-PD
-skel once at startup and publish the receipt on `/health`; a missing `libcdsprpc.so` logs a
-warning and continues with `cdspProbe := none`. `--self-check` dispatches `/health` in process
-(no CDSP probe) and exits.
+Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. When `--model` is supplied, opens
+the `.linfer` v2 container via `O_DIRECT` (`0 MB` page cache), keeps any live `--cdsp` FastRPC
+handle open for zero-copy `rpcmem` CDSP dispatch, and runs real 40-layer + Engram + `blk.40` MTP
+inference (or `--ppl-eval` / `--tune-out` one-shot evaluation campaigns).
 -/
 
 namespace LeanInfer.Host.ServeCli
 
+open LeanInfer.Contracts
 open LeanInfer.Host
 
 /-- Value after `flag`, or `none` when the flag is absent. `some none` when the flag is present
@@ -32,6 +33,13 @@ def argValue? (args : List String) (flag : String) : Option (Option String) :=
     else
       argValue? rest flag
 
+/-- Optional `--flag PATH` parser returning `.ok (Option String)` or `.error msg`. -/
+def optStringArg (args : List String) (flag : String) : Except String (Option String) :=
+  match argValue? args flag with
+  | none => .ok none
+  | some none => .error s!"[linfer-serve] {flag} needs a value"
+  | some (some v) => .ok (some v)
+
 /-- Natural after `flag`. Absent uses `default`. A missing or non-numeric value is an error. -/
 def argNat? (args : List String) (flag : String) (default : Nat) : Except String Nat :=
   match argValue? args flag with
@@ -47,30 +55,33 @@ def defaultCdspUri : String :=
   "file:///liblinfer_cdsp_skel.so?linfer_cdsp_skel_handle_invoke&_modver=1.0&_dom=cdsp"
 
 def usage : String :=
-  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--self-check]"
+  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
+  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] " ++
+  "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N]] " ++
+  "[--tune-out RECEIPTS.json [--tune-tokens N]] [--self-check]"
 
-/-- Open, probe, and close. The handle is closed if the probe throws. A missing library or a
-    failed probe logs a warning and returns `none`. -/
-def probeCdspOnce (uri : String) : IO (Option CdspProbeReceipt) := do
+/-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
+    can dispatch GEMMs on that live session; otherwise closes the handle after probing. -/
+def openAndProbeCdsp (uri : String) (keepOpen : Bool) : IO (Option CdspHandle × Option CdspProbeReceipt) := do
   let opened ← try
     pure (some (← openCdsp uri))
   catch e =>
-    IO.eprintln s!"[linfer-serve] WARNING: CDSP probe failed ({e}); continuing without cdsp_ready"
+    IO.eprintln s!"[linfer-serve] WARNING: CDSP open failed ({e}); continuing without cdsp_ready"
     pure none
   match opened with
-  | none => return none
+  | none => return (none, none)
   | some h =>
     try
       let r ← probeCdsp h
-      return some r
+      if keepOpen && cdspReady r then
+        return (some h, some r)
+      else
+        try closeCdsp h catch _ => pure ()
+        return (none, some r)
     catch e =>
       IO.eprintln s!"[linfer-serve] WARNING: CDSP probe failed ({e}); continuing without cdsp_ready"
-      return none
-    finally
-      try
-        closeCdsp h
-      catch _ =>
-        pure ()
+      try closeCdsp h catch _ => pure ()
+      return (none, none)
 
 /-- In-process check: `/health` is 200 and names the model. -/
 def selfCheck : IO UInt32 := do
@@ -92,68 +103,116 @@ def main (args : List String) : IO UInt32 := do
     return 0
   if args.contains "--self-check" then
     return (← selfCheck)
-  let cdspUri ← match argValue? args "--cdsp-uri" with
-    | some (some u) => pure (some u)
-    | some none =>
-      IO.eprintln "[linfer-serve] --cdsp-uri needs a value"
-      return 1
-    | none =>
-      pure (if args.contains "--cdsp" then some defaultCdspUri else none)
-  let probe ← match cdspUri with
-    | some uri => probeCdspOnce uri
-    | none => pure none
-  let tok? ← match argValue? args "--tokenizer" with
-    | some (some p) =>
-      try
-        pure (some (← loadQwen4Tokenizer p))
-      catch e =>
-        IO.eprintln s!"[linfer-serve] failed to load tokenizer '{p}': {e}"
-        return 1
-    | some none =>
-      IO.eprintln "[linfer-serve] --tokenizer needs a path"
-      return 1
-    | none => pure none
-  let host ← match argValue? args "--host" with
-    | some (some h) => pure h
-    | some none =>
-      IO.eprintln "[linfer-serve] --host needs a value"
-      return 1
-    | none => pure "127.0.0.1"
+  let cdspUri ← match optStringArg args "--cdsp-uri" with
+    | .ok (some u) => pure (some u)
+    | .ok none => pure (if args.contains "--cdsp" then some defaultCdspUri else none)
+    | .error msg => IO.eprintln msg; return 1
+  let tokPath? ← match optStringArg args "--tokenizer" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let modelPath? ← match optStringArg args "--model" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let engramPath? ← match optStringArg args "--engram" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let pplPath? ← match optStringArg args "--ppl-eval" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let tuneOut? ← match optStringArg args "--tune-out" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let pagedMoe := args.contains "--paged-moe"
+  let host ← match optStringArg args "--host" with
+    | .ok (some h) => pure h
+    | .ok none => pure "127.0.0.1"
+    | .error msg => IO.eprintln msg; return 1
   let port ← match argNat? args "--port" 8090 with
-    | .ok n => pure n
-    | .error msg =>
-      IO.eprintln msg
-      return 1
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let width ← match argNat? args "--mtp-width" 8 with
-    | .ok n => pure n
-    | .error msg =>
-      IO.eprintln msg
-      return 1
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let entries ← match argNat? args "--prefix-entries" 0 with
-    | .ok n => pure n
-    | .error msg =>
-      IO.eprintln msg
-      return 1
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let maxReq ← match argNat? args "--max-requests" 0 with
-    | .ok n => pure n
-    | .error msg =>
-      IO.eprintln msg
-      return 1
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
+  let pplMaxTok ← match argNat? args "--ppl-max-tokens" 0 with
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
+  let pplWin ← match argNat? args "--ppl-window" 512 with
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
+  let tuneTok ← match argNat? args "--tune-tokens" 16 with
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
+
   if port > 65535 then
-    IO.eprintln "[linfer-serve] port out of range"
-    return 1
+    IO.eprintln "[linfer-serve] port out of range"; return 1
   if width < 1 || width > 8 then
-    IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"
-    return 1
-  IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width}"
+    IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"; return 1
+  if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
+    IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
+
+  let tok? ← match tokPath? with
+    | some p =>
+      try pure (some (← loadQwen4Tokenizer p))
+      catch e => IO.eprintln s!"[linfer-serve] failed to load tokenizer '{p}': {e}"; return 1
+    | none => pure none
+
+  let (cdspHandle?, probe?) ← match cdspUri with
+    | some uri => openAndProbeCdsp uri modelPath?.isSome
+    | none => pure (none, none)
+
   try
-    let bound ← serveBound host port.toUInt16
-      { prefixEntries := entries, mtpWidth := width, cdspProbe := probe, tokenizer := tok? } maxReq
-    IO.println s!"[linfer-serve] served on {bound}"
-    return 0
+    let rt? ← match modelPath? with
+      | none => pure none
+      | some mp =>
+        let h64 := match cdspHandle? with | some h => h.h64 | none => 0
+        IO.println s!"[linfer-serve] loading model={mp} engram={engramPath?.getD "none"} paged_moe={pagedMoe} cdsp_h64={h64}"
+        let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe
+        IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
+        pure (some rt)
+
+    try
+      if let some pplPath := pplPath? then
+        let some rt := rt? | return 1
+        let some tok := tok? | do
+          IO.eprintln "[linfer-serve] --ppl-eval requires --tokenizer"
+          return 1
+        let rawText ← IO.FS.readFile pplPath
+        let allIds := (encodeSegment tok rawText false).map (·.toNat)
+        let evalIds := if pplMaxTok > 1 && allIds.size > pplMaxTok then allIds.extract 0 pplMaxTok else allIds
+        let t0 ← IO.monoMsNow
+        let ppl ← rt.evalPerplexity evalIds 64 pplWin
+        let t1 ← IO.monoMsNow
+        IO.println s!"[linfer-serve] PPL={ppl} tokens={evalIds.size} window={pplWin} elapsed_ms={t1 - t0}"
+        return 0
+
+      if let some outJsonPath := tuneOut? then
+        let some rt := rt? | return 1
+        let promptIds : Array UInt32 := match tok? with
+          | some tok => encodeChatMessages tok [{ role := "user", content := "Explain formal verification in Lean 4." }] false "high"
+          | none => #[1, 2, 3, 4]
+        let campaign ← rt.runLiveTuneCampaign promptIds tuneTok
+        IO.FS.writeFile outJsonPath (campaign.toJson ++ "\n")
+        match selectBestReceipt campaign with
+        | some best =>
+          IO.println s!"[linfer-serve] tune-out wrote {outJsonPath} valid={campaign.validBool} best_run={best.runId} mtp={best.mtpWidth} chunk={best.chunkTokens} tps={best.effectiveTokPerSec}"
+          return 0
+        | none =>
+          IO.eprintln s!"[linfer-serve] tune-out wrote {outJsonPath} but no run passed safety gate"
+          return 1
+
+      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome}"
+      let bound ← serveBound host port.toUInt16
+        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt? } maxReq
+      IO.println s!"[linfer-serve] served on {bound}"
+      return 0
+    finally
+      if let some rt := rt? then
+        rt.close
   catch e =>
     IO.eprintln s!"[linfer-serve] ERROR: {e}"
     return 1
+  finally
+    if let some h := cdspHandle? then
+      try closeCdsp h catch _ => pure ()
 
 end LeanInfer.Host.ServeCli
 

@@ -2,7 +2,9 @@ import LeanInfer.Host.EngramIo
 import LeanInfer.Host.CdspFastrpc
 import LeanInfer.Host.CdspDoorbell
 import LeanInfer.Host.PrefixCache
+import LeanInfer.Host.Runtime
 import LeanInfer.Host.Serve
+import LeanInfer.Pack.LinferFormat
 import LeanInfer.Contracts.TuneReceipts
 
 /-!
@@ -18,6 +20,9 @@ namespace LeanInfer.Host.Test
 
 open LeanInfer.IR
 open LeanInfer.Contracts
+open LeanInfer.Pack
+open LeanInfer.Targets
+open LeanInfer.Planner
 
 /-- Small synthetic geometry with the real page layout: 3 pages, the last one partly filled. -/
 def testHook : EngramHookSpec := {
@@ -395,6 +400,229 @@ def tokenizerChecks : IO (Array Bool) := do
       qtok.idToBytes.size == 248320 && got == expected))
   return results
 
+/-- Build one deterministic synthetic `.linfer` tensor payload (`HQ4`/`HQ2_HAD` super-tiles or `F32`). -/
+private def synthTensorPayload (seed : Nat) (fmt : QuantFormat) (rows cols : Nat) : ByteArray := Id.run do
+  let nBytes := fmt.tiledBytes rows cols
+  if fmt == .f32 then
+    let mut vals : Array Float := Array.mkEmpty (rows * cols)
+    for i in [:rows * cols] do
+      let s := Float.ofNat ((seed * 17 + i * 13) % 19) - 9.0
+      vals := vals.push (s * 0.02)
+    let raw := floatsToByteArray vals
+    return raw ++ ByteArray.mk (Array.replicate (nBytes - raw.size) 0)
+  else
+    let bits := match fmt with | .hq8Tile => 8 | .hq4Tile => 4 | .hq3Had => 3 | _ => 2
+    let pb := 64 * 8 * bits
+    let tst := pb + 128
+    let nTiles := nBytes / tst
+    let mut out := ByteArray.mk (Array.replicate nBytes 0)
+    -- FP16 `0x2E00` = `0.09375` scale per row so every projection stays well-conditioned
+    for t in [:nTiles] do
+      let base := t * tst
+      for b in [:pb] do
+        out := out.set! (base + b) (((seed * 29 + t * 11 + b * 7) % 251).toUInt8)
+      for r in [:64] do
+        out := out.set! (base + pb + 2 * r) 0x00
+        out := out.set! (base + pb + 2 * r + 1) 0x2E
+    return out
+
+/-- Build a 2-page (`120`-row) CRC32-signed `LIPG` `HQ_PAGE` Engram shard. -/
+private def synthHqPageShard : ByteArray := Id.run do
+  let mut all := ByteArray.emptyWithCapacity (2 * 4096)
+  for p in [:2] do
+    let mut pg := ByteArray.mk (Array.replicate 4096 0)
+    for b in [:3840] do
+      pg := pg.set! b (((p * 37 + b * 5 + 3) % 256).toUInt8)
+    for s in [:120] do
+      pg := pg.set! (3840 + 2 * s) 0x00
+      pg := pg.set! (3840 + 2 * s + 1) 0x2E
+    pg := LeanInfer.Pack.writeU32LE pg 4080 0x4750494C -- "LIPG"
+    pg := LeanInfer.Pack.writeU32LE pg 4084 p.toUInt32
+    pg := LeanInfer.Pack.writeU16LE pg 4088 60
+    pg := LeanInfer.Pack.writeU16LE pg 4090 128
+    let crc := LeanInfer.Pack.crc32Slice pg 0 4092
+    pg := LeanInfer.Pack.writeU32LE pg 4092 crc
+    all := all ++ pg
+  return all
+
+/-- Synthesize a 2-layer miniature Qwen4 `.linfer` v2 container (Layer 0 DeltaNet, Layer 1 QSA + PLE,
+    plus `blk.40` `mtp.*`, Bank 0 `pinnedRpcmem` + Bank 1 `pagedOdirectRing`) and run end-to-end checks. -/
+def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
+  let mut results : Array Bool := #[]
+  -- Geometry: V=64, H=64, hc=2 (hcW=128), hcLow=64, exp=2 (topK=2, ei=64), sh=64
+  -- Layer 0 DeltaNet: nk=1, nv=2, hd=64 (qkv=256, z=128, a=2, b=2, conv=[256,4], out=[64,128])
+  -- Layer 1 QSA+PLE: nq=2, nkv=1, ahd=64 (q=256, k=64, v=64, o=[64,128], iqk=[128,64])
+  let specs : List (String × Nat × QuantFormat × Nat × Nat × Nat × Nat) := [
+    ("tok_embd",       0, .hq4Tile, 0,  64,  64, 0),
+    ("hc_mix.norm",    1, .f32,     0,   1, 128, 0),
+    ("hc_mix.down",    1, .hq4Tile, 0,  64, 128, 0),
+    ("hc_mix.up",      1, .hq4Tile, 0, 128,  64, 0),
+    ("lm_head",        1, .hq4Tile, 0,  64,  64, 0),
+    -- Layer 0 (Gated DeltaNet + MoE)
+    ("b.0.ahc.norm",   0, .f32,     0,   1, 128, 0),
+    ("b.0.ahc.down",   0, .hq4Tile, 0,  64, 128, 0),
+    ("b.0.ahc.up",     0, .hq4Tile, 0, 128,  64, 0),
+    ("b.0.ahc.inj",    0, .hq4Tile, 0,   2, 128, 0),
+    ("b.0.dn.qkv",     0, .hq4Tile, 0, 256,  64, 0),
+    ("b.0.dn.z",       0, .hq4Tile, 0, 128,  64, 0),
+    ("b.0.dn.a",       0, .hq4Tile, 0,   2,  64, 0),
+    ("b.0.dn.b",       0, .hq4Tile, 0,   2,  64, 0),
+    ("b.0.dn.conv",    0, .f32,     0, 256,   4, 0),
+    ("b.0.dn.alog",    0, .f32,     0,   1,   2, 0),
+    ("b.0.dn.dtb",     0, .f32,     0,   1,   2, 0),
+    ("b.0.dn.norm",    0, .f32,     0,   1,  64, 0),
+    ("b.0.dn.out",     0, .hq4Tile, 0,  64, 128, 0),
+    ("b.0.mhc.norm",   0, .f32,     0,   1, 128, 0),
+    ("b.0.mhc.down",   0, .hq4Tile, 0,  64, 128, 0),
+    ("b.0.mhc.up",     0, .hq4Tile, 0, 128,  64, 0),
+    ("b.0.mhc.inj",    0, .hq4Tile, 0,   2, 128, 0),
+    ("b.0.moe.sh_g",   0, .hq4Tile, 0,  64,  64, 0),
+    ("b.0.moe.sh_u",   0, .hq4Tile, 0,  64,  64, 0),
+    ("b.0.moe.sh_d",   0, .hq4Tile, 0,  64,  64, 0),
+    ("b.0.moe.sh_w",   0, .hq4Tile, 0,   1,  64, 0),
+    ("b.0.moe.gate",   0, .hq4Tile, 0,   2,  64, 0),
+    ("b.0.moe.exp_gu", 0, .hq2Had, 64, 256,  64, 1),
+    ("b.0.moe.exp_dn", 0, .hq2Had, 64, 128,  64, 1),
+    -- Layer 1 (PLE + QSA + MoE)
+    ("b.1.ple.k_proj", 1, .hq4Tile, 0, 128,  64, 0),
+    ("b.1.ple.v_proj", 1, .hq4Tile, 0,  64,  64, 0),
+    ("b.1.ple.n_key",  1, .f32,     0,   1, 128, 0),
+    ("b.1.ple.n_qry",  1, .f32,     0,   1, 128, 0),
+    ("b.1.ple.n_cnv",  1, .f32,     0,   1, 128, 0),
+    ("b.1.ple.conv",   1, .f32,     0, 128,   4, 0),
+    ("b.1.ahc.norm",   1, .f32,     0,   1, 128, 0),
+    ("b.1.ahc.down",   1, .hq4Tile, 0,  64, 128, 0),
+    ("b.1.ahc.up",     1, .hq4Tile, 0, 128,  64, 0),
+    ("b.1.ahc.inj",    1, .hq4Tile, 0,   2, 128, 0),
+    ("b.1.sa.q",       1, .hq4Tile, 0, 256,  64, 0),
+    ("b.1.sa.k",       1, .hq4Tile, 0,  64,  64, 0),
+    ("b.1.sa.v",       1, .hq4Tile, 0,  64,  64, 0),
+    ("b.1.sa.iqk",     1, .hq4Tile, 0, 128,  64, 0),
+    ("b.1.sa.qn",      1, .f32,     0,   1,  64, 0),
+    ("b.1.sa.kn",      1, .f32,     0,   1,  64, 0),
+    ("b.1.sa.iqn",     1, .f32,     0,   1,  64, 0),
+    ("b.1.sa.ikn",     1, .f32,     0,   1,  64, 0),
+    ("b.1.sa.o",       1, .hq4Tile, 0,  64, 128, 0),
+    ("b.1.mhc.norm",   1, .f32,     0,   1, 128, 0),
+    ("b.1.mhc.down",   1, .hq4Tile, 0,  64, 128, 0),
+    ("b.1.mhc.up",     1, .hq4Tile, 0, 128,  64, 0),
+    ("b.1.mhc.inj",    1, .hq4Tile, 0,   2, 128, 0),
+    ("b.1.moe.sh_g",   1, .hq4Tile, 0,  64,  64, 0),
+    ("b.1.moe.sh_u",   1, .hq4Tile, 0,  64,  64, 0),
+    ("b.1.moe.sh_d",   1, .hq4Tile, 0,  64,  64, 0),
+    ("b.1.moe.sh_w",   1, .hq4Tile, 0,   1,  64, 0),
+    ("b.1.moe.gate",   1, .hq4Tile, 0,   2,  64, 0),
+    ("b.1.moe.exp_gu", 1, .hq2Had, 64, 256,  64, 1),
+    ("b.1.moe.exp_dn", 1, .hq2Had, 64, 128,  64, 1),
+    -- blk.40 MTP head
+    ("mtp.n_emb",      2, .f32,     0,   1,  64, 0),
+    ("mtp.n_hid",      2, .f32,     0,   1, 128, 0),
+    ("mtp.fc_emb",     2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.fc_hid",     2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.l.ahc.norm", 2, .f32,     0,   1, 128, 0),
+    ("mtp.l.ahc.down", 2, .hq4Tile, 0,  64, 128, 0),
+    ("mtp.l.ahc.up",   2, .hq4Tile, 0, 128,  64, 0),
+    ("mtp.l.ahc.inj",  2, .hq4Tile, 0,   2, 128, 0),
+    ("mtp.l.sa.q",     2, .hq4Tile, 0, 256,  64, 0),
+    ("mtp.l.sa.k",     2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.l.sa.v",     2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.l.sa.iqk",   2, .hq4Tile, 0, 128,  64, 0),
+    ("mtp.l.sa.qn",    2, .f32,     0,   1,  64, 0),
+    ("mtp.l.sa.kn",    2, .f32,     0,   1,  64, 0),
+    ("mtp.l.sa.iqn",   2, .f32,     0,   1,  64, 0),
+    ("mtp.l.sa.ikn",   2, .f32,     0,   1,  64, 0),
+    ("mtp.l.sa.o",     2, .hq4Tile, 0,  64, 128, 0),
+    ("mtp.l.mhc.norm", 2, .f32,     0,   1, 128, 0),
+    ("mtp.l.mhc.down", 2, .hq4Tile, 0,  64, 128, 0),
+    ("mtp.l.mhc.up",   2, .hq4Tile, 0, 128,  64, 0),
+    ("mtp.l.mhc.inj",  2, .hq4Tile, 0,   2, 128, 0),
+    ("mtp.l.moe.sh_g", 2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.l.moe.sh_u", 2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.l.moe.sh_d", 2, .hq4Tile, 0,  64,  64, 0),
+    ("mtp.l.moe.sh_w", 2, .hq4Tile, 0,   1,  64, 0),
+    ("mtp.l.moe.gate", 2, .hq4Tile, 0,   2,  64, 0),
+    ("mtp.l.moe.exp_gu", 2, .hq2Had, 64, 256, 64, 1),
+    ("mtp.l.moe.exp_dn", 2, .hq2Had, 64, 128, 64, 1),
+    ("mtp.mix.norm",   2, .f32,     0,   1, 128, 0),
+    ("mtp.mix.down",   2, .hq4Tile, 0,  64, 128, 0),
+    ("mtp.mix.up",     2, .hq4Tile, 0, 128,  64, 0)
+  ]
+  let mut b0Buf := ByteArray.empty
+  let mut b1Buf := ByteArray.empty
+  let mut entries : List LinferTensorEntry := []
+  let mut idx := 0
+  for (nm, lyr, fmt, hb, r, c, bid) in specs do
+    let pay := synthTensorPayload (idx + 1) fmt r c
+    let crc := crc32Slice pay 0 pay.size
+    let curOff := if bid == 0 then b0Buf.size else b1Buf.size
+    let pad128 := (128 - (pay.size % 128)) % 128
+    let padded := pay ++ ByteArray.mk (Array.replicate pad128 0)
+    if bid == 0 then b0Buf := b0Buf ++ padded else b1Buf := b1Buf ++ padded
+    entries := entries ++ [{
+      name := nm, layerIdx := lyr, fmt := fmt, hadBlock := hb,
+      rows := r, cols := c, bankId := bid, inBankOffset := curOff,
+      byteLen := pay.size, payloadCrc32 := crc }]
+    idx := idx + 1
+  let pad4k (ba : ByteArray) : ByteArray :=
+    let rem := (4096 - (ba.size % 4096)) % 4096
+    ba ++ ByteArray.mk (Array.replicate rem 0)
+  b0Buf := pad4k b0Buf
+  b1Buf := pad4k b1Buf
+  let dirRawLen := 64 + 2 * 32 + entries.length * 128
+  let dataOff := ((dirRawLen + 4095) / 4096) * 4096
+  let banks : List VaBank := [
+    { bankId := 0, firstLayer := 0, lastLayer := 2, hostFileOffset := dataOff,
+      totalBytes := b0Buf.size, residency := .pinnedRpcmem },
+    { bankId := 1, firstLayer := 0, lastLayer := 2, hostFileOffset := dataOff + b0Buf.size,
+      totalBytes := b1Buf.size, residency := .pagedOdirectRing }
+  ]
+  let manifest : LinferManifest := { flags := 0, dataOffset := dataOff, banks := banks, tensors := entries }
+  let dirBytes := (encodeLinferDirectory? manifest).getD ByteArray.empty
+  let fullImage := dirBytes ++ b0Buf ++ b1Buf
+  results := results.push (← check "synthetic 2-layer .linfer passes sm8750HexagonV79 sound & CRC32 check" (
+    (decodeAndValidateLinferDirectory? TargetProfile.sm8750HexagonV79 dirBytes).isSome &&
+    verifyLinferPayloadsBool manifest fullImage))
+
+  let linferPath := dir / "mini_qwen4.linfer"
+  let hqPagePath := dir / "mini_engram.hqpage"
+  try
+    IO.FS.writeBinFile linferPath fullImage
+    IO.FS.writeBinFile hqPagePath synthHqPageShard
+    let rtPre ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false
+    try
+      let (toksW1, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+      let (toksW4, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
+      results := results.push (← check "blk.40 MTP width=4 matches width=1 greedy target exactly" (
+        toksW1.length == 5 && toksW1 == toksW4))
+      let rtPaged ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 true
+      let toksPaged ← try
+        let (tp, _) ← rtPaged.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+        pure tp
+      finally
+        rtPaged.close
+      results := results.push (← check "pagedOdirectRing (--paged-moe) matches preloaded RAM bank" (
+        toksPaged == toksW1))
+      let ppl ← rtPre.evalPerplexity #[1, 2, 3, 4, 5, 6, 7, 8] 4 8
+      results := results.push (← check s!"evalPerplexity finite positive ({ppl})" (
+        ppl > 1.0 && ppl < 10000.0))
+      let camp ← rtPre.runLiveTuneCampaign #[1, 2, 3] 2
+      results := results.push (← check "runLiveTuneCampaign produces valid 11-run receipts" (
+        camp.validBool && (selectBestReceipt camp).isSome))
+      let rtState : ServeState := { prefixEntries := 0, mtpWidth := 3, runtime := some rtPre }
+      let hResp ← dispatchServe rtState (httpReq "GET" "/health" "")
+      let hStr := String.fromUTF8! hResp.body
+      let cResp ← dispatchServe rtState (httpReq "POST" "/v1/chat/completions" "{\"max_tokens\":3}")
+      let cStr := String.fromUTF8! cResp.body
+      results := results.push (← check "linfer-serve with loaded Qwen4Runtime (/health + /v1/chat/completions)" (
+        hResp.status == 200 && (hStr.splitOn "\"model_ready\":true").length > 1 &&
+        cResp.status == 200 && (cStr.splitOn "\"linfer_telemetry\"").length > 1))
+    finally
+      rtPre.close
+  finally
+    for f in [linferPath, hqPagePath] do
+      try IO.FS.removeFile f catch _ => pure ()
+  return results
+
 /-- All checks; the shard descriptor is closed even when a check throws. -/
 def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   let sh ← EngramShard.openPath testHook path.toString
@@ -410,6 +638,7 @@ def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   results := results ++ (← serveChecks)
   results := results ++ (← cdspChecks)
   results := results ++ (← tokenizerChecks)
+  results := results ++ (← runtimeChecks dir)
   let passed := results.filter id |>.size
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"
   return passed == results.size

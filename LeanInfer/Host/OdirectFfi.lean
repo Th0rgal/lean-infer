@@ -1,5 +1,5 @@
 /-!
-# O_DIRECT FFI bindings
+# O_DIRECT & Host Bank / CDSP FFI bindings
 
 The only `@[extern]` declarations in `lean-infer`. Each symbol is defined by `c/linfer_host_shim.c`
 (trusted, locked in `TRUSTED.md`); `linfer lint` checks that the two symbol sets are equal.
@@ -48,5 +48,46 @@ opaque cdspGemv (h64 : UInt64) (fmt rows cols hadBlock : UInt32) (w x : @& ByteA
 /-- Close a FastRPC handle. -/
 @[extern "linfer_cdsp_close"]
 opaque cdspClose (h64 : UInt64) : IO Unit
+
+/-- Open a `.linfer` VA bank via `O_DIRECT` (`0 MB` page cache): preloaded into `rpcmem` / aligned
+    anonymous RAM when `paged = 0`, or kept as an on-demand `O_DIRECT` descriptor when `paged = 1`. -/
+@[extern "linfer_bank_open"]
+opaque bankOpen (path : @& String) (fileOff byteLen cdspH64 : UInt64) (paged : UInt32) : IO UInt64
+
+/-- Release a loaded/paged VA bank handle after draining any in-flight operations. -/
+@[extern "linfer_bank_close"]
+opaque bankClose (bankId : UInt64) : IO Unit
+
+/-- Read `count` elements from `inBankOff` (`dtypeTag`: `5` = BF16→F32, `6` = F32, `0` = raw bytes). -/
+@[extern "linfer_bank_read_f32"]
+opaque bankReadF32 (bankId inBankOff : UInt64) (count dtypeTag : UInt32) : IO ByteArray
+
+/-- Dequantize one embedding row `rowIdx` (`cols` IEEE F32 floats) from a packed or BF16/F32 tensor. -/
+@[extern "linfer_bank_embed_row"]
+opaque bankEmbedRow (bankId inBankOff : UInt64) (fmtTag rows cols hadBlock rowIdx : UInt32) : IO ByteArray
+
+/-- Evaluate `Y[mTokens, rows] = X[mTokens, cols] @ W[rows, cols]^T` on CDSP (`cdspH64 != 0`) or host threads. -/
+@[extern "linfer_bank_gemm"]
+opaque bankGemm (cdspH64 srcBankId inBankOff : UInt64) (fmtTag mTokens rows cols hadBlock : UInt32) (xF32 : @& ByteArray) : IO ByteArray
+
+/-- Batched Gated DeltaNet recurrence + `RMSNormGated(sigmoid(z))`; returns `coreOutF32 ++ nextRecStateF32`. -/
+@[extern "linfer_deltanet_step"]
+opaque deltanetStep (mTokens numKHeads numVHeads headDim : UInt32) (eps : Float) (convOutF32 aF32 bF32 zF32 aLogF32 dtBiasF32 normWF32 recInF32 : @& ByteArray) : IO ByteArray
+
+/-- Batched QSA per-head `(1+w)` `q_norm` + half-split RoPE + masked online softmax + `sigmoid(gate)`. -/
+@[extern "linfer_qsa_attend"]
+opaque qsaAttend (mTokens numQHeads numKvHeads headDim ropeDim totalKv : UInt32) (eps : Float) (qgF32 qNormF32 cosSinF32 kCacheF32 vCacheF32 maskU8 : @& ByteArray) : IO ByteArray
+
+/-- `mode = 0`: returns `mTokens` `UInt32` argmax IDs; `mode = 1`: returns 8-byte `Float` sum of NLL over `targetsU32`. -/
+@[extern "linfer_logits_eval"]
+opaque logitsEval (mTokens vocabSize mode : UInt32) (logitsF32 targetsU32 : @& ByteArray) : IO ByteArray
+
+/-- Atomically publish `(phase, tokPerSecTenths, tokensGenerated)` (`phase`: `0`=idle, `1`=prefilling, `2`=decoding). -/
+@[extern "linfer_telemetry_set"]
+opaque telemetrySet (phase tokPerSecTenths tokensGenerated : UInt32) : IO Unit
+
+/-- Atomically read the 12-byte little-endian `(phase, tokPerSecTenths, tokensGenerated)` snapshot. -/
+@[extern "linfer_telemetry_get"]
+opaque telemetryGet (tag : UInt32) : IO ByteArray
 
 end LeanInfer.Host
