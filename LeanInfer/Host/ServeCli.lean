@@ -47,7 +47,7 @@ def defaultCdspUri : String :=
   "file:///liblinfer_cdsp_skel.so?linfer_cdsp_skel_handle_invoke&_modver=1.0&_dom=cdsp"
 
 def usage : String :=
-  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] [--cdsp | --cdsp-uri URI] [--self-check]"
+  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--self-check]"
 
 /-- Open, probe, and close. The handle is closed if the probe throws. A missing library or a
     failed probe logs a warning and returns `none`. -/
@@ -102,6 +102,17 @@ def main (args : List String) : IO UInt32 := do
   let probe ← match cdspUri with
     | some uri => probeCdspOnce uri
     | none => pure none
+  let tok? ← match argValue? args "--tokenizer" with
+    | some (some p) =>
+      try
+        pure (some (← loadQwen4Tokenizer p))
+      catch e =>
+        IO.eprintln s!"[linfer-serve] failed to load tokenizer '{p}': {e}"
+        return 1
+    | some none =>
+      IO.eprintln "[linfer-serve] --tokenizer needs a path"
+      return 1
+    | none => pure none
   let host ← match argValue? args "--host" with
     | some (some h) => pure h
     | some none =>
@@ -137,7 +148,7 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width}"
   try
     let bound ← serveBound host port.toUInt16
-      { prefixEntries := entries, mtpWidth := width, cdspProbe := probe } maxReq
+      { prefixEntries := entries, mtpWidth := width, cdspProbe := probe, tokenizer := tok? } maxReq
     IO.println s!"[linfer-serve] served on {bound}"
     return 0
   catch e =>
