@@ -255,6 +255,8 @@ static int exchange(BridgeMsg *m, int *out_fd) {
     int fd = -1, bad = hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC);
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&hdr); c; c = CMSG_NXTHDR(&hdr, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) { bad = 1; continue; }
+        if (c->cmsg_len < CMSG_LEN(0) ||
+            c->cmsg_len > (size_t)(buf.data + hdr.msg_controllen - (char *)c)) { bad = 1; break; }
         size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         for (size_t j = 0; j < count; ++j) {
             int got;
@@ -931,7 +933,7 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
                     for (uint32_t m = 0; m < mb; m++) {
                         size_t idx = (size_t)(m0 + m) * ct + cg;
                         const int8_t *xq = c->xq_all + idx * 64u;
-                        int32_t dot = dot64_u7_i8_neon(lo, xq) + (dot64_u7_i8_neon(hi, xq) << 1);
+                        int32_t dot = dot64_u7_i8_neon(lo, xq) + 2 * dot64_u7_i8_neon(hi, xq);
                         acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
                     }
                 }
