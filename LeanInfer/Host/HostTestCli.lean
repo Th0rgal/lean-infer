@@ -668,9 +668,20 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let ppl ← rtPre.evalPerplexity #[1, 2, 3, 4, 5, 6, 7, 8] 4 8
       results := results.push (← check s!"evalPerplexity finite positive ({ppl})" (
         ppl > 1.0 && ppl < 10000.0))
-      let camp ← rtPre.runLiveTuneCampaign #[1, 2, 3] 2
+      -- Inject a counter increase during run 0, followed by stable nonzero totals.
+      let firstSample ← IO.mkRef true
+      let sample : IO Qwen4Runtime.TuneSample := do
+        let first ← firstSample.get
+        firstSample.set false
+        return if first then ⟨4, 7, 100, 8, 41⟩ else ⟨5, 9, 104, 9, 42⟩
+      let camp ← rtPre.runLiveTuneCampaign #[1, 2, 3] 2 (sample := sample)
       results := results.push (← check "runLiveTuneCampaign produces valid 11-run receipts" (
-        camp.validBool && (selectBestReceipt camp).isSome))
+        camp.validBool &&
+          (camp.runs.head?.any fun r =>
+            r.adspSsrCount == 1 && r.lmkdKillCount == 2 && r.pageCacheDeltaKb == 4 &&
+            !r.passesSafetyBool camp.limits) &&
+          !(selectBestReceipt camp).any (·.runId == 0) &&
+          (camp.runs.drop 1).all (fun r => r.adspSsrCount == 0 && r.lmkdKillCount == 0 && r.pageCacheDeltaKb == 0)))
       let rtState : ServeState := { prefixEntries := 0, mtpWidth := 3, runtime := some rtPre }
       let hResp ← dispatchServe rtState (httpReq "GET" "/health" "")
       let hStr := String.fromUTF8! hResp.body

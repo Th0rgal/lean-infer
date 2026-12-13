@@ -1227,55 +1227,68 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
 
 /-! ## Live 11-Run `receipts.json` Auto-Tuning Sweep (`TuneCampaign`) -/
 
-private def parseFirstNatInLine (line : String) : Nat :=
-  let digits := String.ofList (line.toList.filter fun c => '0' ≤ c && c ≤ '9')
-  digits.toNat?.getD 0
+/-- Observations from a single host. Event counters are monotonic totals since boot. -/
+structure TuneSample where
+  adspSsr : Nat
+  lmkdKills : Nat
+  cachedKiB : Nat
+  highWaterMiB : Nat
+  tempC : Nat
 
-private def readProcRssMiB : IO Nat := do
-  try
-    let txt ← IO.FS.readFile "/proc/self/status"
-    for ln in txt.splitOn "\n" do
-      if ln.startsWith "VmRSS:" then
-        return (parseFirstNatInLine ln) / 1024
-    return 0
-  catch _ => return 0
+private def procKiB (path key : String) : IO Nat := do
+  for line in (← IO.FS.readFile path).splitOn "\n" do
+    if line.startsWith key then
+      let fields := ((line.drop key.length).trimAscii.toString.splitOn " ").filter (· != "")
+      if let [value, "kB"] := fields then
+        if let some n := value.toNat? then return n
+  throw (IO.userError s!"missing or malformed {key} in {path}")
 
-private def readPeakThermalC : IO Nat := do
-  let mut best := 35
-  for z in [:16] do
-    try
-      let raw ← IO.FS.readFile s!"/sys/class/thermal/thermal_zone{z}/temp"
-      let v := parseFirstNatInLine raw
-      let deg := if v > 1000 then v / 1000 else v
-      if deg > best && deg < 130 then best := deg
-    catch _ => pure ()
-  return best
+private def readCounter (key : String) : IO Nat := do
+  let some path ← IO.getEnv key | throw (IO.userError s!"--tune-out requires {key} counter path")
+  let some n := parseStrictNat? (← IO.FS.readFile path)
+    | throw (IO.userError s!"invalid {key} counter at {path}")
+  return n
+
+/-- Fail closed on missing telemetry. A device-specific collector must expose the
+    two cumulative Android event counters and the peak temperature in millidegrees. -/
+def readTuneSample : IO TuneSample := do
+  let ssr ← readCounter "LINFER_ADSP_SSR_COUNT"
+  let kills ← readCounter "LINFER_LMKD_KILL_COUNT"
+  let peak ← readCounter "LINFER_PEAK_TEMP_MC"
+  if peak == 0 then throw (IO.userError "missing peak temperature")
+  let cached ← procKiB "/proc/meminfo" "Cached:"
+  let rss ← procKiB "/proc/self/status" "VmHWM:"
+  return ⟨ssr, kills, cached, (rss + 1023) / 1024, (peak + 999) / 1000⟩
 
 /-- Execute all 11 `(mtpWidth, chunkTokens, engramPrefetchDepth)` configurations (`runId = 0..10`)
     against `rt` (`decodeCount` tokens per run) and return a `TuneCampaign` satisfying `TuneCampaign.valid`. -/
 def runLiveTuneCampaign (rt : Qwen4Runtime) (promptIds : Array UInt32) (decodeCount : Nat := 16)
-    (limits : TuneGateLimits := { maxRssMiB := 14336, maxTempC := 90 }) : IO TuneCampaign := do
+    (limits : TuneGateLimits := { maxRssMiB := 14336, maxTempC := 90 })
+    (sample : IO TuneSample := readTuneSample) : IO TuneCampaign := do
   let configs : List (Nat × Nat × Nat) :=
     [ (1, 16, 1), (1, 64, 2), (2, 16, 2), (2, 32, 2), (2, 64, 4),
       (4, 16, 2), (4, 32, 3), (4, 64, 4), (6, 32, 3), (8, 32, 4), (8, 64, 4) ]
   let mut runs : List TuneRunReceipt := []
   let mut rid := 0
   for (w, ch, dep) in configs do
+    let before ← sample
     let (emitted, stats) ← rt.generateTokens promptIds (max decodeCount 2) w none ch dep false
-    let rss ← readProcRssMiB
-    let temp ← readPeakThermalC
-    let decMs := max stats.decodeMs 1
-    let tps := max 1 ((emitted.length * 1000) / decMs)
+    let after ← sample
+    if after.adspSsr < before.adspSsr || after.lmkdKills < before.lmkdKills then
+      throw (IO.userError s!"tuning counters reset during run {rid}")
+    -- The first token comes from prefill. Never round a stalled run up to 1 tok/s.
+    let tps := if stats.decodeMs == 0 then 0 else ((emitted.length - 1) * 1000) / stats.decodeMs
+    IO.eprintln s!"[tune] run={rid} width={w} prompt={stats.promptTokens} prefill_ms={stats.prefillMs} decoded={emitted.length - 1} decode_ms={stats.decodeMs} mtp_steps={stats.mtpSteps} mtp_accepted={stats.mtpAccepted}"
     runs := runs ++ [{
       runId := rid
       mtpWidth := w
       chunkTokens := ch
       engramPrefetchDepth := dep
-      adspSsrCount := 0
-      lmkdKillCount := 0
-      pageCacheDeltaKb := 0
-      peakRssMiB := rss
-      peakTempC := temp
+      adspSsrCount := after.adspSsr - before.adspSsr
+      lmkdKillCount := after.lmkdKills - before.lmkdKills
+      pageCacheDeltaKb := after.cachedKiB - before.cachedKiB
+      peakRssMiB := max before.highWaterMiB after.highWaterMiB
+      peakTempC := max before.tempC after.tempC
       effectiveTokPerSec := tps
     }]
     rid := rid + 1

@@ -13,3 +13,11 @@ The first 64 bytes of the control page contain `DoorbellState`. Weights begin at
 Run `bash tests/bridge.sh` on glibc Linux. The test substitutes a memfd provider and a test launcher. It checks the probe, invalid allocation, two shared-weight updates, an invalid format, busy close and reopening. The Android linker, vendor driver, HVX timing and cache behavior require physical-device receipts.
 
 The host samples available RAM and cgroup headroom before preloading each bank, including pinned banks. It pages a bank when the expected remainder would fall below 2560 MiB plus 8 MiB for staging. Concurrent allocations can still reduce available memory. Monitor the device throughout a run.
+
+## Tuning receipts
+
+For a 512-token prefill, pass `--tune-out receipts.json --tune-prompt TEXT_PATH` with a tokenizer, model and Engram. The CLI takes the first 512 encoded tokens. Capture standard error for per-run prompt and decode counts, elapsed milliseconds and MTP acceptances. The first generated token belongs to prefill. The integer throughput gate rounds down. Use raw counts and durations for fractional rates.
+
+A trusted device monitor must expose three readable decimal files. Set `LINFER_ADSP_SSR_COUNT` and `LINFER_LMKD_KILL_COUNT` to cumulative event counter paths and `LINFER_PEAK_TEMP_MC` to a running peak in millidegrees Celsius. Verify collector coverage and freshness separately. Missing or malformed samples and counter resets abort tuning. The host samples the counters before and after each run, uses process-lifetime VmHWM and records positive net growth of system-wide Cached in KiB. Concurrent activity can affect this reading. A zero delta alone cannot establish that no transient caching occurred.
+
+Host tests inject an unsafe first run and stable subsequent totals. These synthetic samples exercise selection only.
