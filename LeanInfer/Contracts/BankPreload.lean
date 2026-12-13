@@ -1,0 +1,17 @@
+namespace LeanInfer.Contracts
+
+/-- Return the new resident payload charge in MiB, or page this bank.
+The charge is in whole MiB. An explicit cap requires a live memory sample. -/
+def admitBank? (usedMiB charge : Nat) (available limit : Option Nat) : Option Nat :=
+  let total := usedMiB + charge
+  match available with
+  | none => if limit.isSome then none else some total
+  | some free =>
+    if free < charge + 2568 then none
+    else if limit.any (· < total) then none else some total
+
+/-- Round each bank up independently before checking its admission. -/
+def preloadTotal? (usedMiB bytes : Nat) (available limit : Option Nat) : Option Nat :=
+  admitBank? usedMiB ((bytes + 1048575) / 1048576) available limit
+
+end LeanInfer.Contracts

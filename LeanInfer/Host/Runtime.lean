@@ -1,3 +1,4 @@
+import LeanInfer.Contracts.BankPreload
 import LeanInfer.Pack.LinferFormat
 import LeanInfer.Models.Qwen4
 import LeanInfer.Contracts.MtpTree
@@ -458,7 +459,8 @@ private def readMemAvailableMiB : IO (Option Nat) := do
 
 /-- Open and validate a `.linfer` v2 model container (+ optional `HQ_PAGE` Engram shard) via `O_DIRECT`. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
-    (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false) : IO Qwen4Runtime := do
+    (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false)
+    (preloadLimitMiB : Option Nat := none) : IO Qwen4Runtime := do
   let fd ← odirectOpen modelPath
   let (manifest, fileSize) ← try
     let fsz := (← odirectSize fd).toNat
@@ -489,27 +491,29 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     if t.hadBlock != 0 && t.hadBlock != 64 then
       throw (IO.userError s!"Qwen4Runtime: unsupported Hadamard block {t.hadBlock} for {t.name}")
 
+  let mut residentMiB := 0
   let mut openedBanks : Array (Nat × UInt64) := #[]
   let mut openedEngram? : Option EngramShard := none
   try
     for b in manifest.banks do
       if b.hostFileOffset + b.totalBytes > fileSize then
         throw (IO.userError s!"Qwen4Runtime: bank {b.bankId} exceeds file size")
-      let mut usePaged : UInt32 :=
-        if b.residency == .pagedOdirectRing && pagedMoe then 1
-        else if pagedMoe && b.bankId > 0 then 1
-        else 0
-      if usePaged == 0 then
-        if let some availMiB ← readMemAvailableMiB then
-          let bankMiB := (b.totalBytes + 1048575) / 1048576
-          -- Leave 2.5 GiB plus staging and aligned read buffers, including pinned banks.
-          if availMiB < bankMiB + 2560 + 8 then
-            usePaged := 1
-            IO.eprintln s!"[Qwen4Runtime] auto-paging bank {b.bankId} ({bankMiB} MiB; MemAvailable={availMiB} MiB)"
+      let forcePaged := pagedMoe && (b.residency == .pagedOdirectRing || b.bankId > 0)
+      let mut usePaged : UInt32 := 1
+      unless forcePaged do
+        let available ← readMemAvailableMiB
+        match preloadTotal? residentMiB b.totalBytes available preloadLimitMiB with
+        | some total =>
+          residentMiB := total
+          usePaged := 0
+        | none =>
+          IO.eprintln s!"[Qwen4Runtime] auto-paging bank {b.bankId} (resident={residentMiB} MiB, available={available}, limit={preloadLimitMiB})"
       let cdspForBank : UInt64 := if b.residency == .pinnedRpcmem && usePaged == 0 then cdspH64 else 0
       let bh ← bankOpen modelPath b.hostFileOffset.toUInt64 b.totalBytes.toUInt64 cdspForBank usePaged
       openedBanks := openedBanks.push (b.bankId, bh)
 
+    if preloadLimitMiB.isSome then
+      IO.eprintln s!"[Qwen4Runtime] preloaded bank payload charge: {residentMiB} MiB"
     let tmap := TensorEntryMap.ofList manifest.tensors
     let mut dims := detectDims tmap
     let engram ← match engramPath? with
