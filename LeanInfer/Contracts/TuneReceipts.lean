@@ -11,6 +11,19 @@ This file imports neither `Lean` nor any proof, CPU, Hexagon, host, or `LeanSys`
 
 namespace LeanInfer.Contracts
 
+/-- Raw observations for reproducing rates and signed cache changes. The first
+    emitted token belongs to prefill and is excluded from decodedTokens. -/
+structure TuneMeasurements where
+  promptTokens : Nat
+  prefillMs : Nat
+  decodedTokens : Nat
+  decodeMs : Nat
+  mtpSteps : Nat
+  mtpAccepted : Nat
+  cachedBeforeKiB : Nat
+  cachedAfterKiB : Nat
+  deriving Repr, DecidableEq, Inhabited
+
 /-- One measured configuration of the auto-tuning campaign. -/
 structure TuneRunReceipt where
   runId : Nat
@@ -23,6 +36,7 @@ structure TuneRunReceipt where
   peakRssMiB : Nat
   peakTempC : Nat
   effectiveTokPerSec : Nat
+  measurements : Option TuneMeasurements := none
   deriving Repr, DecidableEq, Inhabited
 
 /-- Caps the safety gate compares against. -/
@@ -177,6 +191,18 @@ def selectBestReceipt (c : TuneCampaign) : Option TuneRunReceipt :=
 def jsonNat (n : Nat) : String :=
   toString n
 
+def TuneMeasurements.toJson (m : TuneMeasurements) : String :=
+  "{" ++
+  "\"promptTokens\":" ++ jsonNat m.promptTokens ++ "," ++
+  "\"prefillMs\":" ++ jsonNat m.prefillMs ++ "," ++
+  "\"decodedTokens\":" ++ jsonNat m.decodedTokens ++ "," ++
+  "\"decodeMs\":" ++ jsonNat m.decodeMs ++ "," ++
+  "\"mtpSteps\":" ++ jsonNat m.mtpSteps ++ "," ++
+  "\"mtpAccepted\":" ++ jsonNat m.mtpAccepted ++ "," ++
+  "\"cachedBeforeKiB\":" ++ jsonNat m.cachedBeforeKiB ++ "," ++
+  "\"cachedAfterKiB\":" ++ jsonNat m.cachedAfterKiB ++
+  "}"
+
 def TuneRunReceipt.toJson (r : TuneRunReceipt) : String :=
   "{" ++
   "\"runId\":" ++ jsonNat r.runId ++ "," ++
@@ -189,6 +215,9 @@ def TuneRunReceipt.toJson (r : TuneRunReceipt) : String :=
   "\"peakRssMiB\":" ++ jsonNat r.peakRssMiB ++ "," ++
   "\"peakTempC\":" ++ jsonNat r.peakTempC ++ "," ++
   "\"effectiveTokPerSec\":" ++ jsonNat r.effectiveTokPerSec ++
+  (match r.measurements with
+   | some m => ",\"measurements\":" ++ m.toJson
+   | none => "") ++
   "}"
 
 def joinJson (xs : List String) : String :=

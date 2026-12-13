@@ -12,6 +12,13 @@ safety-passing run has a higher `effectiveTokPerSec`. It returns `none` exactly 
 campaign is invalid or no run passes the gate.
 -/
 
+/-- Raw diagnostics cannot change the safety verdict or the comparison of two runs. -/
+theorem tuneMeasurements_independent (limits : TuneGateLimits) (a b : TuneRunReceipt)
+    (ma mb : Option TuneMeasurements) :
+    ({ a with measurements := ma }.passesSafety limits ↔ a.passesSafety limits) ∧
+    (tuneBetter { a with measurements := ma } { b with measurements := mb } ↔ tuneBetter a b) :=
+  ⟨Iff.rfl, Iff.rfl⟩
+
 theorem foldBetter_mem (best : TuneRunReceipt) :
     ∀ rs r, foldBetter best rs = r → r = best ∨ r ∈ rs
   | [], r, h => by

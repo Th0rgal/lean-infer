@@ -311,6 +311,13 @@ def serveChecks : IO (Array Bool) := do
         , tuneRun 9 4 16 4 33 43
         , tuneRun 10 2 64 2 35 45 ] }
   let json := campaign.toJson
+  let slow := { tuneRun 0 1 16 1 0 40 with measurements := some {
+    promptTokens := 512, prefillMs := 349945, decodedTokens := 15, decodeMs := 57765,
+    mtpSteps := 15, mtpAccepted := 0, cachedBeforeKiB := 104, cachedAfterKiB := 100 } }
+  results := results.push (← check "raw timings survive zero integer throughput without passing safety" (
+    !slow.passesSafetyBool limits && !json.contains "\"measurements\"" &&
+    slow.toJson.contains "\"measurements\":{\"promptTokens\":512,\"prefillMs\":349945,\"decodedTokens\":15,\"decodeMs\":57765," &&
+    slow.toJson.endsWith "\"mtpSteps\":15,\"mtpAccepted\":0,\"cachedBeforeKiB\":104,\"cachedAfterKiB\":100}}"))
   let best := selectBestReceipt campaign
   let short : TuneCampaign := { campaign with runs := campaign.runs.dropLast }
   results := results.push (← check "11-run receipts.json and winner" (
@@ -709,6 +716,10 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
             !r.passesSafetyBool camp.limits) &&
           !(selectBestReceipt camp).any (·.runId == 0) &&
           (camp.runs.drop 1).all (fun r => r.adspSsrCount == 0 && r.lmkdKillCount == 0 && r.pageCacheDeltaKb == 0)))
+      results := results.push (← check "all live receipts retain observations including rejected runs" (
+        camp.runs.all fun r => r.measurements.any fun m =>
+          m.promptTokens == 3 && m.decodedTokens == 1 &&
+          m.cachedBeforeKiB == (if r.runId == 0 then 100 else 104) && m.cachedAfterKiB == 104))
       let rtState : ServeState := { prefixEntries := 0, mtpWidth := 3, runtime := some rtPre }
       let hResp ← dispatchServe rtState (httpReq "GET" "/health" "")
       let hStr := String.fromUTF8! hResp.body
