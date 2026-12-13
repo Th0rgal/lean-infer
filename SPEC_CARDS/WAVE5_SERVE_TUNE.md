@@ -30,3 +30,11 @@
   - **Outside scope:** `lean-native`, `lean-sys`. `c/linfer_host_shim.c` and `LeanInfer/Host/OdirectFfi.lean` are line- and FNV-locked in `TRUSTED.md`.
 
 - **Host enforcement:** `linfer-host-test` writes two disjoint prefix pages in place with `odirectPwrite`, reads them back through `O_DIRECT`, looks up the longer prefix, falls back to `[1, 2]` for `[1, 2, 9]`, refuses the overlapping write, and rejects `odirectPwrite` at offset `4095` and length `100`. The same binary dispatches `/health`, `/v1/models`, a JSON completion, an SSE stream, a 400, a 404, and a 405 in process, checks `decodeTokens` against `loopbackTokens`, accepts a whitespace-padded JSON body, renders `TuneCampaign.toJson` for the 11-run campaign, selects run 7, and rejects the 10-run campaign. `linfer-serve --self-check` exits 0. `linfer-serve --port abc` exits 1 without panicking.
+
+### Decode rate shown by Orb
+
+This update covers `LeanInfer/Host/Runtime.lean`, `Serve.lean` and `HostTestCli.lean` in `Th0rgal/lean-infer` from base `e4d49f6913faab2db2127d81925451876e8cdb16`.
+
+`Qwen4Runtime.decodeRateTenths` excludes the first output because prefill supplies its logits. The live badge and the chat response truncate the rate to tenths of a token per second. The tuner truncates to whole tokens per second. Usage and cumulative generated counts include every emitted token. A new prefill resets the displayed rate. Zero elapsed milliseconds or fewer than two outputs yield zero decode throughput.
+
+The host suite checks four outputs over 800 ms. Three decoded tokens give 3.75 tok/s, displayed as 3.7 with four completion tokens. A one-output generation advances the live count by one with zero decode speed. These are executable checks. The selection proofs cover receipt ordering and safety predicates. Timing accuracy and Android badge rendering still require device verification.
