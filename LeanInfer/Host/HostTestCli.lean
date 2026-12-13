@@ -665,6 +665,20 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
         rtPaged.close
       results := results.push (← check "pagedOdirectRing (--paged-moe) matches preloaded RAM bank" (
         toksPaged == toksW1))
+      results := results.push (← check "cumulative bank cap, headroom and missing samples" (
+        preloadTotal? 1399 (536 * 1048576) (some 3104) (some 1935) == some 1935 &&
+        preloadTotal? 1399 (536 * 1048576 + 1) (some 6000) (some 1935) == none &&
+        preloadTotal? 1399 (536 * 1048576) (some 3103) (some 1935) == none &&
+        preloadTotal? 0 1 none (some 1935) == none &&
+        preloadTotal? 0 1 none none == some 1))
+      let rtZero ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false (some 0)
+      let zeroTokens ← try
+        let (tp, _) ← rtZero.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+        pure tp
+      finally
+        rtZero.close
+      results := results.push (← check "zero preload cap pages even bank zero with matching tokens" (
+        zeroTokens == toksW1))
       let ppl ← rtPre.evalPerplexity #[1, 2, 3, 4, 5, 6, 7, 8] 4 8
       results := results.push (← check s!"evalPerplexity finite positive ({ppl})" (
         ppl > 1.0 && ppl < 10000.0))
