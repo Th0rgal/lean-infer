@@ -905,12 +905,10 @@ private def argmaxBatchBa (vocabSize mRows : Nat) (logitsBa : ByteArray) : IO (A
   let idsBa ← logitsEval mRows.toUInt32 vocabSize.toUInt32 0 logitsBa ByteArray.empty
   return byteArrayToNatsU32 idsBa
 
-/-- Run `tokIds` (`M >= 1` tokens starting at `cache0.seqLen`) through all `numLayers` backbone layers,
-    returning `(logitsF32Ba, multiStreamHyperBa [M * hcCount * H * 4 B], updatedCache)`. -/
-def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
-    (computeAllLogits : Bool := true) (engramWorkers : Nat := 8) :
-    IO (ByteArray × ByteArray × Qwen4CacheState) := do
-  if tokIds.isEmpty then return (ByteArray.empty, ByteArray.empty, cache0)
+/-- Advance the backbone and return all hidden streams without projecting logits. -/
+private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
+    (engramWorkers : Nat := 8) : IO (ByteArray × Qwen4CacheState) := do
+  if tokIds.isEmpty then return (ByteArray.empty, cache0)
   let d := rt.dims
   let mTokens := tokIds.size
   let hyperStepBytes := d.hcCount * d.hiddenDim * 4
@@ -943,10 +941,6 @@ def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheSt
     hyperBa ← applyHyperInjectBa d mTokens hyperBa mlpOutBa mlpInjBa
 
   let lastHyperBa := hyperBa.extract ((mTokens - 1) * hyperStepBytes) (mTokens * hyperStepBytes)
-  let headCount := if computeAllLogits then mTokens else 1
-  let headHyperBa := if computeAllLogits then hyperBa else lastHyperBa
-  let (finalBa, _) ← forwardHyperConn rt "hc_mix" headCount headHyperBa false
-  let logitsBa ← runGemmBa rt "lm_head" headCount finalBa
   let nextCache : Qwen4CacheState := {
     seqLen := startPos + mTokens
     deltaNet := dnArr
@@ -955,7 +949,22 @@ def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheSt
     mtpQsa := cache0.mtpQsa
     lastHyper := lastHyperBa
   }
-  return (logitsBa, hyperBa, nextCache)
+  return (hyperBa, nextCache)
+
+private def projectLogits (rt : Qwen4Runtime) (count : Nat) (hidden : ByteArray) : IO ByteArray := do
+  let (finalBa, _) ← forwardHyperConn rt "hc_mix" count hidden false
+  runGemmBa rt "lm_head" count finalBa
+
+/-- Run `tokIds` (`M >= 1` tokens starting at `cache0.seqLen`) through all `numLayers` backbone layers,
+    returning `(logitsF32Ba, multiStreamHyperBa [M * hcCount * H * 4 B], updatedCache)`. -/
+def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
+    (computeAllLogits : Bool := true) (engramWorkers : Nat := 8) :
+    IO (ByteArray × ByteArray × Qwen4CacheState) := do
+  if tokIds.isEmpty then return (ByteArray.empty, ByteArray.empty, cache0)
+  let (hidden, nextCache) ← rt.forwardBackbone tokIds cache0 engramWorkers
+  let logits ← if computeAllLogits then rt.projectLogits tokIds.size hidden
+               else rt.projectLogits 1 nextCache.lastHyper
+  return (logits, hidden, nextCache)
 
 /-- Batched MTP QSA cache warmup over `m` pairs `(prevHypersBa [m*hc*H], nextToks[0..m-1])` at `mtpQsa0.seqLen`. -/
 private def mtpWarmBatch (rt : Qwen4Runtime) (nextToks : Array Nat) (prevHypersBa : ByteArray)
@@ -1034,15 +1043,13 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
   let t0 ← IO.monoMsNow
   let mut cache := Qwen4CacheState.empty d
   let mut pos := 0
-  let mut lastLogitsBa : ByteArray := ByteArray.empty
   let mut carryHyper? : Option ByteArray := none
   let hyperStepBytes := d.hcCount * d.hiddenDim * 4
   let stepSz := max prefillChunk 1
   while pos < pIds.size do
     let stop := min pIds.size (pos + stepSz)
     let chunk := pIds.extract pos stop
-    let (lgBa, hypAllBa, c1) ← rt.forwardBatch chunk cache (computeAllLogits := false) engramWorkers
-    lastLogitsBa := lgBa
+    let (hypAllBa, c1) ← rt.forwardBackbone chunk cache engramWorkers
     let mut mqNext := c1.mtpQsa
     if rt.hasMtp && mtpWidth > 1 then
       let mut warmToks : Array Nat := #[]
@@ -1059,6 +1066,9 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
       carryHyper? := some (hypAllBa.extract ((chunk.size - 1) * hyperStepBytes) (chunk.size * hyperStepBytes))
     cache := { c1 with mtpQsa := mqNext }
     pos := stop
+  -- Only the final prompt position supplies the first output. Charge it to prefill.
+  let lastLogitsBa ← if maxNewTokens == 0 then pure ByteArray.empty
+                     else rt.projectLogits 1 cache.lastHyper
   let t1 ← IO.monoMsNow
 
   if maxNewTokens == 0 then
@@ -1132,7 +1142,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
         let mQsaFull ← rt.mtpWarmBatch (draftChain.extract 1 w) (hypAll.extract 0 ((w - 1) * hyperStepBytes)) mQsaFirstSnap
         cache := { cFull with mtpQsa := mQsaFull }
       else
-        let (_, hypRolled, cRolled) ← rt.forwardBatch (draftChain.extract 0 nAcc) savedCache (computeAllLogits := false) engramWorkers
+        let (hypRolled, cRolled) ← rt.forwardBackbone (draftChain.extract 0 nAcc) savedCache engramWorkers
         let mQsaRolled ←
           if nAcc ≤ 1 then pure mQsaFirstSnap
           else rt.mtpWarmBatch (draftChain.extract 1 nAcc) (hypRolled.extract 0 ((nAcc - 1) * hyperStepBytes)) mQsaFirstSnap
@@ -1190,7 +1200,7 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
       while pos < first do
         let stop := min first (pos + step)
         let warm := tokenIds.extract (base + pos) (base + stop)
-        let (_, _, c1) ← rt.forwardBatch warm cache (computeAllLogits := false)
+        let (_, c1) ← rt.forwardBackbone warm cache
         cache := c1
         pos := stop
       while pos < nPred do

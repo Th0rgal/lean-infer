@@ -610,6 +610,17 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let (toksW4, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
       results := results.push (← check "blk.40 MTP width=4 matches width=1 greedy target exactly" (
         toksW1.length == 5 && toksW1 == toksW4))
+      let (whole, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 5
+      let (single, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 1
+      let (noneOut, noStats) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 0 1 none 2
+      results := results.push (← check "whole, split and single-token prefill agree across MTP widths" (
+        whole == toksW1 && single == whole && noneOut.isEmpty && noStats.emittedTokens == 0 &&
+        noStats.promptTokens == 5 && noStats.decodeMs == 0))
+      let ids := (Array.range 128).map (fun i => (i % 5) + 1)
+      let pplSplit ← rtPre.evalPerplexity ids 8 64
+      let pplWhole ← rtPre.evalPerplexity ids 32 64
+      results := results.push (← check "two PPL windows agree across warmup chunk boundaries" (
+        pplSplit > 1.0 && (pplSplit - pplWhole).abs < 0.0001))
       -- Regression for sparse indexer + MTP rollback past idxBudget (idxCompress = 4, idxBudget = 4)
       let rtSparse : Qwen4Runtime := { rtPre with dims := { rtPre.dims with idxBudget := 4, idxCompress := 4 } }
       let (spW1, _) ← rtSparse.generateTokens #[1, 2, 3, 4, 5, 6] 6 1 none 3 2 false
