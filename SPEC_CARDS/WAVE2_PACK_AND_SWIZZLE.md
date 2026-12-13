@@ -151,7 +151,7 @@ linfer-pack verify <plan.json> <model.safetensors> <file.linfer> <minCos>
 ```
 
 - `fmt` accepts exactly `hq2Had`, `hq3Had`, `hq4Tile`, `hq8Tile`, `hqPage4K`, `bf16`, `f32`; anything else is rejected.
-- `hadBlock` defaults to `0` and must be an explicit power of two for the rotated formats (`hq2Had`, `hq3Had`).
+- `hadBlock` defaults to `0`, must be an explicit power of two `≥ 64` for the mandatory-rotated formats (`hq2Had`, `hq3Had`), and may optionally be either `0` or an explicit power of two `≥ 64` dividing `cols` for `hq4Tile`.
 - `src` / `name` must be unique, shapes must match the source tensor, tile-format shapes need not be multiples of `64` (the payload is zero-padded to `padTo64 rows x padTo64 cols` super-tiles and the true shape is recorded; `verify` crops back), rotated formats still require `hadBlock ∣ cols`, `hqPage4K` requires `cols = 128`, and every tensor binding is re-checked against the `sm8750-hexagon-v79` target profile during layout planning.
 - `expert` is optional and selects one importance-matrix block for merged 3-D (MoE) source tensors whose GGUF `imatrix` entry carries one block per expert; a multi-block entry without `expert` (or with an out-of-range `expert`) is rejected.
 - Without an importance matrix (`-`) the packer uses uniform weights; with one, per-column weights are broadcast per row and only affect the unrotated search (rotated formats use the constant-diagonal dense refinement). A block whose call count is zero (never activated) is treated as uniform weights, matching the missing-entry fallback.

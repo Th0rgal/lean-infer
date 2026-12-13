@@ -309,7 +309,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
       let promptIds : Array UInt32 := match state.tokenizer with
         | some tok =>
           let msgs := parseChatMessagesJson body
-          encodeChatMessages tok msgs (jsonThinkingFlag body) "high"
+          encodeChatMessages tok msgs true (if jsonThinkingFlag body then "high" else "off")
         | none =>
           #[rt.dims.eosTokenId.toUInt32]
       let maxNew := requestedRuntimeTokens body
@@ -340,7 +340,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
           return HttpResponse.json 200 (completionJson tokens)
       | some tok =>
         let msgs := parseChatMessagesJson body
-        let promptIds := encodeChatMessages tok msgs (jsonThinkingFlag body) "high"
+        let promptIds := encodeChatMessages tok msgs true (if jsonThinkingFlag body then "high" else "off")
         let tokens := decodeTokensSeeded promptIds state.mtpWidth (requestedTokens body) (some tok)
         if jsonStreamFlag body then
           return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }

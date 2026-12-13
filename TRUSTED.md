@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 812 lines, fnv1a64=0xb7ee2afcee9d3381
+`c/linfer_cdsp_skel.c`, 809 lines, fnv1a64=0x9bb01cf4949cf816
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -66,15 +66,18 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim, VA-Bank Loader, & Parallel Host/CDSP Runtime Kernels
 
-`c/linfer_host_shim.c`, 999 lines, fnv1a64=0x8aa01479773e7a8e
-`LeanInfer/Host/OdirectFfi.lean`, 93 lines, fnv1a64=0x31dcad90d4e6d22c
+`c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
+`c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
+`c/linfer_host_shim.c`, 1687 lines, fnv1a64=0xd6a07b9fcaa0e058
+`LeanInfer/Host/OdirectFfi.lean`, 107 lines, fnv1a64=0x1feac4e855f78029
 
-- **Does:** Twenty Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+- **Does:** Twenty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
   `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`,
   `linfer_bank_open`, `linfer_bank_close`, `linfer_bank_read_f32`, `linfer_bank_embed_row`,
   `linfer_bank_gemm`, `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`,
-  `linfer_telemetry_set`, `linfer_telemetry_get`)
+  `linfer_telemetry_set`, `linfer_telemetry_get`, `linfer_hyper_op`, `linfer_causal_conv1d`,
+  `linfer_moe_routed`)
   bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
   `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
   `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
@@ -85,33 +88,47 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   Built with `-O3 -pthread -Wall -Wextra -Werror` into `liblinfer_host_shim.a`.
 - **Trusted:** Read-only files and `.linfer` VA banks are opened `O_RDONLY | O_DIRECT | O_CLOEXEC`.
   Prefix-cache files are opened `O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC` with mode `0600`
-  (`linfer_odirect_open_rw`; empty paths rejected). The open fails where `O_DIRECT` is unavailable,
+  (`linfer_odirect_open_rw`; empty paths rejected). Apple uses `fcntl(fd, F_NOCACHE, 1)` instead of `O_DIRECT`. Unsupported platforms and failed cache requests fail closed,
   never silently falling back to buffered I/O. `pread` returns a `ByteArray` of exactly `len` bytes or
   an IO error: it rejects offsets or lengths that are not multiples of 4096, `len = 0`, `len > 1 MiB`
   and offset overflow, retries `EINTR`, fails on EOF, and reads through a 4096-aligned `posix_memalign`
   bounce buffer. `pwrite` (`linfer_odirect_pwrite`) writes exactly `data.size` bytes at `offset` or an
   IO error through a 4096-aligned bounce buffer. No `FILE*` is ever used.
-  The FastRPC exports `dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL)` by bare name under `g_cdsp_mu`
+  Native Android FastRPC exports `dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL)` by bare name under `g_cdsp_mu`
   and resolve `remote_session_control`, `remote_handle64_open`, `remote_handle64_invoke`,
   `remote_handle64_close`, and optional `rpcmem_init` / `rpcmem_alloc` / `rpcmem_free` once.
+  On glibc Linux with an absolute `LINFER_CDSP_BIONIC`, a private sequenced-packet
+  socket connects one host session to the helper via `/system/bin/linker64`. The helper owns
+  FastRPC and rpcmem lifetimes. The host maps each exported DMA-BUF including the 64-byte
+  control slot and separate vector scratch. Method 2 accepts a preposted command for a
+  synchronous call or polls an initially idle slot. The helper and Android runtime are
+  trusted to return valid descriptors, preserve mappings and maintain DMA coherence.
+  See [the transport card](SPEC_CARDS/CDSP_TRANSPORT.md) for boundaries and tests.
   `linfer_bank_open` / `linfer_bank_close` manage a 32-slot generation-counted and reference-counted
   (`active_ops` + condition variable) VA-bank table (`paged = 0` preloads via `O_DIRECT` into `rpcmem`
-  when `cdsp_h64 != 0` and `alen <= 1850 MiB`, or 4096-aligned anonymous RAM; `paged = 1` keeps the
+  when `cdsp_h64 != 0` and the allocation including control and scratch fits 1850 MiB, or 4096-aligned anonymous RAM; `paged = 1` keeps the
   `O_DIRECT` descriptor for on-demand 4096-aligned `odirect_read_span` reads). `linfer_bank_read_f32`,
   `linfer_bank_embed_row`, and `linfer_bank_gemm` validate `uint64_t` slice bounds against `byte_len`,
   use `memcpy`/byte loads (zero strict-aliasing UB), dispatch zero-copy `rpcmem` super-tile GEMVs
-  (`>= 4M` weights, 65536-row strips) to CDSP Method 1 when `cdsp_h64 != 0`, and otherwise execute
+  (`>= 4M` weights, 65536-row strips) to CDSP Method 2 when `cdsp_h64 != 0`, and otherwise execute
   `HQ2_HAD`/`HQ3_HAD`/`HQ4`/`HQ8`/`BF16`/`F32` `M`-token batched GEMMs on a persistent `<= 16`-thread
-  POSIX worker pool (`par_run`, startup-barrier synchronized). `linfer_deltanet_step`,
-  `linfer_qsa_attend`, and `linfer_logits_eval` check exact `ByteArray` tags and `uint64_t` byte sizes,
+  POSIX worker pool (`par_run`, startup-barrier synchronized) with hoisted `g_byte_expand[256]` 64-weight
+  group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
+  `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
+  `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
+  `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
   never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
-  run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, and argmax / double-precision
-  log-sum-exp NLL across `par_run`. `linfer_telemetry_set` / `linfer_telemetry_get` publish `/health`
+  run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, argmax / double-precision
+  log-sum-exp NLL, 4-stream Hyper-Connection RMSNorm/gate/inject, dilated causal depthwise Conv1d,
+  and single-quantize parallel active-expert MoE routing/SwiGLU/combine across `par_run`.
+  `linfer_telemetry_set` / `linfer_telemetry_get` publish `/health`
   `(phase, tok_s, tokens_generated)` counters via C11 `__atomic` loads/stores (zero cross-thread
   `IO.Ref` sharing).
-- **Tested:** `linfer-host-test` (62/62 checks: `O_DIRECT` Engram shard + negative boundary tests,
+- **Tested:** `linfer-host-test` (64/64 checks: `O_DIRECT` Engram shard + negative boundary tests,
   doorbell state machine, `O_DIRECT` prefix cache, `/health` & `/v1/chat/completions` & SSE, Qwen4
-  248k `tiktoken.model` 36-token golden sequence, and end-to-end 2-layer miniature `.linfer` + `HQ_PAGE`
+  248k `tiktoken.model` 36-token golden sequence, `enable_thinking` `<think></think>` chat prompt
+  toggle, SIMD `bankGemm` vs `bankEmbedRow` parity across `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`, and
+  end-to-end 2-layer miniature `.linfer` + `HQ_PAGE`
   runtime test covering `sm8750HexagonV79` `LinferManifestSound`, lossless `blk.40` MTP `width=4 == width=1`
   greedy equivalence with prompt warmup and rollback, `--paged-moe` parity, `evalPerplexity`, 11-run
   `runLiveTuneCampaign`, and `linfer-serve` with loaded `Qwen4Runtime`).

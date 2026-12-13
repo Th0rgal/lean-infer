@@ -90,4 +90,18 @@ opaque telemetrySet (phase tokPerSecTenths tokensGenerated : UInt32) : IO Unit
 @[extern "linfer_telemetry_get"]
 opaque telemetryGet (tag : UInt32) : IO ByteArray
 
+/-- Unboxed IEEE F32 Hyper-Connection & SwiGLU operations (`op`: `0`=group RMSNorm `(1+w)`,
+    `1`=sigmoid-gated stream mean, `2`=residual stream inject, `3`=`silu(x/hc)`, `4`=`silu(a)*b`,
+    `5`=broadcast stream add `a[m,s,i] + b[m,i]`). -/
+@[extern "linfer_hyper_op"]
+opaque hyperOp (op mTokens hcCount dim : UInt32) (eps : Float) (aF32 bF32 cF32 : @& ByteArray) : IO ByteArray
+
+/-- Depthwise causal 1D convolution (`dilation >= 1`, SiLU when `applySilu != 0`); returns `convOutF32 ++ nextHistF32`. -/
+@[extern "linfer_causal_conv1d"]
+opaque causalConv1d (mTokens channels kernel dilation applySilu : UInt32) (histF32 xF32 weightF32 : @& ByteArray) : IO ByteArray
+
+/-- Softmax Top-K MoE router + single-pass activation quantization + parallel active-expert `exp_gu`/SwiGLU/`exp_dn` GEMMs + shared-expert combine. -/
+@[extern "linfer_moe_routed"]
+opaque moeRouted (guBankId guInBankOff dnBankId dnInBankOff : UInt64) (fmtTag hadBlock mTokens hiddenDim numExperts topK moeInterm : UInt32) (xF32 routerLogitsF32 shOutF32 shGateF32 : @& ByteArray) : IO ByteArray
+
 end LeanInfer.Host

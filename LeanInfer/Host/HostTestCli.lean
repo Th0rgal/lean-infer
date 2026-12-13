@@ -382,8 +382,17 @@ def tokenizerChecks : IO (Array Bool) := do
       badRank.isOk == false && oobB64.isNone))
     let tState : ServeState := { prefixEntries := 0, mtpWidth := 2, tokenizer := some tok }
     let tHealth ← dispatchServe tState (httpReq "GET" "/health" "")
-    results := results.push (← check "GET /health reports tokenizer_ready=true when loaded" (
-      (String.fromUTF8! tHealth.body |>.splitOn "\"tokenizer_ready\":true").length > 1))
+    let cThinkOn ← dispatchServe tState (httpReq "POST" "/v1/chat/completions"
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"ab\"}],\"max_tokens\":3,\"enable_thinking\":true}")
+    let cThinkOff ← dispatchServe tState (httpReq "POST" "/v1/chat/completions"
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"ab\"}],\"max_tokens\":3,\"enable_thinking\":false}")
+    let pOn := encodeChatMessages tok [{ role := "user", content := "ab" }] true "high"
+    let pOff := encodeChatMessages tok [{ role := "user", content := "ab" }] true "off"
+    results := results.push (← check "GET /health tokenizer_ready=true & enable_thinking toggles assistant <think></think> prompt" (
+      (String.fromUTF8! tHealth.body |>.splitOn "\"tokenizer_ready\":true").length > 1 &&
+      cThinkOn.status == 200 && cThinkOff.status == 200 &&
+      pOn.contains 22 && !pOn.contains 23 && pOff.contains 22 && pOff.contains 23 &&
+      cThinkOn.body != cThinkOff.body))
   let realPath : System.FilePath := "/tmp/opencode/qwen4-bf16/tiktoken.model"
   if ← realPath.pathExists then
     let qtok ← loadQwen4Tokenizer realPath
@@ -453,11 +462,11 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
   -- Layer 0 DeltaNet: nk=1, nv=2, hd=64 (qkv=256, z=128, a=2, b=2, conv=[256,4], out=[64,128])
   -- Layer 1 QSA+PLE: nq=2, nkv=1, ahd=64 (q=256, k=64, v=64, o=[64,128], iqk=[128,64])
   let specs : List (String × Nat × QuantFormat × Nat × Nat × Nat × Nat) := [
-    ("tok_embd",       0, .hq4Tile, 0,  64,  64, 0),
+    ("tok_embd",       0, .hq8Tile, 0,  64,  64, 0),
     ("hc_mix.norm",    1, .f32,     0,   1, 128, 0),
     ("hc_mix.down",    1, .hq4Tile, 0,  64, 128, 0),
     ("hc_mix.up",      1, .hq4Tile, 0, 128,  64, 0),
-    ("lm_head",        1, .hq4Tile, 0,  64,  64, 0),
+    ("lm_head",        1, .hq3Had, 64,  64,  64, 0),
     -- Layer 0 (Gated DeltaNet + MoE)
     ("b.0.ahc.norm",   0, .f32,     0,   1, 128, 0),
     ("b.0.ahc.down",   0, .hq4Tile, 0,  64, 128, 0),
@@ -606,6 +615,48 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let ovfOff  ← fails (bankEmbedRow b0h 0xFFFFFFFFFFFFFFFC 6 64 64 0 1)
       results := results.push (← check "bankEmbedRow rejects oversized rows & uint64 offset wrap" (
         ovfRows && ovfOff))
+      -- SIMD bankGemm vs bankEmbedRow dequantized dot-product parity across HQ8, HQ4, HQ3_HAD, HQ2_HAD
+      -- Use dyadic inputs with amax = 127 * 0.125 = 15.875 per 64-group so int8 x-quantization is lossless!
+      let mut xTest : Array Float := Array.mkEmpty (3 * 64)
+      for m in [:3] do
+        for k in [:64] do
+          let q : Float := if k == 0 then 127.0 else (Float.ofNat (((m * 37 + k * 19) % 253)) - 126.0)
+          xTest := xTest.push (q * 0.125)
+      let xTestBa := floatsToByteArray xTest
+      let mut allFmtOk := true
+      for tName in ["tok_embd", "b.0.moe.sh_g", "lm_head", "b.0.moe.exp_dn"] do
+        match rtPre.tensorMap.get? tName with
+        | none => allFmtOk := false
+        | some te =>
+          let bh := (rtPre.bankIds.find? (fun p => p.1 == te.bankId)).map (·.2) |>.getD 0
+          let tag := quantFormatToTag te.fmt
+          let rotHb := if te.fmt == .hq4Tile then 64 else te.hadBlock
+          -- 1) Raw super-tile bit-plane/nibble unpack + SIMD dot product (had_block = 0 -> lossless int8 xq, diff <= 0.002)
+          let yRaw := byteArrayToFloats (← bankGemm 0 bh te.inBankOffset.toUInt64
+            tag.toUInt32 3 te.rows.toUInt32 64 0 xTestBa)
+          -- 2) Full Hadamard-rotated GEMM (rotHb = 64 for HQ4/HQ3_HAD/HQ2_HAD, 0 for HQ8)
+          let yGemm := byteArrayToFloats (← bankGemm 0 bh te.inBankOffset.toUInt64
+            tag.toUInt32 3 te.rows.toUInt32 64 rotHb.toUInt32 xTestBa)
+          for r in [0, 17, 63] do
+            let wRaw := byteArrayToFloats (← bankEmbedRow bh te.inBankOffset.toUInt64
+              tag.toUInt32 te.rows.toUInt32 64 0 r.toUInt32)
+            let wRow := byteArrayToFloats (← bankEmbedRow bh te.inBankOffset.toUInt64
+              tag.toUInt32 te.rows.toUInt32 64 rotHb.toUInt32 r.toUInt32)
+            for m in [:3] do
+              let mut rawRef := 0.0
+              let mut refDot := 0.0
+              for k in [:64] do
+                rawRef := rawRef + wRaw[k]! * xTest[m * 64 + k]!
+                refDot := refDot + wRow[k]! * xTest[m * 64 + k]!
+              let gotRaw := yRaw[m * te.rows + r]!
+              let got := yGemm[m * te.rows + r]!
+              let rawDiff := if gotRaw >= rawRef then gotRaw - rawRef else rawRef - gotRaw
+              let diff := if got >= refDot then got - refDot else refDot - got
+              let tol := if rotHb == 0 then 0.002 else 0.55
+              if rawDiff > 0.002 || diff > tol then
+                IO.eprintln s!"[SIMD mismatch] {tName} r={r} m={m} rawDiff={rawDiff} hadDiff={diff}"
+                allFmtOk := false
+      results := results.push (← check "SIMD bankGemm matches bankEmbedRow across HQ8, HQ4, HQ3_HAD, HQ2_HAD" allFmtOk)
       let rtPaged ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 true
       let toksPaged ← try
         let (tp, _) ← rtPaged.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false

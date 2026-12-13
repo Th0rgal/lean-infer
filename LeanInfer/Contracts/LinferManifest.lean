@@ -40,7 +40,8 @@ def ValidBank (target : TargetProfile) (dataOffset : Nat) (b : VaBank) : Prop :=
   (target.pointerBits ≤ 32 → b.totalBytes ≤ 2147483647)
 
 /-- A tensor has a valid name, a non-empty shape, exactly the tiled byte length of its format, a
-    power-of-two Hadamard block of at least 64 dividing `cols` iff its format is rotated (else `0`),
+    power-of-two Hadamard block of at least 64 dividing `cols` when rotated (`hq2Had`/`hq3Had`
+    mandatory; `hq4Tile` optional, allowing `0` or rotated `≥ 64`; `0` for all other formats),
     a tile-aligned offset, and lies inside an existing bank. -/
 def ValidTensor (target : TargetProfile) (banks : List VaBank) (t : LinferTensorEntry) : Prop :=
   ValidTensorName t.name ∧
@@ -50,6 +51,8 @@ def ValidTensor (target : TargetProfile) (banks : List VaBank) (t : LinferTensor
   0 < t.byteLen ∧
   (if isHadamardRotatedQuant t.fmt then
      t.hadBlock.isPowerOfTwo ∧ 64 ≤ t.hadBlock ∧ t.cols % t.hadBlock = 0
+   else if allowsOptionalHadamardQuant t.fmt then
+     t.hadBlock = 0 ∨ (t.hadBlock.isPowerOfTwo ∧ 64 ≤ t.hadBlock ∧ t.cols % t.hadBlock = 0)
    else t.hadBlock = 0) ∧
   t.inBankOffset % target.tileAlignBytes = 0 ∧
   ∃ b ∈ banks, b.bankId = t.bankId ∧ t.inBankOffset + t.byteLen ≤ b.totalBytes

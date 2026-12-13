@@ -14,6 +14,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define LINFER_PAGE 4096u
 #define LINFER_MAX_READ (1u << 20)
@@ -26,17 +31,33 @@ static lean_obj_res linfer_err(const char *what, int e) {
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 
+/* Apply the same cache policy to pack output, metadata and bank reads. */
+static int open_uncached(const char *path, int flags) {
+#if defined(__linux__) && defined(O_DIRECT)
+    return open(path, flags | O_DIRECT | O_CLOEXEC, 0600);
+#elif defined(__APPLE__)
+    int fd = open(path, flags | O_CLOEXEC, 0600);
+    if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == -1) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+#else
+    (void)path;
+    (void)flags;
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
 LEAN_EXPORT lean_obj_res linfer_odirect_open(b_lean_obj_arg path) {
     if (strlen(lean_string_cstr(path)) + 1 != lean_string_size(path))
         return linfer_err("path contains a NUL byte", EINVAL);
-#ifdef O_DIRECT
-    int fd = open(lean_string_cstr(path), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (fd < 0) return linfer_err("open(O_DIRECT) failed", errno);
+    int fd = open_uncached(lean_string_cstr(path), O_RDONLY);
+    if (fd < 0) return linfer_err("uncached open failed", errno);
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
-#else
-    (void)path;
-    return linfer_err("O_DIRECT unsupported on this platform", ENOTSUP);
-#endif
 }
 
 LEAN_EXPORT lean_obj_res linfer_odirect_size(uint32_t fd) {
@@ -73,14 +94,9 @@ LEAN_EXPORT lean_obj_res linfer_odirect_open_rw(b_lean_obj_arg path) {
     if (n == 0) return linfer_err("empty path", EINVAL);
     if (n + 1 != lean_string_size(path))
         return linfer_err("path contains a NUL byte", EINVAL);
-#ifdef O_DIRECT
-    int fd = open(s, O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC, 0600);
-    if (fd < 0) return linfer_err("open(O_RDWR|O_DIRECT) failed", errno);
+    int fd = open_uncached(s, O_RDWR | O_CREAT);
+    if (fd < 0) return linfer_err("uncached open failed", errno);
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
-#else
-    (void)path;
-    return linfer_err("O_DIRECT unsupported on this platform", ENOTSUP);
-#endif
 }
 
 LEAN_EXPORT lean_obj_res linfer_odirect_pwrite(uint32_t fd, uint64_t off, b_lean_obj_arg data) {
@@ -185,11 +201,9 @@ static void par_run(uint32_t want_nth, linfer_par_fn fn, const void *ctx) {
 }
 
 /* === Host FastRPC: dlopen("libcdsprpc.so") === */
-typedef struct { void *pv; size_t nLen; } cdsp_buf;
-typedef union { cdsp_buf buf; uint32_t h; uint64_t h64; } cdsp_arg;
+#include "linfer_bridge.h"
 typedef int (*cdsp_session_fn)(uint32_t, void *, uint32_t);
 typedef int (*cdsp_open_fn)(const char *, uint64_t *);
-typedef int (*cdsp_invoke_fn)(uint64_t, uint32_t, cdsp_arg *);
 typedef int (*cdsp_close_fn)(uint64_t);
 typedef void (*rpcmem_init_fn)(void);
 typedef void *(*rpcmem_alloc_fn)(int, uint32_t, int);
@@ -201,6 +215,193 @@ static cdsp_session_fn g_session; static cdsp_open_fn g_open;
 static cdsp_invoke_fn g_invoke; static cdsp_close_fn g_close;
 static rpcmem_alloc_fn g_rpcmem_alloc; static rpcmem_free_fn g_rpcmem_free;
 
+static pthread_mutex_t rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+static const char *bridge_path;
+#if defined(__GLIBC__) && defined(__linux__)
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+extern char **environ;
+static int bridge_sock = -1;
+static pid_t bridge_pid;
+static uint64_t bridge_handle;
+static uint8_t *maps[BR_SLOTS];
+static uint32_t lengths[BR_SLOTS];
+
+/* rpc_mu serializes allocation, invocation, release and session teardown. */
+static void bridge_stop(void) {
+    if (bridge_sock >= 0) close(bridge_sock);
+    bridge_sock = -1;
+    if (bridge_pid > 0) {
+        while (waitpid(bridge_pid, NULL, 0) < 0 && errno == EINTR) {}
+        bridge_pid = 0;
+    }
+    bridge_handle = 0;
+}
+
+static int exchange(BridgeMsg *m, int *out_fd) {
+    uint32_t op = m->op, slot = m->slot;
+    m->handle = bridge_handle;
+    ssize_t n;
+    do n = send(bridge_sock, m, sizeof(*m), MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+    if (n != sizeof(*m)) return -EPIPE;
+    struct iovec io = {m, sizeof(*m)};
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } buf;
+    struct msghdr hdr = {.msg_iov = &io, .msg_iovlen = 1,
+                         .msg_control = buf.data, .msg_controllen = sizeof(buf)};
+    do n = recvmsg(bridge_sock, &hdr, MSG_CMSG_CLOEXEC); while (n < 0 && errno == EINTR);
+    if (n <= 0) return -EPIPE;
+    int fd = -1, bad = hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC);
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&hdr); c; c = CMSG_NXTHDR(&hdr, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) { bad = 1; continue; }
+        size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t j = 0; j < count; ++j) {
+            int got;
+            memcpy(&got, CMSG_DATA(c) + j * sizeof(int), sizeof(int));
+            if (fd >= 0) { close(got); bad = 1; } else fd = got;
+        }
+    }
+    if (bad || n != sizeof(*m) || op != m->op || slot != m->slot ||
+        (op != BR_OPEN && m->handle != bridge_handle) ||
+        ((fd >= 0) != (out_fd && !m->rc))) {
+        if (fd >= 0) close(fd);
+        return -EPROTO;
+    }
+    if (out_fd) *out_fd = fd;
+    return m->rc;
+}
+
+static int bridge_open(const char *uri, uint64_t *h) {
+    BridgeMsg m = {.op = BR_OPEN};
+    if (strlen(uri) >= sizeof(m.uri)) return -EINVAL;
+    strcpy(m.uri, uri);
+    pthread_mutex_lock(&rpc_mu);
+    int pair[2], rc = -EBUSY;
+    if (bridge_sock >= 0) goto done;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) { rc = -errno; goto done; }
+    posix_spawn_file_actions_t actions;
+    rc = posix_spawn_file_actions_init(&actions);
+    if (!rc) {
+        rc = posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
+        int (*close_from)(posix_spawn_file_actions_t *, int) =
+            dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addclosefrom_np");
+        if (!rc) rc = close_from ? close_from(&actions, 4) : ENOSYS;
+        char *args[] = {"/system/bin/linker64", (char *)bridge_path, NULL};
+        pid_t pid;
+        if (!rc) rc = posix_spawn(&pid, args[0], &actions, NULL, args, environ);
+        if (!rc) bridge_pid = pid;
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(pair[1]);
+    if (rc) { close(pair[0]); goto done; }
+    bridge_sock = pair[0];
+    rc = exchange(&m, NULL);
+    if (!rc && !m.handle) rc = -EPROTO;
+    if (rc) bridge_stop();
+    else *h = bridge_handle = m.handle;
+done:
+    pthread_mutex_unlock(&rpc_mu);
+    return rc;
+}
+
+static int bridge_close(uint64_t h) {
+    pthread_mutex_lock(&rpc_mu);
+    int rc = -EINVAL;
+    if (h && h == bridge_handle) {
+        for (unsigned i = 0; i < BR_SLOTS; ++i)
+            if (maps[i]) { rc = -EBUSY; goto done; }
+        BridgeMsg m = {.op = BR_CLOSE};
+        rc = exchange(&m, NULL);
+        bridge_stop();
+    }
+done:
+    pthread_mutex_unlock(&rpc_mu);
+    return rc;
+}
+
+static int bridge_invoke(uint64_t h, uint32_t sc, cdsp_arg *a) {
+    pthread_mutex_lock(&rpc_mu);
+    int rc = -EINVAL;
+    if (h && h == bridge_handle && sc == 0x100u) {
+        BridgeMsg m = {.op = BR_PROBE};
+        rc = exchange(&m, NULL);
+        if (!rc) memcpy(a[0].buf.pv, m.probe, sizeof(m.probe));
+    }
+    pthread_mutex_unlock(&rpc_mu);
+    return rc;
+}
+
+static void *bridge_alloc(int heap, uint32_t flags, int bytes) {
+    (void)heap; (void)flags;
+    pthread_mutex_lock(&rpc_mu);
+    void *ptr = NULL;
+    for (unsigned i = 0; i < BR_SLOTS && bridge_handle; ++i) {
+        if (maps[i]) continue;
+        BridgeMsg m = {.op = BR_ALLOC, .slot = i, .bytes = bytes};
+        int fd;
+        if (exchange(&m, &fd)) break;
+        void *base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (base == MAP_FAILED) {
+            m.op = BR_FREE;
+            exchange(&m, NULL);
+        } else {
+            ptr = maps[i] = base;
+            lengths[i] = bytes;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&rpc_mu);
+    return ptr;
+}
+
+static void bridge_free(void *ptr) {
+    pthread_mutex_lock(&rpc_mu);
+    for (unsigned i = 0; i < BR_SLOTS; ++i) {
+        if (maps[i] != ptr) continue;
+        munmap(ptr, lengths[i]);
+        maps[i] = NULL;
+        BridgeMsg m = {.op = BR_FREE, .slot = i};
+        exchange(&m, NULL);
+        break;
+    }
+    pthread_mutex_unlock(&rpc_mu);
+}
+#endif
+
+/* One preposted Method 2 command per strip. The DSP acknowledges before return. */
+static int rpc_strip(uint64_t h, uint8_t *weights, uint32_t aligned_bytes, uint32_t off,
+                     const uint32_t meta[4], const float *x, float *y) {
+    uint8_t *base = weights - BR_CTRL;
+    DoorbellState *db = (DoorbellState *)base;
+    pthread_mutex_lock(&rpc_mu);
+    uint32_t seq = db->done_seq + 1;
+    db->magic = 0x4C494E46u;
+    db->cmd = 1;
+    db->fmt = meta[0]; db->rows = meta[1]; db->cols = meta[2]; db->had_block = meta[3];
+    db->w_off = off; db->x_off = aligned_bytes; db->y_off = aligned_bytes + BR_VECTOR;
+    memcpy(weights + db->x_off, x, meta[2] * sizeof(float));
+    __atomic_store_n(&db->seq, seq, __ATOMIC_RELEASE);
+    int rc = -EINVAL;
+#if defined(__GLIBC__) && defined(__linux__)
+    if (bridge_path) {
+        for (unsigned i = 0; i < BR_SLOTS; ++i) {
+            if (maps[i] != base || h != bridge_handle) continue;
+            BridgeMsg m = {.op = BR_STEP, .slot = i};
+            rc = exchange(&m, NULL);
+            break;
+        }
+    } else
+#endif
+    rc = bridge_step(g_invoke, h, base, aligned_bytes + BR_EXTRA);
+    if (!rc && __atomic_load_n(&db->done_seq, __ATOMIC_ACQUIRE) != seq) rc = -EIO;
+    if (!rc) rc = (int)db->rc;
+    if (!rc) memcpy(y, weights + aligned_bytes + BR_VECTOR, meta[1] * sizeof(float));
+    pthread_mutex_unlock(&rpc_mu);
+    return rc;
+}
+
 static lean_obj_res cdsp_miss(void) {
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("libcdsprpc.so unavailable")));
 }
@@ -210,6 +411,18 @@ static int cdsp_bind(void) {
     pthread_mutex_lock(&g_cdsp_mu);
     int ok = 0;
     if (!__atomic_load_n(&g_cdsp, __ATOMIC_RELAXED)) {
+#if defined(__GLIBC__) && defined(__linux__)
+        const char *path = getenv("LINFER_CDSP_BIONIC");
+        if (path && path[0] == '/') {
+            bridge_path = strdup(path);
+            if (!bridge_path) { pthread_mutex_unlock(&g_cdsp_mu); return -1; }
+            g_open = bridge_open; g_close = bridge_close; g_invoke = bridge_invoke;
+            g_rpcmem_alloc = bridge_alloc; g_rpcmem_free = bridge_free;
+            __atomic_store_n(&g_cdsp, &bridge_sock, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_cdsp_mu);
+            return 0;
+        }
+#endif
         void *so = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
         if (!so) { ok = -1; }
         else {
@@ -244,7 +457,7 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_open(b_lean_obj_arg uri_obj) {
     if (n + 1 != lean_string_size(uri_obj)) return linfer_err("CDSP URI contains a NUL byte", EINVAL);
     if (cdsp_bind() != 0) return cdsp_miss();
     struct { int d; int e; } req = {3, 1};
-    int rc = g_session(2, &req, 8);
+    int rc = bridge_path ? 0 : g_session(2, &req, 8);
     if (rc) return cdsp_rc(rc);
     uint64_t h64 = 0;
     if ((rc = g_open(uri, &h64))) return cdsp_rc(rc);
@@ -354,9 +567,8 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     if (n == 0 || n + 1 != lean_string_size(path)) return linfer_err("invalid bank path", EINVAL);
     if (file_off % LINFER_PAGE != 0 || byte_len == 0 || byte_len > (16ULL << 30))
         return linfer_err("invalid bank offset or byte_len", EINVAL);
-#ifdef O_DIRECT
-    int fd = open(s, O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (fd < 0) return linfer_err("bank open(O_DIRECT) failed", errno);
+    int fd = open_uncached(s, O_RDONLY);
+    if (fd < 0) return linfer_err("uncached open failed", errno);
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 0) {
         int e = errno; close(fd); return linfer_err("bank fstat failed", e ? e : EINVAL);
@@ -368,10 +580,17 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     uint8_t *ptr = NULL; int is_rpc = 0;
     if (!paged) {
         uint64_t alen = (byte_len + 4095ULL) & ~4095ULL;
-        if (cdsp_h64 != 0 && alen <= (1850ULL << 20) && cdsp_bind() == 0 && g_rpcmem_alloc && g_rpcmem_free) {
-            ptr = (uint8_t *)g_rpcmem_alloc(25, 1u, (int)alen);
-            if (!ptr) ptr = (uint8_t *)g_rpcmem_alloc(25, 0u, (int)alen);
-            if (ptr) is_rpc = 1;
+        if (cdsp_h64 != 0 && alen + BR_EXTRA <= BR_LIMIT && cdsp_bind() == 0 && g_rpcmem_alloc && g_rpcmem_free) {
+            uint8_t *base = g_rpcmem_alloc(25, 1u, (int)alen + BR_EXTRA);
+            if (!base && !bridge_path) base = g_rpcmem_alloc(25, 0u, (int)alen + BR_EXTRA);
+            if (base) {
+                memset(base, 0, BR_CTRL);
+                ptr = base + BR_CTRL;
+                is_rpc = 1;
+            } else if (bridge_path) {
+                close(fd);
+                return linfer_err("DMA-BUF bank allocation failed", ENOMEM);
+            }
         }
         if (!ptr) {
             int rc = posix_memalign((void **)&ptr, LINFER_PAGE, (size_t)alen);
@@ -381,7 +600,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
         int rrc = odirect_read_span(fd, file_off, fsz, ptr, byte_len);
         close(fd); fd = -1;
         if (rrc != 0) {
-            if (is_rpc) g_rpcmem_free(ptr); else free(ptr);
+            if (is_rpc) g_rpcmem_free(ptr - BR_CTRL); else free(ptr);
             return linfer_err("bank O_DIRECT preload failed", rrc);
         }
     }
@@ -397,12 +616,8 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     }
     pthread_mutex_unlock(&g_bank_mu);
     if (fd >= 0) close(fd);
-    if (ptr) { if (is_rpc) g_rpcmem_free(ptr); else free(ptr); }
+    if (ptr) { if (is_rpc) g_rpcmem_free(ptr - BR_CTRL); else free(ptr); }
     return linfer_err("bank table full", ENOMEM);
-#else
-    (void)file_off; (void)byte_len; (void)cdsp_h64; (void)paged;
-    return linfer_err("O_DIRECT unsupported", ENOTSUP);
-#endif
 }
 
 LEAN_EXPORT lean_obj_res linfer_bank_close(uint64_t bank_id) {
@@ -420,7 +635,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_close(uint64_t bank_id) {
     b->ptr = NULL; b->fd = -1; b->in_use = 0; b->closing = 0; b->gen++;
     pthread_mutex_unlock(&g_bank_mu);
     if (fd >= 0) close(fd);
-    if (ptr) { if (is_rpc && g_rpcmem_free) g_rpcmem_free(ptr); else free(ptr); }
+    if (ptr) { if (is_rpc && g_rpcmem_free) g_rpcmem_free(ptr - BR_CTRL); else free(ptr); }
     return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -478,6 +693,45 @@ LEAN_EXPORT lean_obj_res linfer_bank_read_f32(uint64_t bank_id, uint64_t in_bank
     return lean_io_result_mk_ok(ba);
 }
 
+static uint64_t g_byte_expand[256];
+static int g_use_avx2 = 0;
+static pthread_once_t g_gemm_once = PTHREAD_ONCE_INIT;
+
+static void gemm_init_once(void) {
+    for (uint32_t b = 0; b < 256u; b++) {
+        uint64_t v = 0;
+        for (uint32_t j = 0; j < 8u; j++) v |= (uint64_t)((b >> j) & 1u) << (8u * j);
+        g_byte_expand[b] = v;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (__builtin_cpu_supports("avx2")) g_use_avx2 = 1;
+#endif
+}
+
+static inline void unpack_group64(const uint8_t *gp, uint32_t cdsp_fmt, uint32_t bits, uint8_t *u64) {
+    if (cdsp_fmt == 1u) {
+        for (uint32_t i = 0; i < 32u; i++) {
+            uint8_t v = gp[i];
+            u64[2u * i] = v & 0x0Fu;
+            u64[2u * i + 1u] = v >> 4;
+        }
+    } else {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        for (uint32_t by = 0; by < 8u; by++) {
+            uint64_t acc8 = 0;
+            for (uint32_t p = 0; p < bits; p++) acc8 |= g_byte_expand[gp[8u * p + by]] << p;
+            memcpy(u64 + 8u * by, &acc8, 8u);
+        }
+#else
+        for (uint32_t k = 0; k < 64u; k++) {
+            uint32_t by = k >> 3, bi = k & 7u, u = 0u;
+            for (uint32_t p = 0; p < bits; p++) u |= (((uint32_t)gp[8u * p + by] >> bi) & 1u) << p;
+            u64[k] = (uint8_t)u;
+        }
+#endif
+    }
+}
+
 LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_bank_off, uint32_t fmt_tag, uint32_t rows, uint32_t cols, uint32_t had_block, uint32_t row_idx) {
     if (!rows || rows > (1u << 24) || !cols || cols > 65536u || row_idx >= rows)
         return linfer_err("invalid embed_row args", EINVAL);
@@ -487,6 +741,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_ban
         return linfer_bank_read_f32(bank_id, in_bank_off + delta, cols, fmt_tag);
     }
     if (fmt_tag > 3u) return linfer_err("unsupported embed fmt_tag", EINVAL);
+    pthread_once(&g_gemm_once, gemm_init_once);
     uint32_t cdsp_fmt = 3u - fmt_tag;
     uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
     float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
@@ -510,23 +765,14 @@ LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_ban
     } else rt_ptr = b->ptr + rt_off;
     float *row_pad = (float *)calloc(pad_cols, sizeof(float));
     if (!row_pad) { if (tmp) free(tmp); bank_release(b); return linfer_err("calloc failed", ENOMEM); }
+    uint8_t u64[64];
     for (uint32_t cg = 0; cg < col_tiles; cg++) {
         const uint8_t *st = rt_ptr + (size_t)cg * total_st, *gp = st + lr * gb;
         uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
         float sc = host_fp16_to_f32(sb), *dst = row_pad + (cg << 6);
-        if (cdsp_fmt == 1u) {
-            for (uint32_t i = 0; i < 32u; i++) {
-                dst[2u * i] = sc * ((float)(gp[i] & 0x0Fu) + offset);
-                dst[2u * i + 1u] = sc * ((float)(gp[i] >> 4) + offset);
-            }
-        } else {
-            for (uint32_t k = 0; k < 64u; k++) {
-                uint32_t by = k >> 3, bi = k & 7u, u = 0u;
-                for (uint32_t p = 0; p < bits; p++) u |= (((uint32_t)gp[8u * p + by] >> bi) & 1u) << p;
-                dst[k] = sc * ((float)u + offset);
-            }
-        }
-        if (had_block == 64u && fmt_tag <= 1u) host_fwht64(dst);
+        unpack_group64(gp, cdsp_fmt, bits, u64);
+        for (uint32_t k = 0; k < 64u; k++) dst[k] = sc * ((float)u64[k] + offset);
+        if (had_block == 64u && fmt_tag <= 2u) host_fwht64(dst);
     }
     if (tmp) free(tmp);
     bank_release(b);
@@ -543,6 +789,85 @@ typedef struct {
     const int8_t *xq_all;
     float *y_out;
 } HostGemmCtx;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static inline int32_t hsum256_epi32_avx2(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+__attribute__((target("avx2")))
+static void host_gemm_quant_range_avx2(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
+    uint32_t ct = c->col_tiles, tst = c->total_st, gb = c->gb, pb = c->pb, bits = c->bits;
+    const __m256i ones = _mm256_set1_epi16(1), m7 = _mm256_set1_epi8(0x7F), m6 = _mm256_set1_epi8(0x40);
+    uint8_t u64[64] __attribute__((aligned(32)));
+    for (uint32_t r = r0; r < r1; r++) {
+        uint32_t rt = r >> 6, lr = r & 63u;
+        float acc[16];
+        for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16u) {
+            uint32_t mb = (c->m_tok - m0 < 16u) ? (c->m_tok - m0) : 16u;
+            for (uint32_t m = 0; m < mb; m++) acc[m] = 0.f;
+            for (uint32_t cg = 0; cg < ct; cg++) {
+                const uint8_t *st = c->w_ptr + (size_t)(rt * ct + cg) * tst, *gp = st + lr * gb;
+                uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
+                float sc = host_fp16_to_f32(sb);
+                unpack_group64(gp, c->cdsp_fmt, bits, u64);
+                __m256i u0 = _mm256_load_si256((const __m256i *)u64);
+                __m256i u1 = _mm256_load_si256((const __m256i *)(u64 + 32));
+                if (bits <= 4u) {
+                    for (uint32_t m = 0; m < mb; m++) {
+                        size_t idx = (size_t)(m0 + m) * ct + cg;
+                        const int8_t *xq = c->xq_all + idx * 64u;
+                        __m256i x0 = _mm256_loadu_si256((const __m256i *)xq);
+                        __m256i x1 = _mm256_loadu_si256((const __m256i *)(xq + 32));
+                        __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, x0), ones);
+                        __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, x1), ones);
+                        int32_t dot = hsum256_epi32_avx2(_mm256_add_epi32(p0, p1));
+                        acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
+                    }
+                } else {
+                    __m256i lo0 = _mm256_and_si256(u0, m7), lo1 = _mm256_and_si256(u1, m7);
+                    __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(u0, 1), m6);
+                    __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(u1, 1), m6);
+                    for (uint32_t m = 0; m < mb; m++) {
+                        size_t idx = (size_t)(m0 + m) * ct + cg;
+                        const int8_t *xq = c->xq_all + idx * 64u;
+                        __m256i x0 = _mm256_loadu_si256((const __m256i *)xq);
+                        __m256i x1 = _mm256_loadu_si256((const __m256i *)(xq + 32));
+                        __m256i sl = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(lo0, x0), ones),
+                                                      _mm256_madd_epi16(_mm256_maddubs_epi16(lo1, x1), ones));
+                        __m256i sh = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(hi0, x0), ones),
+                                                      _mm256_madd_epi16(_mm256_maddubs_epi16(hi1, x1), ones));
+                        int32_t dot = hsum256_epi32_avx2(_mm256_add_epi32(sl, _mm256_slli_epi32(sh, 1)));
+                        acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
+                    }
+                }
+            }
+            for (uint32_t m = 0; m < mb; m++) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
+        }
+    }
+}
+#endif
+
+#if defined(__aarch64__)
+static inline int32_t dot64_u7_i8_neon(const uint8_t *u, const int8_t *x) {
+    int8x16_t u0 = vreinterpretq_s8_u8(vld1q_u8(u)), u1 = vreinterpretq_s8_u8(vld1q_u8(u + 16));
+    int8x16_t u2 = vreinterpretq_s8_u8(vld1q_u8(u + 32)), u3 = vreinterpretq_s8_u8(vld1q_u8(u + 48));
+    int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16), x2 = vld1q_s8(x + 32), x3 = vld1q_s8(x + 48);
+    int16x8_t p01 = vmlal_s8(vmull_s8(vget_low_s8(u0), vget_low_s8(x0)), vget_high_s8(u0), vget_high_s8(x0));
+    int16x8_t p23 = vmlal_s8(vmull_s8(vget_low_s8(u1), vget_low_s8(x1)), vget_high_s8(u1), vget_high_s8(x1));
+    int16x8_t p45 = vmlal_s8(vmull_s8(vget_low_s8(u2), vget_low_s8(x2)), vget_high_s8(u2), vget_high_s8(x2));
+    int16x8_t p67 = vmlal_s8(vmull_s8(vget_low_s8(u3), vget_low_s8(x3)), vget_high_s8(u3), vget_high_s8(x3));
+    int32x4_t acc = vpaddlq_s16(p01);
+    acc = vpadalq_s16(acc, p23);
+    acc = vpadalq_s16(acc, p45);
+    acc = vpadalq_s16(acc, p67);
+    return vaddvq_s32(acc);
+}
+#endif
 
 static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
     const HostGemmCtx *c = (const HostGemmCtx *)vctx;
@@ -572,7 +897,11 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
         }
         return;
     }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (g_use_avx2) { host_gemm_quant_range_avx2(c, r0, r1); return; }
+#endif
     uint32_t ct = c->col_tiles, tst = c->total_st, gb = c->gb, pb = c->pb, bits = c->bits;
+    uint8_t u64[64] __attribute__((aligned(16)));
     for (uint32_t r = r0; r < r1; r++) {
         uint32_t rt = r >> 6, lr = r & 63u;
         float acc[16];
@@ -583,37 +912,71 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
                 const uint8_t *st = c->w_ptr + (size_t)(rt * ct + cg) * tst, *gp = st + lr * gb;
                 uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
                 float sc = host_fp16_to_f32(sb);
-                if (c->cdsp_fmt == 1u) {
+                unpack_group64(gp, c->cdsp_fmt, bits, u64);
+#if defined(__aarch64__)
+                if (bits <= 4u) {
                     for (uint32_t m = 0; m < mb; m++) {
                         size_t idx = (size_t)(m0 + m) * ct + cg;
-                        const int8_t *xq = c->xq_all + idx * 64u;
-                        int32_t dot = 0;
-                        for (uint32_t i = 0; i < 32u; i++)
-                            dot += (int32_t)(gp[i] & 0x0Fu) * xq[2u * i] + (int32_t)(gp[i] >> 4) * xq[2u * i + 1u];
+                        int32_t dot = dot64_u7_i8_neon(u64, c->xq_all + idx * 64u);
                         acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
                     }
                 } else {
+                    uint8_t lo[64], hi[64];
+                    uint8x16_t m7 = vdupq_n_u8(0x7Fu), m6 = vdupq_n_u8(0x40u);
+                    for (uint32_t o = 0; o < 64u; o += 16u) {
+                        uint8x16_t uv = vld1q_u8(u64 + o);
+                        vst1q_u8(lo + o, vandq_u8(uv, m7));
+                        vst1q_u8(hi + o, vandq_u8(vshrq_n_u8(uv, 1), m6));
+                    }
                     for (uint32_t m = 0; m < mb; m++) {
                         size_t idx = (size_t)(m0 + m) * ct + cg;
                         const int8_t *xq = c->xq_all + idx * 64u;
-                        int32_t dot = 0;
-                        for (uint32_t p = 0; p < bits; p++) {
-                            int32_t part = 0;
-                            for (uint32_t b = 0; b < 8u; b++) {
-                                uint8_t byte = gp[8u * p + b];
-                                const int8_t *xb = xq + 8u * b;
-                                part += ((byte >> 0) & 1) * xb[0] + ((byte >> 1) & 1) * xb[1] +
-                                        ((byte >> 2) & 1) * xb[2] + ((byte >> 3) & 1) * xb[3] +
-                                        ((byte >> 4) & 1) * xb[4] + ((byte >> 5) & 1) * xb[5] +
-                                        ((byte >> 6) & 1) * xb[6] + ((byte >> 7) & 1) * xb[7];
-                            }
-                            dot += (int32_t)((uint32_t)part << p);
-                        }
+                        int32_t dot = dot64_u7_i8_neon(lo, xq) + (dot64_u7_i8_neon(hi, xq) << 1);
                         acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
                     }
                 }
+#else
+                for (uint32_t m = 0; m < mb; m++) {
+                    size_t idx = (size_t)(m0 + m) * ct + cg;
+                    const int8_t *xq = c->xq_all + idx * 64u;
+                    int32_t dot = 0;
+                    for (uint32_t k = 0; k < 64u; k++) dot += (int32_t)u64[k] * (int32_t)xq[k];
+                    acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
+                }
+#endif
             }
             for (uint32_t m = 0; m < mb; m++) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
+        }
+    }
+}
+
+static void quant_act_tiles(const float *x_in, uint32_t m_tok, uint32_t cols, uint32_t do_fwht, float offset, int8_t *xq_all, float *xs_all, float *bias_all, float *x_work) {
+    uint32_t pad_cols = (cols + 63u) & ~63u, ct = pad_cols >> 6;
+    for (uint32_t m = 0; m < m_tok; m++) {
+        if (pad_cols > cols) memset(x_work + cols, 0, (size_t)(pad_cols - cols) * 4u);
+        memcpy(x_work, x_in + (size_t)m * cols, (size_t)cols * 4u);
+        if (do_fwht) for (uint32_t cg = 0; cg < ct; cg++) host_fwht64(x_work + (cg << 6));
+        for (uint32_t cg = 0; cg < ct; cg++) {
+            const float *xg = x_work + (cg << 6);
+            float amax = 0.f;
+            for (uint32_t i = 0; i < 64u; i++) {
+                float v = xg[i]; if (!(v == v)) v = 0.f;
+                float a = v < 0.f ? -v : v; if (a > amax) amax = a;
+            }
+            if (!(amax <= 3.4e38f)) amax = 3.4e38f;
+            float xs = amax / 127.f, inv = (xs > 0.f) ? (1.f / xs) : 0.f;
+            if (xs == 0.f) xs = 1.f;
+            int32_t sx = 0;
+            int8_t *xq = xq_all + ((size_t)m * ct + cg) * 64u;
+            for (uint32_t i = 0; i < 64u; i++) {
+                float v = xg[i]; if (!(v == v)) v = 0.f;
+                float q = v * inv;
+                if (q > 127.f) q = 127.f; else if (q < -128.f) q = -128.f;
+                int8_t qi = (int8_t)(q >= 0.f ? (int)(q + 0.5f) : (int)(q - 0.5f));
+                xq[i] = qi; sx += qi;
+            }
+            size_t idx = (size_t)m * ct + cg;
+            xs_all[idx] = xs; bias_all[idx] = offset * (float)sx * xs;
         }
     }
 }
@@ -623,6 +986,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     if (!m_tokens || m_tokens > 4096u || !rows || rows > 300000u || !cols || cols > 65536u)
         return linfer_err("gemm shape rejected", EINVAL);
     if (fmt_tag > 6u || fmt_tag == 4u) return linfer_err("unsupported gemm fmt_tag", EINVAL);
+    pthread_once(&g_gemm_once, gemm_init_once);
     uint64_t x_need = (uint64_t)m_tokens * cols * 4u, y_need = (uint64_t)m_tokens * rows * 4u;
     if (lean_sarray_size(x_obj) != x_need) return linfer_err("x_f32 byte length mismatch", EINVAL);
     uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
@@ -663,16 +1027,10 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
             memcpy(x_pad, x_in + (size_t)m * cols, (size_t)cols * 4u);
             for (uint32_t r0 = 0; r0 < pad_rows; r0 += 65536u) {
                 uint32_t sr = (pad_rows - r0 < 65536u) ? (pad_rows - r0) : 65536u;
-                uint64_t sw = (uint64_t)(sr >> 6) * ct * tst;
-                uint32_t meta[4] = { cdsp_fmt, sr, pad_cols, (had_block == 64u && fmt_tag <= 1u) ? 64u : 0u };
-                uint64_t ticks = 0;
-                cdsp_arg pra[5]; memset(pra, 0, sizeof pra);
-                pra[0].buf.pv = meta; pra[0].buf.nLen = sizeof meta;
-                pra[1].buf.pv = (void *)(w_ptr + (uint64_t)(r0 >> 6) * ct * tst); pra[1].buf.nLen = (size_t)sw;
-                pra[2].buf.pv = x_pad; pra[2].buf.nLen = (size_t)pad_cols * 4u;
-                pra[3].buf.pv = y_strip; pra[3].buf.nLen = (size_t)sr * 4u;
-                pra[4].buf.pv = &ticks; pra[4].buf.nLen = sizeof ticks;
-                int rc = g_invoke(cdsp_h64, (1u << 24) | (3u << 16) | (2u << 8), pra);
+                uint32_t meta[4] = { cdsp_fmt, sr, pad_cols, (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u };
+                uint32_t aligned_bytes = (uint32_t)((b->byte_len + 4095u) & ~4095ULL);
+                uint32_t off = (uint32_t)(in_bank_off + (uint64_t)(r0 >> 6) * ct * tst);
+                int rc = rpc_strip(cdsp_h64, b->ptr, aligned_bytes, off, meta, x_pad, y_strip);
                 if (rc != 0) {
                     free(x_pad); free(y_strip); free(tmp_w); bank_release(b); lean_dec_ref(y_ba);
                     return cdsp_rc(rc);
@@ -698,34 +1056,8 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
             free(tmp_w); bank_release(b); lean_dec_ref(y_ba);
             return linfer_err("host gemm quant alloc failed", ENOMEM);
         }
-        for (uint32_t m = 0; m < m_tokens; m++) {
-            memset(x_work, 0, (size_t)pad_cols * 4u);
-            memcpy(x_work, x_in + (size_t)m * cols, (size_t)cols * 4u);
-            if (had_block == 64u && fmt_tag <= 1u)
-                for (uint32_t cg = 0; cg < ct; cg++) host_fwht64(x_work + (cg << 6));
-            for (uint32_t cg = 0; cg < ct; cg++) {
-                const float *xg = x_work + (cg << 6);
-                float amax = 0.f;
-                for (uint32_t i = 0; i < 64u; i++) {
-                    float v = xg[i]; if (!(v == v)) v = 0.f;
-                    float a = v < 0.f ? -v : v; if (a > amax) amax = a;
-                }
-                if (!(amax <= 3.4e38f)) amax = 3.4e38f;
-                float xs = amax / 127.f, inv = (xs > 0.f) ? (1.f / xs) : 0.f;
-                if (xs == 0.f) xs = 1.f;
-                int32_t sx = 0;
-                int8_t *xq = xq_all + ((size_t)m * ct + cg) * 64u;
-                for (uint32_t i = 0; i < 64u; i++) {
-                    float v = xg[i]; if (!(v == v)) v = 0.f;
-                    float q = v * inv;
-                    if (q > 127.f) q = 127.f; else if (q < -128.f) q = -128.f;
-                    int8_t qi = (int8_t)(q >= 0.f ? (int)(q + 0.5f) : (int)(q - 0.5f));
-                    xq[i] = qi; sx += qi;
-                }
-                size_t idx = (size_t)m * ct + cg;
-                xs_all[idx] = xs; bias_all[idx] = offset * (float)sx * xs;
-            }
-        }
+        quant_act_tiles(x_in, m_tokens, cols, (had_block == 64u && fmt_tag <= 2u) ? 1u : 0u,
+                        offset, xq_all, xs_all, bias_all, x_work);
         free(x_work);
     }
 
@@ -996,4 +1328,360 @@ LEAN_EXPORT lean_obj_res linfer_telemetry_get(uint32_t tag) {
     lean_object *ba = lean_alloc_sarray(1, 12u, 12u);
     memcpy(lean_sarray_cptr(ba), snap, 12u);
     return lean_io_result_mk_ok(ba);
+}
+
+/* === Unboxed Hyper-Connections, Causal Conv1d, and Parallel Routed MoE === */
+typedef struct {
+    uint32_t op, m_tok, hc, dim;
+    float eps;
+    const float *a, *b, *c;
+    float *out;
+} HyperOpCtx;
+
+static void hyper_op_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    const HyperOpCtx *x = (const HyperOpCtx *)vctx;
+    uint32_t hc = x->hc, dim = x->dim, hcw = hc * dim;
+    float hcf = (float)hc, inv_hc = 1.f / hcf;
+    if (x->op == 0u) {
+        uint32_t tot = x->m_tok * hc, per = (tot + nth - 1u) / nth;
+        uint32_t g0 = tid * per, g1 = (g0 + per < tot) ? (g0 + per) : tot;
+        for (uint32_t g = g0; g < g1; g++) {
+            uint32_t s = g % hc;
+            const float *src = x->a + (size_t)g * dim, *w = x->b + (size_t)s * dim;
+            float *dst = x->out + (size_t)g * dim, ss = 0.f;
+            for (uint32_t i = 0; i < dim; i++) ss += src[i] * src[i];
+            float inv = 1.f / sqrtf(ss / (float)dim + x->eps);
+            for (uint32_t i = 0; i < dim; i++) dst[i] = src[i] * inv * (1.f + w[i]);
+        }
+    } else if (x->op == 1u) {
+        uint32_t per = (x->m_tok + nth - 1u) / nth;
+        uint32_t m0 = tid * per, m1 = (m0 + per < x->m_tok) ? (m0 + per) : x->m_tok;
+        for (uint32_t m = m0; m < m1; m++) {
+            const float *nr = x->a + (size_t)m * hcw, *up = x->b + (size_t)m * hcw;
+            float *dst = x->out + (size_t)m * dim;
+            for (uint32_t i = 0; i < dim; i++) dst[i] = 0.f;
+            for (uint32_t s = 0; s < hc; s++) {
+                const float *ns = nr + (size_t)s * dim, *us = up + (size_t)s * dim;
+                for (uint32_t i = 0; i < dim; i++)
+                    dst[i] += (1.f / (1.f + expf(-us[i]))) * ns[i];
+            }
+            for (uint32_t i = 0; i < dim; i++) dst[i] *= inv_hc;
+        }
+    } else if (x->op == 2u) {
+        uint32_t per = (x->m_tok + nth - 1u) / nth;
+        uint32_t m0 = tid * per, m1 = (m0 + per < x->m_tok) ? (m0 + per) : x->m_tok;
+        for (uint32_t m = m0; m < m1; m++) {
+            const float *hy = x->a + (size_t)m * hcw, *br = x->b + (size_t)m * dim, *ij = x->c + (size_t)m * hc;
+            float *dst = x->out + (size_t)m * hcw;
+            for (uint32_t s = 0; s < hc; s++) {
+                float ws = 2.f / (1.f + expf(-ij[s] * inv_hc));
+                const float *hs = hy + (size_t)s * dim;
+                float *ds = dst + (size_t)s * dim;
+                for (uint32_t i = 0; i < dim; i++) ds[i] = hs[i] + ws * br[i];
+            }
+        }
+    }
+}
+
+LEAN_EXPORT lean_obj_res linfer_hyper_op(uint32_t op, uint32_t m_tok, uint32_t hc, uint32_t dim, double eps, b_lean_obj_arg a_obj, b_lean_obj_arg b_obj, b_lean_obj_arg c_obj) {
+    if (!lean_is_sarray(a_obj) || !lean_is_sarray(b_obj) || !lean_is_sarray(c_obj))
+        return linfer_err("hyper_op arg is not ByteArray", EINVAL);
+    if (op > 5u || !m_tok || m_tok > 4096u || !hc || hc > 16u || !dim || dim > 65536u)
+        return linfer_err("hyper_op shape rejected", EINVAL);
+    uint64_t hcw = (uint64_t)hc * dim, md = (uint64_t)m_tok * dim, mhcw = (uint64_t)m_tok * hcw;
+    uint64_t out_elems = 0;
+    if (op == 0u) {
+        if (!(eps > 0.0) || lean_sarray_size(a_obj) != mhcw * 4ULL || lean_sarray_size(b_obj) != hcw * 4ULL)
+            return linfer_err("hyper_op(0) byte size mismatch", EINVAL);
+        out_elems = mhcw;
+    } else if (op == 1u) {
+        if (lean_sarray_size(a_obj) != mhcw * 4ULL || lean_sarray_size(b_obj) != mhcw * 4ULL)
+            return linfer_err("hyper_op(1) byte size mismatch", EINVAL);
+        out_elems = md;
+    } else if (op == 2u) {
+        if (lean_sarray_size(a_obj) != mhcw * 4ULL || lean_sarray_size(b_obj) != md * 4ULL ||
+            lean_sarray_size(c_obj) != (uint64_t)m_tok * hc * 4ULL)
+            return linfer_err("hyper_op(2) byte size mismatch", EINVAL);
+        out_elems = mhcw;
+    } else if (op == 3u) {
+        if (lean_sarray_size(a_obj) != md * 4ULL) return linfer_err("hyper_op(3) byte size mismatch", EINVAL);
+        out_elems = md;
+    } else if (op == 4u) {
+        if (lean_sarray_size(a_obj) != md * 4ULL || lean_sarray_size(b_obj) != md * 4ULL)
+            return linfer_err("hyper_op(4) byte size mismatch", EINVAL);
+        out_elems = md;
+    } else {
+        if (lean_sarray_size(a_obj) != mhcw * 4ULL || lean_sarray_size(b_obj) != md * 4ULL)
+            return linfer_err("hyper_op(5) byte size mismatch", EINVAL);
+        out_elems = mhcw;
+    }
+    size_t out_bytes = (size_t)(out_elems * 4ULL);
+    lean_object *out_ba = lean_alloc_sarray(1, out_bytes, out_bytes);
+    const float *a = (const float *)lean_sarray_cptr(a_obj), *b = (const float *)lean_sarray_cptr(b_obj);
+    const float *c = (const float *)lean_sarray_cptr(c_obj);
+    float *out = (float *)lean_sarray_cptr(out_ba);
+    if (op <= 2u) {
+        HyperOpCtx ctx = { op, m_tok, hc, dim, (float)eps, a, b, c, out };
+        par_run((op == 0u) ? (m_tok * hc) : m_tok, hyper_op_par, &ctx);
+    } else if (op == 3u) {
+        float inv_hc = 1.f / (float)hc;
+        for (size_t i = 0; i < (size_t)md; i++) { float v = a[i] * inv_hc; out[i] = v / (1.f + expf(-v)); }
+    } else if (op == 4u) {
+        for (size_t i = 0; i < (size_t)md; i++) { float g = a[i]; out[i] = (g / (1.f + expf(-g))) * b[i]; }
+    } else {
+        for (uint32_t m = 0; m < m_tok; m++)
+            for (uint32_t s = 0; s < hc; s++)
+                for (uint32_t i = 0; i < dim; i++)
+                    out[((size_t)m * hc + s) * dim + i] = a[((size_t)m * hc + s) * dim + i] + b[(size_t)m * dim + i];
+    }
+    return lean_io_result_mk_ok(out_ba);
+}
+
+typedef struct {
+    uint32_t m_tok, ch, ker, dil, silu, hist_need, h_steps;
+    const float *hist, *x, *w;
+    float *out;
+} Conv1dCtx;
+
+static inline float conv_seq_at(const Conv1dCtx *c, uint32_t t, uint32_t col) {
+    if (t < c->hist_need) {
+        if (t + c->h_steps < c->hist_need) return 0.f;
+        return c->hist[(size_t)(t + c->h_steps - c->hist_need) * c->ch + col];
+    }
+    return c->x[(size_t)(t - c->hist_need) * c->ch + col];
+}
+
+static void conv1d_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    const Conv1dCtx *c = (const Conv1dCtx *)vctx;
+    uint32_t per = (c->ch + nth - 1u) / nth;
+    uint32_t c0 = tid * per, c1 = (c0 + per < c->ch) ? (c0 + per) : c->ch;
+    for (uint32_t m = 0; m < c->m_tok; m++) {
+        uint32_t cur = c->hist_need + m;
+        float *dst = c->out + (size_t)m * c->ch;
+        for (uint32_t col = c0; col < c1; col++) {
+            const float *wc = c->w + (size_t)col * c->ker;
+            float acc = 0.f;
+            for (uint32_t k = 0; k < c->ker; k++)
+                acc += conv_seq_at(c, cur - (c->ker - 1u - k) * c->dil, col) * wc[k];
+            dst[col] = c->silu ? (acc / (1.f + expf(-acc))) : acc;
+        }
+    }
+}
+
+LEAN_EXPORT lean_obj_res linfer_causal_conv1d(uint32_t m_tok, uint32_t ch, uint32_t ker, uint32_t dil, uint32_t silu, b_lean_obj_arg hist_obj, b_lean_obj_arg x_obj, b_lean_obj_arg w_obj) {
+    if (!lean_is_sarray(hist_obj) || !lean_is_sarray(x_obj) || !lean_is_sarray(w_obj))
+        return linfer_err("causal_conv1d arg is not ByteArray", EINVAL);
+    if (!m_tok || m_tok > 4096u || !ch || ch > 65536u || !ker || ker > 16u || !dil || dil > 16u)
+        return linfer_err("causal_conv1d shape rejected", EINVAL);
+    uint64_t row_b = (uint64_t)ch * 4ULL, h_b = lean_sarray_size(hist_obj);
+    if (h_b % row_b != 0ULL || (h_b / row_b) > 256ULL)
+        return linfer_err("causal_conv1d hist size rejected", EINVAL);
+    if (lean_sarray_size(x_obj) != (uint64_t)m_tok * row_b || lean_sarray_size(w_obj) != (uint64_t)ch * ker * 4ULL)
+        return linfer_err("causal_conv1d x/w byte size mismatch", EINVAL);
+    uint32_t hist_need = (ker - 1u) * dil, h_steps = (uint32_t)(h_b / row_b);
+    size_t out_bytes = (size_t)((uint64_t)(m_tok + hist_need) * row_b);
+    lean_object *out_ba = lean_alloc_sarray(1, out_bytes, out_bytes);
+    float *out = (float *)lean_sarray_cptr(out_ba), *nhist = out + (size_t)m_tok * ch;
+    Conv1dCtx ctx = { m_tok, ch, ker, dil, silu ? 1u : 0u, hist_need, h_steps,
+                      (const float *)lean_sarray_cptr(hist_obj), (const float *)lean_sarray_cptr(x_obj),
+                      (const float *)lean_sarray_cptr(w_obj), out };
+    par_run((ch >= 256u) ? (ch / 64u) : 1u, conv1d_par, &ctx);
+    for (uint32_t t = 0; t < hist_need; t++) {
+        uint32_t st = m_tok + t;
+        for (uint32_t col = 0; col < ch; col++) nhist[(size_t)t * ch + col] = conv_seq_at(&ctx, st, col);
+    }
+    return lean_io_result_mk_ok(out_ba);
+}
+
+typedef struct {
+    const LinferBank *b_gu, *b_dn;
+    uint64_t gu_off, dn_off, gu_one, dn_one;
+    uint32_t fmt_tag, cdsp_fmt, bits, gb, pb, tst, do_fwht, h_dim, ei, num_active;
+    float offset;
+    const uint32_t *active_eids, *hit_off, *hit_m;
+    const int8_t *xq_in;
+    const float *xs_in, *bias_in;
+    float *hit_dn_out;
+    int err_rc;
+} MoeRoutedCtx;
+
+static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    MoeRoutedCtx *c = (MoeRoutedCtx *)vctx;
+    uint32_t per = (c->num_active + nth - 1u) / nth;
+    uint32_t a0 = tid * per, a1 = (a0 + per < c->num_active) ? (a0 + per) : c->num_active;
+    if (a0 >= a1) return;
+    uint32_t gu_rows = 2u * c->ei, ct_h = c->h_dim >> 6, ct_ei = c->ei >> 6;
+    uint32_t max_hm = 0;
+    for (uint32_t ai = a0; ai < a1; ai++) {
+        uint32_t eid = c->active_eids[ai], hm = c->hit_off[eid + 1u] - c->hit_off[eid];
+        if (hm > max_hm) max_hm = hm;
+    }
+    if (max_hm == 0u) return;
+    uint8_t *gu_tmp = c->b_gu->paged ? (uint8_t *)malloc((size_t)c->gu_one) : NULL;
+    uint8_t *dn_tmp = c->b_dn->paged ? (uint8_t *)malloc((size_t)c->dn_one) : NULL;
+    int8_t *sub_xq = (int8_t *)malloc((size_t)max_hm * ct_h * 64u);
+    float *sub_xs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
+    float *sub_bs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
+    float *gu_y = (float *)malloc((size_t)max_hm * gu_rows * sizeof(float));
+    float *mid_f = (float *)malloc((size_t)max_hm * c->ei * sizeof(float));
+    int8_t *mid_xq = (int8_t *)malloc((size_t)max_hm * ct_ei * 64u);
+    float *mid_xs = (float *)malloc((size_t)max_hm * ct_ei * sizeof(float));
+    float *mid_bs = (float *)malloc((size_t)max_hm * ct_ei * sizeof(float));
+    float *x_work = (float *)malloc((size_t)c->ei * sizeof(float));
+    if ((c->b_gu->paged && !gu_tmp) || (c->b_dn->paged && !dn_tmp) || !sub_xq || !sub_xs || !sub_bs ||
+        !gu_y || !mid_f || !mid_xq || !mid_xs || !mid_bs || !x_work) {
+        __atomic_store_n(&c->err_rc, ENOMEM, __ATOMIC_RELAXED);
+    } else {
+        for (uint32_t ai = a0; ai < a1; ai++) {
+            uint32_t eid = c->active_eids[ai], h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
+            const uint8_t *gu_w = NULL, *dn_w = NULL;
+            if (c->b_gu->paged) {
+                int r = odirect_read_span(c->b_gu->fd, c->b_gu->file_off + c->gu_off + (uint64_t)eid * c->gu_one, c->b_gu->file_size, gu_tmp, c->gu_one);
+                if (r != 0) { __atomic_store_n(&c->err_rc, r, __ATOMIC_RELAXED); break; }
+                gu_w = gu_tmp;
+            } else gu_w = c->b_gu->ptr + c->gu_off + (uint64_t)eid * c->gu_one;
+            if (c->b_dn->paged) {
+                int r = odirect_read_span(c->b_dn->fd, c->b_dn->file_off + c->dn_off + (uint64_t)eid * c->dn_one, c->b_dn->file_size, dn_tmp, c->dn_one);
+                if (r != 0) { __atomic_store_n(&c->err_rc, r, __ATOMIC_RELAXED); break; }
+                dn_w = dn_tmp;
+            } else dn_w = c->b_dn->ptr + c->dn_off + (uint64_t)eid * c->dn_one;
+
+            for (uint32_t k = 0; k < hm; k++) {
+                uint32_t m = c->hit_m[h0 + k];
+                memcpy(sub_xq + (size_t)k * ct_h * 64u, c->xq_in + (size_t)m * ct_h * 64u, (size_t)ct_h * 64u);
+                memcpy(sub_xs + (size_t)k * ct_h, c->xs_in + (size_t)m * ct_h, (size_t)ct_h * sizeof(float));
+                memcpy(sub_bs + (size_t)k * ct_h, c->bias_in + (size_t)m * ct_h, (size_t)ct_h * sizeof(float));
+            }
+            HostGemmCtx g_gu = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, gu_rows, c->h_dim, ct_h,
+                                 gu_w, NULL, sub_xs, sub_bs, sub_xq, gu_y };
+            host_gemm_par(&g_gu, 0u, 1u);
+            for (uint32_t k = 0; k < hm; k++) {
+                const float *gy = gu_y + (size_t)k * gu_rows;
+                float *mf = mid_f + (size_t)k * c->ei;
+                for (uint32_t i = 0; i < c->ei; i++) {
+                    float g = gy[i]; mf[i] = (g / (1.f + expf(-g))) * gy[c->ei + i];
+                }
+            }
+            quant_act_tiles(mid_f, hm, c->ei, c->do_fwht, c->offset, mid_xq, mid_xs, mid_bs, x_work);
+            HostGemmCtx g_dn = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, c->h_dim, c->ei, ct_ei,
+                                 dn_w, NULL, mid_xs, mid_bs, mid_xq, c->hit_dn_out + (size_t)h0 * c->h_dim };
+            host_gemm_par(&g_dn, 0u, 1u);
+        }
+    }
+    free(gu_tmp); free(dn_tmp); free(sub_xq); free(sub_xs); free(sub_bs);
+    free(gu_y); free(mid_f); free(mid_xq); free(mid_xs); free(mid_bs); free(x_work);
+}
+
+LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj) {
+    if (!lean_is_sarray(x_obj) || !lean_is_sarray(rlog_obj) || !lean_is_sarray(sh_out_obj) || !lean_is_sarray(sh_gate_obj))
+        return linfer_err("moe_routed arg is not ByteArray", EINVAL);
+    if (fmt_tag > 3u || !m_tok || m_tok > 4096u || h_dim < 64u || h_dim > 16384u || (h_dim & 63u) ||
+        !num_exp || num_exp > 1024u || !top_k || top_k > num_exp || top_k > 32u ||
+        ei < 64u || ei > 16384u || (ei & 63u))
+        return linfer_err("moe_routed shape rejected", EINVAL);
+    if (lean_sarray_size(x_obj) != (uint64_t)m_tok * h_dim * 4ULL ||
+        lean_sarray_size(rlog_obj) != (uint64_t)m_tok * num_exp * 4ULL ||
+        lean_sarray_size(sh_out_obj) != (uint64_t)m_tok * h_dim * 4ULL ||
+        lean_sarray_size(sh_gate_obj) != (uint64_t)m_tok * 4ULL)
+        return linfer_err("moe_routed byte size mismatch", EINVAL);
+    pthread_once(&g_gemm_once, gemm_init_once);
+    uint32_t cdsp_fmt = 3u - fmt_tag;
+    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
+    float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
+    uint32_t gb = 8u * bits, pb = 64u * gb, tst = pb + 128u, do_fwht = (had_block == 64u && fmt_tag <= 2u) ? 1u : 0u;
+    uint32_t ct_h = h_dim >> 6, ct_ei = ei >> 6, gu_rows = 2u * ei;
+    uint64_t gu_one = (uint64_t)(gu_rows >> 6) * ct_h * tst, dn_one = (uint64_t)ct_h * ct_ei * tst;
+    LinferBank *b_gu = bank_acquire(gu_bank_id);
+    if (!b_gu) return linfer_err("invalid gu_bank_id", EINVAL);
+    LinferBank *b_dn = (dn_bank_id == gu_bank_id) ? b_gu : bank_acquire(dn_bank_id);
+    if (!b_dn) { bank_release(b_gu); return linfer_err("invalid dn_bank_id", EINVAL); }
+    if (gu_off > b_gu->byte_len || (uint64_t)num_exp * gu_one > b_gu->byte_len - gu_off ||
+        dn_off > b_dn->byte_len || (uint64_t)num_exp * dn_one > b_dn->byte_len - dn_off) {
+        if (b_dn != b_gu) bank_release(b_dn);
+        bank_release(b_gu);
+        return linfer_err("moe_routed expert slice out of bounds", EINVAL);
+    }
+
+    uint32_t tot_hits = m_tok * top_k;
+    uint32_t *hit_cnt = (uint32_t *)calloc((size_t)num_exp * 3u + 1u + tot_hits, sizeof(uint32_t));
+    float *hit_w = (float *)malloc(((size_t)tot_hits + (size_t)tot_hits * h_dim + (size_t)m_tok * ct_h * 2u + h_dim + num_exp) * sizeof(float));
+    int8_t *xq_in = (int8_t *)malloc((size_t)m_tok * ct_h * 64u);
+    uint32_t *sel_e = (uint32_t *)malloc((size_t)tot_hits * sizeof(uint32_t));
+    float *sel_w = (float *)malloc((size_t)tot_hits * sizeof(float));
+    if (!hit_cnt || !hit_w || !xq_in || !sel_e || !sel_w) {
+        free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
+        if (b_dn != b_gu) bank_release(b_dn);
+        bank_release(b_gu);
+        return linfer_err("moe_routed scratch alloc failed", ENOMEM);
+    }
+    uint32_t *hit_off = hit_cnt + num_exp, *active_eids = hit_off + num_exp + 1u, *hit_m = active_eids + num_exp;
+    float *hit_dn_out = hit_w + tot_hits, *xs_in = hit_dn_out + (size_t)tot_hits * h_dim;
+    float *bias_in = xs_in + (size_t)m_tok * ct_h, *x_work = bias_in + (size_t)m_tok * ct_h, *probs = x_work + h_dim;
+
+    const float *x_in = (const float *)lean_sarray_cptr(x_obj), *rlog = (const float *)lean_sarray_cptr(rlog_obj);
+    const float *sh_o = (const float *)lean_sarray_cptr(sh_out_obj), *sh_g = (const float *)lean_sarray_cptr(sh_gate_obj);
+    quant_act_tiles(x_in, m_tok, h_dim, do_fwht, offset, xq_in, xs_in, bias_in, x_work);
+
+    for (uint32_t m = 0; m < m_tok; m++) {
+        const float *rl = rlog + (size_t)m * num_exp;
+        float mx = -1.0e30f, psum = 0.f;
+        for (uint32_t e = 0; e < num_exp; e++) if (rl[e] > mx) mx = rl[e];
+        for (uint32_t e = 0; e < num_exp; e++) { float p = expf(rl[e] - mx); probs[e] = p; psum += p; }
+        float inv_p = (psum > 0.f) ? (1.f / psum) : 0.f;
+        for (uint32_t e = 0; e < num_exp; e++) probs[e] *= inv_p;
+        float wsum = 0.f;
+        for (uint32_t k = 0; k < top_k; k++) {
+            uint32_t be = 0u; float bp = -1.f;
+            for (uint32_t e = 0; e < num_exp; e++) if (probs[e] > bp) { bp = probs[e]; be = e; }
+            sel_e[(size_t)m * top_k + k] = be; sel_w[(size_t)m * top_k + k] = bp;
+            wsum += bp; probs[be] = -2.f; hit_cnt[be]++;
+        }
+        float inv_w = (wsum > 0.f) ? (1.f / wsum) : 0.f;
+        for (uint32_t k = 0; k < top_k; k++) sel_w[(size_t)m * top_k + k] *= inv_w;
+    }
+    uint32_t num_active = 0u;
+    hit_off[0] = 0u;
+    for (uint32_t e = 0; e < num_exp; e++) {
+        hit_off[e + 1u] = hit_off[e] + hit_cnt[e];
+        if (hit_cnt[e] > 0u) active_eids[num_active++] = e;
+        hit_cnt[e] = hit_off[e];
+    }
+    for (uint32_t m = 0; m < m_tok; m++) {
+        for (uint32_t k = 0; k < top_k; k++) {
+            uint32_t e = sel_e[(size_t)m * top_k + k], pos = hit_cnt[e]++;
+            hit_m[pos] = m; hit_w[pos] = sel_w[(size_t)m * top_k + k];
+        }
+    }
+    MoeRoutedCtx mctx = { b_gu, b_dn, gu_off, dn_off, gu_one, dn_one, fmt_tag, cdsp_fmt, bits, gb, pb, tst,
+                          do_fwht, h_dim, ei, num_active, offset, active_eids, hit_off, hit_m,
+                          xq_in, xs_in, bias_in, hit_dn_out, 0 };
+    par_run(num_active, moe_routed_par, &mctx);
+    if (b_dn != b_gu) bank_release(b_dn);
+    bank_release(b_gu);
+    if (mctx.err_rc != 0) {
+        int err = mctx.err_rc;
+        free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
+        return linfer_err("moe_routed expert read/alloc failed", err);
+    }
+
+    size_t out_bytes = (size_t)m_tok * h_dim * 4u;
+    lean_object *y_ba = lean_alloc_sarray(1, out_bytes, out_bytes);
+    float *y_out = (float *)lean_sarray_cptr(y_ba);
+    for (uint32_t m = 0; m < m_tok; m++) {
+        float g = 1.f / (1.f + expf(-sh_g[m]));
+        const float *so = sh_o + (size_t)m * h_dim;
+        float *yo = y_out + (size_t)m * h_dim;
+        for (uint32_t i = 0; i < h_dim; i++) yo[i] = g * so[i];
+    }
+    for (uint32_t ai = 0; ai < num_active; ai++) {
+        uint32_t e = active_eids[ai];
+        for (uint32_t p = hit_off[e]; p < hit_off[e + 1u]; p++) {
+            float ew = hit_w[p];
+            float *yo = y_out + (size_t)hit_m[p] * h_dim;
+            const float *dn_y = hit_dn_out + (size_t)p * h_dim;
+            for (uint32_t i = 0; i < h_dim; i++) yo[i] += ew * dn_y[i];
+        }
+    }
+    free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
+    return lean_io_result_mk_ok(y_ba);
 }

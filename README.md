@@ -4,7 +4,20 @@ Formally verified bare-metal LLM inference compiler and runtime in Lean 4 (`v4.3
 
 `lean-infer` separates **declarative model plugins** (`LeanInfer/Models/*`, e.g., `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`) from **opt-in hardware backend targets** (`LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`), statically proving on-chip SRAM/VTCM ping-pong DMA disjointness, 32-bit CDSP `< 2 GiB` (`1920 MiB`, signed-`i32`-safe) FastRPC VA bank bounds, zero-straddle 4 KB UFS `O_DIRECT` flash-page lookups, and zero-allocation freestanding CDSP `LLVMAst` codegen (`0 sorryAx`, `0 native_decide`, zero Rust, line + FNV-1a-64 content-locked minimal C TCB in [`TRUSTED.md`](TRUSTED.md)).
 
-**Status:** Waves 1–2 done (Wave 2 parity/PPL deferred). Wave 3 parts 1–3 merged (`7004d79`); remaining Wave 3 and Waves 4–6 are blocked on Qwen4 weights, Hexagon SDK / `hexagon-sim`, and Motorola Razr 60 Ultra (`SM8750`). See [`ROADMAP.md`](ROADMAP.md).
+Full-model quality and folded-device performance require separate receipts. See [the roadmap](ROADMAP.md) and [the transport Spec Card](SPEC_CARDS/CDSP_TRANSPORT.md).
+
+## Extending the toolkit
+
+1. **Hardware profile.** Add a `TargetProfile` in [Targets](LeanInfer/Targets/TargetProfile.lean). Specify the pointer width, SRAM size, guard bands, bank and pinned-memory limits, page alignment and LLVM layout. Check the planner against the new limits. Keep device detection out of the model.
+2. **Model.** Declare dimensions and graph operations under [Models](LeanInfer/Models/). Follow Qwen4 for the tensor and layer layout. Supply a packing plan, tokenizer and runtime implementation for new operations, then compare against a CPU reference. A declaration alone does not provide inference kernels.
+3. **Backend.** Implement lowering in a separate opt-in Lake target. Reuse the IR and planners, and keep hardware calls in small leaf shims. Hexagon uses [the closed ABI](c/linfer_abi.h). Add proof obligations, a human-readable Spec Card and an audit root for new execution paths. Register each trusted source in [TRUSTED.md](TRUSTED.md) with its line count and FNV-1a-64 digest. Run `linfer lint`.
+4. **Host.** Linux and Android use `O_DIRECT`. macOS and iOS request `F_NOCACHE` on each descriptor. A failed request closes the descriptor. Verify cache behavior on the target filesystem. Metal and CUDA have separate plugin profiles and still need device implementations and hardware tests.
+
+### CDSP deployment
+
+Build `linfer-hexagon-emit` and run `bash scripts/build-cdsp.sh` with a v79-capable LLVM installation. Set `CLANG` and `LLD` for explicit compiler paths. Install only `liblinfer_cdsp_skel.so` and `linfer-cdsp-bionic` from `.lake/build/cdsp`. The two link stubs are build inputs.
+
+On Android, a Bionic host opens `libcdsprpc.so` directly. Under glibc NixOS set `LINFER_CDSP_BIONIC` to the absolute helper path and expose Android's linker, vendor libraries and FastRPC devices. Set `ADSP_LIBRARY_PATH` to include the skeleton directory. Run `linfer-serve --cdsp` with the model, tokenizer and Engram paths. Check the probe in `/health` before recording any CDSP benchmark. A server may continue on CPU after a failed probe.
 
 ## Modular Lake Targets
 
