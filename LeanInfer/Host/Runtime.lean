@@ -1296,6 +1296,16 @@ def runLiveTuneCampaign (rt : Qwen4Runtime) (promptIds : Array UInt32) (decodeCo
       peakRssMiB := max before.highWaterMiB after.highWaterMiB
       peakTempC := max before.tempC after.tempC
       effectiveTokPerSec := tps
+      measurements := some {
+        promptTokens := stats.promptTokens
+        prefillMs := stats.prefillMs
+        decodedTokens := emitted.length - 1
+        decodeMs := stats.decodeMs
+        mtpSteps := stats.mtpSteps
+        mtpAccepted := stats.mtpAccepted
+        cachedBeforeKiB := before.cachedKiB
+        cachedAfterKiB := after.cachedKiB
+      }
     }]
     rid := rid + 1
   return { limits := limits, runs := runs }
