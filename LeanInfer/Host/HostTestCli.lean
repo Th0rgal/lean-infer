@@ -668,6 +668,19 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let ppl ← rtPre.evalPerplexity #[1, 2, 3, 4, 5, 6, 7, 8] 4 8
       results := results.push (← check s!"evalPerplexity finite positive ({ppl})" (
         ppl > 1.0 && ppl < 10000.0))
+      let receipt := completionTextWithStatsJson "ok" ⟨512, 4, 1000, 800, 3, 0⟩
+      results := results.push (← check "decode rate excludes prefill and preserves completion usage" (
+        Qwen4Runtime.decodeRateTenths 0 20 == 0 &&
+        Qwen4Runtime.decodeRateTenths 1 20 == 0 &&
+        Qwen4Runtime.decodeRateTenths 4 0 == 0 &&
+        receipt.contains "\"decode_tok_s\":3.7," &&
+        receipt.contains "\"completion_tokens\":4,"))
+      let prev ← readLiveTelemetry
+      let (one, _) ← rtPre.generateTokens #[1, 2, 3] 1 (publishTelemetry := true)
+      let live ← readLiveTelemetry
+      results := results.push (← check "one prefill output updates live count with zero decode rate" (
+        one.length == 1 && live.tokensGenerated == prev.tokensGenerated + 1 &&
+        live.tokPerSecTenths == 0))
       -- Inject a counter increase during run 0, followed by stable nonzero totals.
       let firstSample ← IO.mkRef true
       let sample : IO Qwen4Runtime.TuneSample := do

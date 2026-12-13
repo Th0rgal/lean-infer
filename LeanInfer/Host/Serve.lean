@@ -202,9 +202,8 @@ def completionTextJson (text : String) : String :=
     jsonEscape text ++ "\"},\"finish_reason\":\"stop\"}]}"
 
 def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenStats) : String :=
-  let decMs := max st.decodeMs 1
   let preMs := max st.prefillMs 1
-  let decTenths := (st.emittedTokens * 10000) / decMs
+  let decTenths := Qwen4Runtime.decodeRateTenths st.emittedTokens st.decodeMs
   let preTenths := (st.promptTokens * 10000) / preMs
   "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ serveModelId ++
     "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++

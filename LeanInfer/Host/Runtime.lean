@@ -1008,6 +1008,10 @@ structure RuntimeGenStats where
   mtpAccepted    : Nat
   deriving Repr, Inhabited
 
+/-- The first output comes from prefill. A sub-millisecond interval has no measurable rate. -/
+def decodeRateTenths (emitted elapsedMs : Nat) : Nat :=
+  if elapsedMs == 0 then 0 else (emitted - 1) * 10000 / elapsedMs
+
 /-- Prefill `promptIds` in `prefillChunk` batches, then decode up to `maxNewTokens` using
     lossless `blk.40` MTP speculative tree verification (`mtpWidth = 1..8`). -/
 def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens : Nat)
@@ -1022,7 +1026,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     | none => id == qwen4ImEndId.toNat || id == qwen4EndOfTextId.toNat
   let prevTelem ← if publishTelemetry then readLiveTelemetry else pure {}
   if publishTelemetry then
-    telemetrySet 1 prevTelem.tokPerSecTenths.toUInt32 prevTelem.tokensGenerated.toUInt32
+    telemetrySet 1 0 prevTelem.tokensGenerated.toUInt32
   let t0 ← IO.monoMsNow
   let mut cache := Qwen4CacheState.empty d
   let mut pos := 0
@@ -1055,19 +1059,19 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
 
   if maxNewTokens == 0 then
     if publishTelemetry then
-      telemetrySet 0 prevTelem.tokPerSecTenths.toUInt32 prevTelem.tokensGenerated.toUInt32
+      telemetrySet 0 0 prevTelem.tokensGenerated.toUInt32
     return ([], { promptTokens := pIds.size, emittedTokens := 0, prefillMs := t1 - t0,
                   decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 })
 
   if publishTelemetry then
-    telemetrySet 2 prevTelem.tokPerSecTenths.toUInt32 prevTelem.tokensGenerated.toUInt32
+    telemetrySet 2 0 prevTelem.tokensGenerated.toUInt32
 
   let firstIds ← argmaxBatchBa d.vocabSize 1 lastLogitsBa
   let firstTok := firstIds[0]!
   if isStop firstTok then
     let t2 ← IO.monoMsNow
     if publishTelemetry then
-      telemetrySet 0 prevTelem.tokPerSecTenths.toUInt32 prevTelem.tokensGenerated.toUInt32
+      telemetrySet 0 0 prevTelem.tokensGenerated.toUInt32
     return ([], { promptTokens := pIds.size, emittedTokens := 0, prefillMs := t1 - t0,
                   decodeMs := t2 - t1, mtpSteps := 0, mtpAccepted := 0 })
 
@@ -1142,14 +1146,12 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
 
     if publishTelemetry then
       let nowMs ← IO.monoMsNow
-      let el := max (nowMs - t1) 1
-      let tenths := (emitted.size * 10000) / el
+      let tenths := decodeRateTenths emitted.size (nowMs - t1)
       telemetrySet 2 tenths.toUInt32 (baseGen + emitted.size).toUInt32
 
   let t2 ← IO.monoMsNow
-  let decMs := max (t2 - t1) 1
   if publishTelemetry then
-    let tenths := (emitted.size * 10000) / decMs
+    let tenths := decodeRateTenths emitted.size (t2 - t1)
     telemetrySet 0 tenths.toUInt32 (baseGen + emitted.size).toUInt32
   return (emitted.toList, {
     promptTokens  := pIds.size
@@ -1277,7 +1279,7 @@ def runLiveTuneCampaign (rt : Qwen4Runtime) (promptIds : Array UInt32) (decodeCo
     if after.adspSsr < before.adspSsr || after.lmkdKills < before.lmkdKills then
       throw (IO.userError s!"tuning counters reset during run {rid}")
     -- The first token comes from prefill. Never round a stalled run up to 1 tok/s.
-    let tps := if stats.decodeMs == 0 then 0 else ((emitted.length - 1) * 1000) / stats.decodeMs
+    let tps := decodeRateTenths emitted.length stats.decodeMs / 10
     IO.eprintln s!"[tune] run={rid} width={w} prompt={stats.promptTokens} prefill_ms={stats.prefillMs} decoded={emitted.length - 1} decode_ms={stats.decodeMs} mtp_steps={stats.mtpSteps} mtp_accepted={stats.mtpAccepted}"
     runs := runs ++ [{
       runId := rid
