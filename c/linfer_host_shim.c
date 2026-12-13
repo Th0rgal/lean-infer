@@ -696,7 +696,9 @@ LEAN_EXPORT lean_obj_res linfer_bank_read_f32(uint64_t bank_id, uint64_t in_bank
 }
 
 static uint64_t g_byte_expand[256];
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 static int g_use_avx2 = 0;
+#endif
 static pthread_once_t g_gemm_once = PTHREAD_ONCE_INIT;
 
 static void gemm_init_once(void) {
