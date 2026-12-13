@@ -343,9 +343,14 @@ def dequantize (t : PackedTile) : Array Float := Id.run do
       out := out ++ (t.codesAt r cg).map (fun u => s * g.level u)
   return out
 
+/-- Whether a `PackedTile` applies block Walsh-Hadamard rotation (`HQ2_HAD`/`HQ3_HAD` always,
+    or `HQ4` when packed with `hadBlock ≥ 64`). -/
+def isRotated (t : PackedTile) : Bool :=
+  t.fmt.rotated || (t.fmt == .hq4 && t.hadBlock > 0)
+
 /-- Dequantized weights mapped back to the original domain (`W ≈ Wq H`, since `H H = I`). -/
 def dequantizeOriginal? (t : PackedTile) : Option (Array Float) :=
-  if t.fmt.rotated then fwhtBlocks? t.dequantize t.hadBlock else some t.dequantize
+  if t.isRotated then fwhtBlocks? t.dequantize t.hadBlock else some t.dequantize
 
 end PackedTile
 
@@ -356,10 +361,12 @@ def superTileShapeOk (rows cols : Nat) : Bool :=
 /-- Quantize + pack a row-major `[rows, cols]` matrix into self-contained `64 x 64` super-tile bytes
     with IEEE binary16 group-64 scales (`128 B` per super-tile). -/
 def quantizeTile? (fmt : TileFmt) (w : Array Float) (rows cols : Nat)
-    (hadBlock : Nat := 64) : Option PackedTile := do
+    (hadBlock : Nat := if fmt.rotated then 64 else 0) : Option PackedTile := do
   if !superTileShapeOk rows cols || w.size != rows * cols then none
-  if fmt.rotated && (cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock) then none
-  let wr ← if fmt.rotated then fwhtBlocks? w hadBlock else some w
+  let useHad := fmt.rotated || (fmt == .hq4 && hadBlock > 0)
+  if useHad && (hadBlock < 64 || cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock) then none
+  if !useHad && hadBlock != 0 then none
+  let wr ← if useHad then fwhtBlocks? w hadBlock else some w
   let g := fmt.grid
   let colGroups := cols / superTileCols
   let totalBytes := (rows / superTileRows) * colGroups * fmt.superTileTotalBytes
@@ -381,7 +388,7 @@ def quantizeTile? (fmt : TileFmt) (w : Array Float) (rows cols : Nat)
 /-- Hadamard-rotated fused-dequant GEMV `y = (Wq H) (H x)` straight from packed `64 x 64` super-tile bytes. -/
 def hadGemm? (t : PackedTile) (x : Array Float) : Option (Array Float) := do
   if x.size != t.cols then none
-  let xr ← if t.fmt.rotated then fwhtBlocks? x t.hadBlock else some x
+  let xr ← if t.isRotated then fwhtBlocks? x t.hadBlock else some x
   let g := t.fmt.grid
   return Array.ofFn (n := t.rows) fun r => Id.run do
     let mut acc := 0.0
@@ -557,7 +564,8 @@ def testFp16 : IO Bool := do
 def testSuperTile (fmt : TileFmt) (rows cols hadBlock : Nat) (cosThr : Float) (seed : UInt64) :
     IO Bool := do
   let tag := s!"{fmt.name} [{rows}x{cols}] had{hadBlock}"
-  let w := gaussians seed (rows * cols) (if fmt.rotated then 61 else 0)
+  let useHad := fmt.rotated || (fmt == .hq4 && hadBlock > 0)
+  let w := gaussians seed (rows * cols) (if useHad then 61 else 0)
   let x := gaussians (seed + 1) cols
   match quantizeTile? fmt w rows cols hadBlock with
   | none => check s!"{tag} quantize" false
@@ -575,7 +583,7 @@ def testSuperTile (fmt : TileFmt) (rows cols hadBlock : Nat) (cosThr : Float) (s
        t.bytes.size % 128 == 0)
       s!"{t.bytes.size} B ({nST} super-tiles, {scaleBytes} B inline FP16 scales)") && ok
     let codes := t.unpackCodes
-    let wr := (if fmt.rotated then fwhtBlocks? w hadBlock else some w).getD #[]
+    let wr := (if useHad then fwhtBlocks? w hadBlock else some w).getD #[]
     let mut direct : Array Nat := #[]
     let mut repacked := ByteArray.mk (Array.replicate t.bytes.size (0 : UInt8))
     for r in [0:rows] do
@@ -591,7 +599,7 @@ def testSuperTile (fmt : TileFmt) (rows cols hadBlock : Nat) (cosThr : Float) (s
         repacked := putU16LE repacked (PackedTile.groupScaleOffset fmt cols r cg) sb
     ok := (← check s!"{tag} full bytes+scales roundtrip"
       (repacked.data == t.bytes.data && codes == direct)) && ok
-    let xr := (if fmt.rotated then fwhtBlocks? x hadBlock else some x).getD #[]
+    let xr := (if useHad then fwhtBlocks? x hadBlock else some x).getD #[]
     let mut ipErr := 0.0
     for r in [0:rows] do
       let row := w.extract (r * cols) (r * cols + cols)
@@ -659,10 +667,12 @@ def runCpuTileSelfTests : IO Bool := do
   ok := (← testRmsNorm) && ok
   ok := (← testFp16) && ok
   ok := (← testShapeRejection) && ok
-  ok := (← testSuperTile .hq4 64 64 64 0.992 11) && ok
+  ok := (← testSuperTile .hq4 64 64 0 0.992 11) && ok
+  ok := (← testSuperTile .hq4 64 64 64 0.992 14) && ok
   ok := (← testSuperTile .hq3Had 64 64 64 0.980 12) && ok
   ok := (← testSuperTile .hq2Had 64 64 64 0.930 13) && ok
-  ok := (← testSuperTile .hq4 128 128 64 0.992 21) && ok
+  ok := (← testSuperTile .hq4 128 128 0 0.992 21) && ok
+  ok := (← testSuperTile .hq4 128 128 64 0.992 24) && ok
   ok := (← testSuperTile .hq3Had 128 512 512 0.980 22) && ok
   ok := (← testSuperTile .hq2Had 64 2048 2048 0.930 23) && ok
   ok := (← testPage) && ok

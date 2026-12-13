@@ -76,8 +76,9 @@ lean_lib «LeanInferPacker» where
 target linfer_host_shim_o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "linfer_host_shim.o"
   let srcJob ← inputTextFile <| pkg.dir / "c" / "linfer_host_shim.c"
+  let header ← inputTextFile <| pkg.dir / "c" / "linfer_bridge.h"
   let leanIncludeDir ← getLeanIncludeDir
-  buildO oFile srcJob #["-I", leanIncludeDir.toString] #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"] "cc"
+  buildO oFile (srcJob.zipWith (fun src _ => src) header) #["-I", leanIncludeDir.toString] #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"] "cc"
 
 extern_lib liblinfer_host_shim pkg := do
   let o ← linfer_host_shim_o.fetch

@@ -95,6 +95,13 @@ def isHadamardRotatedQuant : QuantFormat → Bool
   | .hq2Had | .hq3Had => true
   | _ => false
 
+/-- 4-bit `HQ4` super-tiles allow either unrotated (`hadBlock = 0`) or explicit power-of-two
+    Walsh-Hadamard rotation (`hadBlock ≥ 64`, `hadBlock ∣ cols`) to spread RMSNorm channel outliers
+    across dense projections without changing byte size. -/
+def allowsOptionalHadamardQuant : QuantFormat → Bool
+  | .hq4Tile => true
+  | _ => false
+
 /-- Bitwise reflected IEEE 802.3 CRC-32 (polynomial `0xEDB88320`) over `bytes[lo, hi)`. -/
 def crc32Slice (bytes : ByteArray) (lo hi : Nat) : UInt32 := Id.run do
   let stop := min hi bytes.size
@@ -200,6 +207,9 @@ def validTensorEntryForTargetBool (target : TargetProfile) (banks : List VaBank)
   decide (0 < t.byteLen) &&
   (if isHadamardRotatedQuant t.fmt then
      ModelArchSpec.isPowerOfTwo t.hadBlock && decide (64 ≤ t.hadBlock ∧ t.cols % t.hadBlock == 0)
+   else if allowsOptionalHadamardQuant t.fmt then
+     decide (t.hadBlock == 0) ||
+       (ModelArchSpec.isPowerOfTwo t.hadBlock && decide (64 ≤ t.hadBlock ∧ t.cols % t.hadBlock == 0))
    else
      decide (t.hadBlock == 0)) &&
   decide (t.inBankOffset % target.tileAlignBytes == 0) &&

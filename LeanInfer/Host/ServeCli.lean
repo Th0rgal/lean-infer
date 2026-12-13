@@ -6,7 +6,7 @@ import LeanInfer.Host.Serve
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
   [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH.linfer] [--engram PATH.hqpage]
   [--paged-moe] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N]]
-  [--tune-out RECEIPTS.json [--tune-tokens N]] [--self-check]`
+  [--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]`
 
 Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. When `--model` is supplied, opens
 the `.linfer` v2 container via `O_DIRECT` (`0 MB` page cache), keeps any live `--cdsp` FastRPC
@@ -58,7 +58,7 @@ def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] " ++
   "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N]] " ++
-  "[--tune-out RECEIPTS.json [--tune-tokens N]] [--self-check]"
+  "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]"
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
     can dispatch GEMMs on that live session; otherwise closes the handle after probing. -/
@@ -122,6 +122,13 @@ def main (args : List String) : IO UInt32 := do
   let tuneOut? ← match optStringArg args "--tune-out" with
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
+  let tunePrompt? ← match optStringArg args "--tune-prompt" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  if tunePrompt?.isSome && (tuneOut?.isNone || tokPath?.isNone) then
+    IO.eprintln "[linfer-serve] --tune-prompt requires --tune-out and --tokenizer"; return 1
+  if tuneOut?.isSome && pplPath?.isSome then
+    IO.eprintln "[linfer-serve] choose one evaluation mode"; return 1
   let pagedMoe := args.contains "--paged-moe"
   let host ← match optStringArg args "--host" with
     | .ok (some h) => pure h
@@ -160,6 +167,9 @@ def main (args : List String) : IO UInt32 := do
     | none => pure (none, none)
 
   try
+    if tuneOut?.isSome && cdspUri.isSome && cdspHandle?.isNone then
+      IO.eprintln "[linfer-serve] cannot tune requested CDSP backend without a successful probe"
+      return 1
     let rt? ← match modelPath? with
       | none => pure none
       | some mp =>
@@ -186,9 +196,13 @@ def main (args : List String) : IO UInt32 := do
 
       if let some outJsonPath := tuneOut? then
         let some rt := rt? | return 1
-        let promptIds : Array UInt32 := match tok? with
-          | some tok => encodeChatMessages tok [{ role := "user", content := "Explain formal verification in Lean 4." }] false "high"
-          | none => #[1, 2, 3, 4]
+        let promptIds : Array UInt32 ← match tok?, tunePrompt? with
+          | some tok, some path => do
+            let ids := encodeSegment tok (← IO.FS.readFile path) false
+            if ids.size < 512 then throw (IO.userError "--tune-prompt requires at least 512 tokens")
+            pure (ids.extract 0 512)
+          | some tok, none => pure (encodeChatMessages tok [{ role := "user", content := "Explain formal verification in Lean 4." }] false "high")
+          | none, _ => pure #[1, 2, 3, 4]
         let campaign ← rt.runLiveTuneCampaign promptIds tuneTok
         IO.FS.writeFile outJsonPath (campaign.toJson ++ "\n")
         match selectBestReceipt campaign with

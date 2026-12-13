@@ -21,13 +21,7 @@ typedef struct { uint8_t b[128]; } __attribute__((aligned(128))) HVX_Vector;
 typedef struct { void *pv; size_t nLen; } remote_buf;
 typedef union { remote_buf buf; uint32_t h; uint64_t h64; } remote_arg;
 
-/* Shared rpcmem doorbell: 56 B payload + pad[0]=batch_m (cmd==2), pad[1]=accum, 64 B total. */
-typedef struct {
-    uint32_t magic, cmd, seq, done_seq, fmt, rows, cols, had_block;
-    uint32_t w_off, x_off, y_off, rc;
-    uint64_t ticks;
-    uint32_t pad[2];
-} DoorbellState;
+#include "linfer_bridge.h"
 
 typedef struct {
     char name[16]; uint8_t tcb_part, asid; uint16_t priority;
@@ -372,7 +366,7 @@ static int gemm_supertiles(uint32_t fmt, uint32_t m_tokens, uint32_t rows, uint3
                            float *y_out, size_t y_len, void *vtcm, size_t vtcm_bytes) {
     if (fmt > 3u || !m_tokens || !rows || !cols || (rows & 63u) || (cols & 63u)) return -1;
     if (rows > 65536u || cols > 65536u || m_tokens > 4096u || out_stride < rows) return -2;
-    if ((fmt <= 1u && had_block != 0u) || (fmt >= 2u && had_block != 0u && had_block != 64u)) return -6;
+    if ((fmt == 0u && had_block != 0u) || (fmt >= 1u && had_block != 0u && had_block != 64u)) return -6;
     uint32_t bits = (fmt == 0u) ? 8u : (fmt == 1u) ? 4u : (fmt == 2u) ? 3u : 2u;
     float offset = (fmt == 0u) ? -128.f : (fmt == 1u) ? -8.f : (fmt == 2u) ? -4.f : -1.5f;
     uint32_t group_bytes = 8u * bits, plane_bytes = 64u * group_bytes, total_st = plane_bytes + 128u;
@@ -415,7 +409,7 @@ static int gemm_supertiles(uint32_t fmt, uint32_t m_tokens, uint32_t rows, uint3
         byte_copy(x_work, x_in + (size_t)m0 * cols, (size_t)mb * cols * 4u);
         for (uint32_t m = 0; m < mb; m++) {
             float *xm = x_work + (size_t)m * cols;
-            if (had_block == 64u && fmt >= 2u)
+            if (had_block == 64u && fmt >= 1u)
                 for (uint32_t cg = 0; cg < col_tiles; cg++) fwht64_inplace(xm + (cg << 6));
             for (uint32_t cg = 0; cg < col_tiles; cg++) {
                 int32_t sx = 0; size_t idx = (size_t)m * col_tiles + cg;
@@ -724,14 +718,16 @@ static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
     cdsp_vote_burst();
     void *vtcm = (HAP_request_VTCM && HAP_release_VTCM) ? HAP_request_VTCM(8u << 20, 1u) : NULL;
     size_t vtcm_bytes = vtcm ? (8u << 20) : 0u;
-    uint32_t seen = __atomic_load_n(&db->seq, __ATOMIC_ACQUIRE), idle = 0;
+    uint32_t seen = __atomic_load_n(&db->done_seq, __ATOMIC_ACQUIRE), idle = 0;
+    /* A preposted command is synchronous. Empty slots retain persistent polling. */
+    int single = seen != __atomic_load_n(&db->seq, __ATOMIC_ACQUIRE);
     for (;;) {
         uint32_t seq = __atomic_load_n(&db->seq, __ATOMIC_ACQUIRE);
         if (seq == seen) { if (++idle > 1000000u) break; DMPAUSE(); continue; }
         idle = 0; seen = seq;
         uint32_t cmd = db->cmd;
         if (cmd == 0xFFFFFFFFu) { doorbell_done(db, seq, 0u); break; }
-        if (cmd != 1u && cmd != 2u) { doorbell_done(db, seq, (uint32_t)-11); continue; }
+        if (cmd != 1u && cmd != 2u) { doorbell_done(db, seq, (uint32_t)-11); if (single) break; continue; }
         uint32_t fmt = db->fmt, rows = db->rows, cols = db->cols, had_block = db->had_block;
         uint32_t m_tok = (cmd == 2u) ? db->pad[0] : 1u, accum = (cmd == 2u) ? (db->pad[1] & 1u) : 0u;
         uint64_t w64 = db->w_off, x64 = db->x_off, y64 = db->y_off;
@@ -739,7 +735,7 @@ static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
         int bad = (m64 == 0u || m64 > 4096u) || ((w64 | x64 | y64) & 3u) || rows64 > 65536u || cols64 > 65536u ||
                   w64 >= alen || x64 > alen || y64 > alen ||
                   cols64 * m64 > (alen - x64) / 4u || rows64 * m64 > (alen - y64) / 4u;
-        if (bad) { doorbell_done(db, seq, (uint32_t)-7); continue; }
+        if (bad) { doorbell_done(db, seq, (uint32_t)-7); if (single) break; continue; }
         uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
         int rc = gemm_supertiles(fmt, m_tok, rows, cols, rows, had_block, accum,
                                  arena + w64, arena_len - (size_t)w64,
@@ -748,6 +744,7 @@ static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
         uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
         db->ticks = t1 - t0;
         doorbell_done(db, seq, (uint32_t)rc);
+        if (single) break;
     }
     if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
     return 0;

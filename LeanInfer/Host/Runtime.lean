@@ -256,7 +256,7 @@ def pleRowIdsForStep (d : Qwen4RuntimeDims) (tbl : PleHashTables) (prev2 prev1 c
 /-! ## Immutable Unboxed Layer Recurrent & KV Caches (O(1) MTP Snapshot/Rollback) -/
 
 structure DeltaNetLayerState where
-  convHist : Array (Array Float) -- up to `convKernel - 1` vectors of length `convDim`
+  convHist : ByteArray           -- up to `(convKernel - 1) * convDim * 4` bytes (IEEE F32)
   recState : ByteArray           -- `numVHeads * linHeadDim * linHeadDim * 4` bytes (IEEE F32)
   deriving Inhabited
 
@@ -270,7 +270,7 @@ structure QsaLayerState where
 
 structure PleLayerState where
   prevTokens : Array Nat
-  convHist   : Array (Array Float)
+  convHist   : ByteArray
   deriving Inhabited
 
 structure Qwen4CacheState where
@@ -279,23 +279,24 @@ structure Qwen4CacheState where
   qsa       : Array QsaLayerState
   ple       : PleLayerState
   mtpQsa    : QsaLayerState
-  lastHyper : Array Float := #[]
+  lastHyper : ByteArray := ByteArray.empty
   deriving Inhabited
 
 def Qwen4CacheState.empty (d : Qwen4RuntimeDims) : Qwen4CacheState :=
   let recBytes := d.numVHeads * d.linHeadDim * d.linHeadDim * 4
+  let hyperBytes := d.hcCount * d.hiddenDim * 4
   let dnEmpty : DeltaNetLayerState := {
-    convHist := #[]
+    convHist := ByteArray.empty
     recState := ByteArray.mk (Array.replicate recBytes 0) }
   let qsaEmpty : QsaLayerState := {
     seqLen := 0, kCache := ByteArray.empty, vCache := ByteArray.empty, idxTail := #[], idxKComp := #[] }
-  let pleEmpty : PleLayerState := { prevTokens := #[d.eosTokenId, d.eosTokenId], convHist := #[] }
+  let pleEmpty : PleLayerState := { prevTokens := #[d.eosTokenId, d.eosTokenId], convHist := ByteArray.empty }
   { seqLen := 0
     deltaNet := Array.replicate d.numLayers dnEmpty
     qsa := Array.replicate d.numLayers qsaEmpty
     ple := pleEmpty
     mtpQsa := qsaEmpty
-    lastHyper := Array.replicate (d.hcCount * d.hiddenDim) 0.0 }
+    lastHyper := ByteArray.mk (Array.replicate hyperBytes 0) }
 
 /-! ## Open Runtime Handle -/
 
@@ -405,6 +406,56 @@ private def detectDims (tmap : TensorEntryMap) : Qwen4RuntimeDims := Id.run do
   d := { d with pleLayerIdx? := pleL? }
   return d
 
+/-- Read `/proc/meminfo` `MemAvailable:` and any active Linux cgroup v2 `memory.high`/`memory.max`
+    headroom in MiB so 16 GiB mobile targets and memory-capped systemd/container slices auto-page
+    tail MoE expert banks via `O_DIRECT` before hitting `lmkd` or `memory.high` reclaim throttling. -/
+private def parseStrictNat? (s : String) : Option Nat :=
+  let t := s.trimAscii.toString
+  if t.isEmpty then none else t.toNat?
+
+private def readCgroupAvailMiB : IO (Option Nat) := do
+  try
+    let cgTxt ← IO.FS.readFile "/proc/self/cgroup"
+    let mut rel := ""
+    for ln in cgTxt.splitOn "\n" do
+      if ln.startsWith "0::" then
+        rel := (ln.drop 3).trimAscii.toString
+    let dir := s!"/sys/fs/cgroup{rel}"
+    let curRaw ← IO.FS.readFile s!"{dir}/memory.current"
+    let some curB := parseStrictNat? curRaw | return none
+    let mut bestAvail? : Option Nat := none
+    for limFile in ["memory.high", "memory.max"] do
+      try
+        let limRaw ← IO.FS.readFile s!"{dir}/{limFile}"
+        if let some limB := parseStrictNat? limRaw then
+          let remMiB := (limB - min limB curB) / 1048576
+          bestAvail? := match bestAvail? with
+            | none => some remMiB
+            | some prev => some (min prev remMiB)
+      catch _ => pure ()
+    return bestAvail?
+  catch _ =>
+    return none
+
+private def readMemAvailableMiB : IO (Option Nat) := do
+  let procAvail? ← try
+    let txt ← IO.FS.readFile "/proc/meminfo"
+    let mut found? : Option Nat := none
+    for ln in txt.splitOn "\n" do
+      if found?.isNone && ln.startsWith "MemAvailable:" then
+        let digits := String.ofList (ln.toList.filter fun c => '0' ≤ c && c ≤ '9')
+        if let some kb := digits.toNat? then
+          found? := some (kb / 1024)
+    pure found?
+  catch _ =>
+    pure none
+  let cgAvail? ← readCgroupAvailMiB
+  return match procAvail?, cgAvail? with
+    | some a, some b => some (min a b)
+    | some a, none   => some a
+    | none,   some b => some b
+    | none,   none   => none
+
 /-- Open and validate a `.linfer` v2 model container (+ optional `HQ_PAGE` Engram shard) via `O_DIRECT`. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
     (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false) : IO Qwen4Runtime := do
@@ -432,17 +483,30 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
   finally
     odirectClose fd
 
+  -- The portable container format also admits larger rotations. The current kernels
+  -- implement FWHT-64 only, so reject unsupported sizes before opening a bank.
+  for t in manifest.tensors do
+    if t.hadBlock != 0 && t.hadBlock != 64 then
+      throw (IO.userError s!"Qwen4Runtime: unsupported Hadamard block {t.hadBlock} for {t.name}")
+
   let mut openedBanks : Array (Nat × UInt64) := #[]
   let mut openedEngram? : Option EngramShard := none
   try
     for b in manifest.banks do
       if b.hostFileOffset + b.totalBytes > fileSize then
         throw (IO.userError s!"Qwen4Runtime: bank {b.bankId} exceeds file size")
-      let usePaged : UInt32 :=
+      let mut usePaged : UInt32 :=
         if b.residency == .pagedOdirectRing && pagedMoe then 1
         else if pagedMoe && b.bankId > 0 then 1
         else 0
-      let cdspForBank : UInt64 := if b.bankId == 0 && usePaged == 0 then cdspH64 else 0
+      if usePaged == 0 then
+        if let some availMiB ← readMemAvailableMiB then
+          let bankMiB := (b.totalBytes + 1048575) / 1048576
+          -- Leave 2.5 GiB plus staging and aligned read buffers, including pinned banks.
+          if availMiB < bankMiB + 2560 + 8 then
+            usePaged := 1
+            IO.eprintln s!"[Qwen4Runtime] auto-paging bank {b.bankId} ({bankMiB} MiB; MemAvailable={availMiB} MiB)"
+      let cdspForBank : UInt64 := if b.residency == .pinnedRpcmem && usePaged == 0 then cdspH64 else 0
       let bh ← bankOpen modelPath b.hostFileOffset.toUInt64 b.totalBytes.toUInt64 cdspForBank usePaged
       openedBanks := openedBanks.push (b.bankId, bh)
 
@@ -521,21 +585,21 @@ private def runGemmBa (rt : Qwen4Runtime) (name : String) (mTokens : Nat) (xBa :
     | throw (IO.userError s!"Qwen4Runtime: missing weight tensor `{name}`")
   runGemmEntryBa rt t 0 t.rows mTokens xBa
 
-private def embedTokensBatch (rt : Qwen4Runtime) (tokIds : Array Nat) : IO (Array (Array Float)) := do
+private def embedTokensBa (rt : Qwen4Runtime) (tokIds : Array Nat) (repCount : Nat := 1) : IO ByteArray := do
   let some t := rt.tensorMap.get? "tok_embd"
     | throw (IO.userError "Qwen4Runtime: missing `tok_embd`")
   let some bh := lookupBankHandle? rt.bankIds t.bankId
     | throw (IO.userError "Qwen4Runtime: missing `tok_embd` bank")
   let tag := quantFormatToTag t.fmt
-  let mut out : Array (Array Float) := Array.mkEmpty tokIds.size
+  let mut out := ByteArray.emptyWithCapacity (tokIds.size * repCount * t.cols * 4)
   for tid in tokIds do
     let clamped := if tid < t.rows then tid else 0
     let ba ← bankEmbedRow bh t.inBankOffset.toUInt64 tag.toUInt32
       t.rows.toUInt32 t.cols.toUInt32 t.hadBlock.toUInt32 clamped.toUInt32
-    out := out.push (byteArrayToFloats ba)
+    for _ in [:repCount] do
+      out := out ++ ba
   return out
 
-@[inline] private def siluF (x : Float) : Float := x / (1.0 + Float.exp (-x))
 @[inline] private def sigmoidF (x : Float) : Float := 1.0 / (1.0 + Float.exp (-x))
 
 /-- `Qwen4MoeTextRMSNorm`: `(1 + weight) * x / sqrt(mean(x^2) + eps)` per group of `groupSize`. -/
@@ -582,69 +646,32 @@ private def applyHalfSplitRope (vec cosHalf sinHalf : Array Float) (ropeDim : Na
 
 /-! ## Sub-Block Forward Passes (Batched `M` Tokens) -/
 
-/-- `Qwen4MoeTextGatedResidual` (`useCombine = true` returns `(mixedBa [M*H*4 B], inject [M, hcCount])`). -/
+/-- `Qwen4MoeTextGatedResidual` (`useCombine = true` returns `(mixedBa [M*H*4 B], injBa [M*hcCount*4 B])`). -/
 private def forwardHyperConn (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
-    (hyperRows : Array (Array Float)) (useCombine : Bool) : IO (ByteArray × Array (Array Float)) := do
+    (hyperBa : ByteArray) (useCombine : Bool) : IO (ByteArray × ByteArray) := do
   let d := rt.dims
-  let hcW := d.hcCount * d.hiddenDim
-  let hcF := Float.ofNat d.hcCount
-  let normW ← getSmall rt s!"{pfx}.norm"
-  let mut normedFlat : Array Float := Array.mkEmpty (mTokens * hcW)
-  let mut normedRows : Array (Array Float) := Array.mkEmpty mTokens
-  for m in [:mTokens] do
-    let nr := qwen4RmsNormOffset hyperRows[m]! normW d.hiddenDim d.rmsEps
-    normedRows := normedRows.push nr
-    normedFlat := normedFlat ++ nr
-  let normedBa := floatsToByteArray normedFlat
+  let normWBa ← getSmallBa rt s!"{pfx}.norm"
+  let normedBa ← hyperOp 0 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
+    d.rmsEps hyperBa normWBa ByteArray.empty
   let downBa ← runGemmBa rt s!"{pfx}.down" mTokens normedBa
-  let downActBa := floatsToByteArray ((byteArrayToFloats downBa).map fun v => siluF (v / hcF))
-  let upFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.up" mTokens downActBa)
-  let mut mixedFlat : Array Float := Array.mkEmpty (mTokens * d.hiddenDim)
-  for m in [:mTokens] do
-    let nr := normedRows[m]!
-    let uBase := m * hcW
-    let mut mixed := Array.replicate d.hiddenDim 0.0
-    for s in [:d.hcCount] do
-      let sOff := s * d.hiddenDim
-      for i in [:d.hiddenDim] do
-        let gate := sigmoidF upFlat[uBase + sOff + i]!
-        mixed := mixed.set! i (mixed[i]! + gate * nr[sOff + i]!)
-    for i in [:d.hiddenDim] do
-      mixedFlat := mixedFlat.push (mixed[i]! / hcF)
-  let mixedBa := floatsToByteArray mixedFlat
+  let downActBa ← hyperOp 3 mTokens.toUInt32 d.hcCount.toUInt32 d.hcLowRank.toUInt32
+    0.0 downBa ByteArray.empty ByteArray.empty
+  let upBa ← runGemmBa rt s!"{pfx}.up" mTokens downActBa
+  let mixedBa ← hyperOp 1 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
+    0.0 normedBa upBa ByteArray.empty
   if !useCombine then
-    return (mixedBa, #[])
-  let injFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.inj" mTokens normedBa)
-  let mut injRows : Array (Array Float) := Array.mkEmpty mTokens
-  for m in [:mTokens] do
-    let mut iw := Array.mkEmpty d.hcCount
-    for s in [:d.hcCount] do
-      iw := iw.push (2.0 * sigmoidF (injFlat[m * d.hcCount + s]! / hcF))
-    injRows := injRows.push iw
-  return (mixedBa, injRows)
+    return (mixedBa, ByteArray.empty)
+  let injBa ← runGemmBa rt s!"{pfx}.inj" mTokens normedBa
+  return (mixedBa, injBa)
 
-private def applyHyperInjectBa (d : Qwen4RuntimeDims) (hyperRows : Array (Array Float))
-    (branchBa : ByteArray) (injRows : Array (Array Float)) : Array (Array Float) := Id.run do
-  let brFlat := byteArrayToFloats branchBa
-  let h := d.hiddenDim
-  let mut out : Array (Array Float) := Array.mkEmpty hyperRows.size
-  for m in [:hyperRows.size] do
-    let hyp := hyperRows[m]!
-    let iw := injRows[m]!
-    let bOff := m * h
-    let mut row := Array.mkEmpty (d.hcCount * h)
-    for s in [:d.hcCount] do
-      let ws := iw[s]!
-      let sOff := s * h
-      for i in [:h] do
-        row := row.push (hyp[sOff + i]! + ws * brFlat[bOff + i]!)
-    out := out.push row
-  return out
+private def applyHyperInjectBa (d : Qwen4RuntimeDims) (mTokens : Nat) (hyperBa branchBa injBa : ByteArray) :
+    IO ByteArray :=
+  hyperOp 2 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32 0.0 hyperBa branchBa injBa
 
 /-- Layer-1 PLE 20.48B Engram (`Qwen4MoeTextPLELayer`, `modeling_qwen4_moe.py:908-988`). -/
 private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
-    (hyperRows : Array (Array Float)) (st : PleLayerState) (prefetchWorkers : Nat := 8) :
-    IO (Array (Array Float) × PleLayerState) := do
+    (hyperBa : ByteArray) (st : PleLayerState) (prefetchWorkers : Nat := 8) :
+    IO (ByteArray × PleLayerState) := do
   let d := rt.dims
   let mTokens := tokIds.size
   let hcW := d.hcCount * d.hiddenDim
@@ -669,60 +696,44 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
     p1 := cur
   let embBa := floatsToByteArray embFlat
   let pfx := s!"b.{l}.ple"
-  let kProjFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.k_proj" mTokens embBa)
+  let kProjBa ← runGemmBa rt s!"{pfx}.k_proj" mTokens embBa
   let vProjFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.v_proj" mTokens embBa)
-  let nKeyW ← getSmall rt s!"{pfx}.n_key"
-  let nQryW ← getSmall rt s!"{pfx}.n_qry"
-  let nCnvW ← getSmall rt s!"{pfx}.n_cnv"
-  let convW ← getSmall rt s!"{pfx}.conv"
+  let nKeyWBa ← getSmallBa rt s!"{pfx}.n_key"
+  let nQryWBa ← getSmallBa rt s!"{pfx}.n_qry"
+  let nCnvWBa ← getSmallBa rt s!"{pfx}.n_cnv"
+  let convWBa ← getSmallBa rt s!"{pfx}.conv"
+  let kNormFlat := byteArrayToFloats (← hyperOp 0 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
+    d.rmsEps kProjBa nKeyWBa ByteArray.empty)
+  let qNormFlat := byteArrayToFloats (← hyperOp 0 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
+    d.rmsEps hyperBa nQryWBa ByteArray.empty)
   let invSqrtH := 1.0 / Float.sqrt (Float.ofNat d.hiddenDim)
-  let mut gvRows : Array (Array Float) := Array.mkEmpty mTokens
-  let mut gvNormRows : Array (Array Float) := Array.mkEmpty mTokens
+  let mut gvFlat : Array Float := Array.mkEmpty (mTokens * hcW)
   for m in [:mTokens] do
-    let kSlice := kProjFlat.extract (m * hcW) ((m + 1) * hcW)
-    let vSlice := vProjFlat.extract (m * d.hiddenDim) ((m + 1) * d.hiddenDim)
-    let kNorm := qwen4RmsNormOffset kSlice nKeyW d.hiddenDim d.rmsEps
-    let qNorm := qwen4RmsNormOffset hyperRows[m]! nQryW d.hiddenDim d.rmsEps
-    let mut gv := Array.mkEmpty hcW
+    let hBase := m * hcW
+    let vBase := m * d.hiddenDim
     for s in [:d.hcCount] do
-      let sOff := s * d.hiddenDim
+      let sOff := hBase + s * d.hiddenDim
       let mut dot := 0.0
       for i in [:d.hiddenDim] do
-        dot := dot + kNorm[sOff + i]! * qNorm[sOff + i]!
+        dot := dot + kNormFlat[sOff + i]! * qNormFlat[sOff + i]!
       let g0 := dot * invSqrtH
       let ag := if g0 < 0.0 then -g0 else g0
       let sgn := if g0 < 0.0 then -1.0 else if g0 > 0.0 then 1.0 else 0.0
       let gComp := Float.sqrt (max ag 1.0e-6) * sgn
       let sig := sigmoidF gComp
       for i in [:d.hiddenDim] do
-        gv := gv.push (sig * vSlice[i]!)
-    gvRows := gvRows.push gv
-    gvNormRows := gvNormRows.push (qwen4RmsNormOffset gv nCnvW d.hiddenDim d.rmsEps)
-
-  let dil := d.pleNgramSize
-  let histNeed := (d.convKernel - 1) * dil
-  let zeroVec := Array.replicate hcW 0.0
-  let padCount := if st.convHist.size < histNeed then histNeed - st.convHist.size else 0
-  let fullSeq := Array.replicate padCount zeroVec ++
-    (if st.convHist.size > histNeed then st.convHist.extract (st.convHist.size - histNeed) st.convHist.size else st.convHist) ++
-    gvNormRows
-  let baseIdx := fullSeq.size - mTokens
-  let mut outHyper : Array (Array Float) := Array.mkEmpty mTokens
-  for m in [:mTokens] do
-    let curIdx := baseIdx + m
-    let hyp := hyperRows[m]!
-    let gv := gvRows[m]!
-    let mut row := Array.mkEmpty hcW
-    for c in [:hcW] do
-      let mut csum := 0.0
-      for k in [:d.convKernel] do
-        let tapShift := (d.convKernel - 1 - k) * dil
-        let srcVec := if curIdx >= tapShift then fullSeq[curIdx - tapShift]! else zeroVec
-        csum := csum + srcVec[c]! * convW[c * d.convKernel + k]!
-      row := row.push (hyp[c]! + gv[c]! + siluF csum)
-    outHyper := outHyper.push row
-  let newHist := if histNeed == 0 then #[] else fullSeq.extract (fullSeq.size - histNeed) fullSeq.size
-  return (outHyper, { prevTokens := #[p2, p1], convHist := newHist })
+        gvFlat := gvFlat.push (sig * vProjFlat[vBase + i]!)
+  let gvBa := floatsToByteArray gvFlat
+  let gvNormBa ← hyperOp 0 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
+    d.rmsEps gvBa nCnvWBa ByteArray.empty
+  let convAndHist ← causalConv1d mTokens.toUInt32 hcW.toUInt32 d.convKernel.toUInt32
+    d.pleNgramSize.toUInt32 1 st.convHist gvNormBa convWBa
+  let convBytes := mTokens * hcW * 4
+  let convOutBa := convAndHist.extract 0 convBytes
+  let newHist := convAndHist.extract convBytes convAndHist.size
+  let sum1 ← hyperOp 5 mTokens.toUInt32 1 hcW.toUInt32 0.0 hyperBa gvBa ByteArray.empty
+  let outHyperBa ← hyperOp 5 mTokens.toUInt32 1 hcW.toUInt32 0.0 sum1 convOutBa ByteArray.empty
+  return (outHyperBa, { prevTokens := #[p2, p1], convHist := newHist })
 
 /-- Gated DeltaNet (`Qwen4MoeTextGatedDeltaNet`, `modeling_qwen4_moe.py:384-644`). -/
 private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
@@ -731,43 +742,27 @@ private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let keyDim := d.numKHeads * d.linHeadDim
   let valDim := d.numVHeads * d.linHeadDim
   let convDim := 2 * keyDim + valDim
-  let qkvFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.qkv" mTokens xBa)
+  let qkvBa ← runGemmBa rt s!"{pfx}.qkv" mTokens xBa
   let zBa ← runGemmBa rt s!"{pfx}.z" mTokens xBa
   let aBa ← runGemmBa rt s!"{pfx}.a" mTokens xBa
   let bBa ← runGemmBa rt s!"{pfx}.b" mTokens xBa
-  let convW ← getSmall rt s!"{pfx}.conv"
+  let convWBa ← getSmallBa rt s!"{pfx}.conv"
   let aLogBa ← getSmallBa rt s!"{pfx}.alog"
   let dtBiasBa ← getSmallBa rt s!"{pfx}.dtb"
   let normWBa ← getSmallBa rt s!"{pfx}.norm"
 
-  let histNeed := d.convKernel - 1
-  let zeroConv := Array.replicate convDim 0.0
-  let mut qkvRows : Array (Array Float) := Array.mkEmpty mTokens
-  for m in [:mTokens] do
-    qkvRows := qkvRows.push (qkvFlat.extract (m * convDim) ((m + 1) * convDim))
-  let padC := if st.convHist.size < histNeed then histNeed - st.convHist.size else 0
-  let convSeq := Array.replicate padC zeroConv ++
-    (if st.convHist.size > histNeed then st.convHist.extract (st.convHist.size - histNeed) st.convHist.size else st.convHist) ++
-    qkvRows
-  let baseIdx := convSeq.size - mTokens
-  let mut convOutFlat : Array Float := Array.mkEmpty (mTokens * convDim)
-  for m in [:mTokens] do
-    let curIdx := baseIdx + m
-    for c in [:convDim] do
-      let mut acc := 0.0
-      for k in [:d.convKernel] do
-        let shift := d.convKernel - 1 - k
-        let sv := if curIdx >= shift then convSeq[curIdx - shift]! else zeroConv
-        acc := acc + sv[c]! * convW[c * d.convKernel + k]!
-      convOutFlat := convOutFlat.push (siluF acc)
+  let convAndHist ← causalConv1d mTokens.toUInt32 convDim.toUInt32 d.convKernel.toUInt32
+    1 1 st.convHist qkvBa convWBa
+  let convOutBytes := mTokens * convDim * 4
+  let convOutBa := convAndHist.extract 0 convOutBytes
+  let newHist := convAndHist.extract convOutBytes convAndHist.size
 
   let stepBa ← deltanetStep mTokens.toUInt32 d.numKHeads.toUInt32 d.numVHeads.toUInt32
-    d.linHeadDim.toUInt32 d.rmsEps (floatsToByteArray convOutFlat) aBa bBa zBa aLogBa dtBiasBa normWBa st.recState
+    d.linHeadDim.toUInt32 d.rmsEps convOutBa aBa bBa zBa aLogBa dtBiasBa normWBa st.recState
   let coreBytes := mTokens * valDim * 4
   let coreBa := stepBa.extract 0 coreBytes
   let nextRecBa := stepBa.extract coreBytes stepBa.size
   let outBa ← runGemmBa rt s!"{pfx}.out" mTokens coreBa
-  let newHist := if histNeed == 0 then #[] else convSeq.extract (convSeq.size - histNeed) convSeq.size
   return (outBa, { convHist := newHist, recState := nextRecBa })
 
 /-- Qwen Sparse Attention + MQA Block-4 Indexer (`modeling_qwen4_moe.py:1291-1488`). -/
@@ -878,87 +873,27 @@ private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let h := d.hiddenDim
   let si := d.sharedInterm
   let ei := d.moeInterm
-  let shG := byteArrayToFloats (← runGemmBa rt s!"{pfx}.sh_g" mTokens xBa)
-  let shU := byteArrayToFloats (← runGemmBa rt s!"{pfx}.sh_u" mTokens xBa)
-  let mut shMid := Array.mkEmpty (mTokens * si)
-  for i in [:mTokens * si] do shMid := shMid.push (siluF shG[i]! * shU[i]!)
-  let shOut := byteArrayToFloats (← runGemmBa rt s!"{pfx}.sh_d" mTokens (floatsToByteArray shMid))
-  let shGate := byteArrayToFloats (← runGemmBa rt s!"{pfx}.sh_w" mTokens xBa)
-
-  let mut outRows : Array (Array Float) := Array.mkEmpty mTokens
-  for m in [:mTokens] do
-    let g := sigmoidF shGate[m]!
-    let mut row := Array.mkEmpty h
-    for i in [:h] do row := row.push (g * shOut[m * h + i]!)
-    outRows := outRows.push row
-
-  let rLogits := byteArrayToFloats (← runGemmBa rt s!"{pfx}.gate" mTokens xBa)
+  let shGBa ← runGemmBa rt s!"{pfx}.sh_g" mTokens xBa
+  let shUBa ← runGemmBa rt s!"{pfx}.sh_u" mTokens xBa
+  let shMidBa ← hyperOp 4 mTokens.toUInt32 1 si.toUInt32 0.0 shGBa shUBa ByteArray.empty
+  let shOutBa ← runGemmBa rt s!"{pfx}.sh_d" mTokens shMidBa
+  let shGateBa ← runGemmBa rt s!"{pfx}.sh_w" mTokens xBa
+  let rLogitsBa ← runGemmBa rt s!"{pfx}.gate" mTokens xBa
   let some tGu := rt.tensorMap.get? s!"{pfx}.exp_gu"
     | throw (IO.userError s!"Qwen4Runtime: missing `{pfx}.exp_gu`")
   let some tDn := rt.tensorMap.get? s!"{pfx}.exp_dn"
     | throw (IO.userError s!"Qwen4Runtime: missing `{pfx}.exp_dn`")
-  let guOneBytes := tGu.fmt.tiledBytes (2 * ei) h
-  let dnOneBytes := tDn.fmt.tiledBytes h ei
-
-  let mut hitsPerExp : Array (Array (Nat × Float)) := Array.replicate d.numExperts #[]
-  for m in [:mTokens] do
-    let lBase := m * d.numExperts
-    let mut mx := -1.0e30
-    for e in [:d.numExperts] do
-      let v := rLogits[lBase + e]!
-      if v > mx then mx := v
-    let mut probs := Array.mkEmpty d.numExperts
-    let mut psum := 0.0
-    for e in [:d.numExperts] do
-      let p := Float.exp (rLogits[lBase + e]! - mx)
-      probs := probs.push p
-      psum := psum + p
-    let invP := if psum > 0.0 then 1.0 / psum else 0.0
-    probs := probs.map (· * invP)
-    let mut topIds : Array Nat := Array.mkEmpty d.topK
-    let mut topW : Array Float := Array.mkEmpty d.topK
-    let mut wSum := 0.0
-    for _ in [:d.topK] do
-      let mut bestE := 0
-      let mut bestP := -1.0
-      for e in [:d.numExperts] do
-        if probs[e]! > bestP then bestP := probs[e]!; bestE := e
-      topIds := topIds.push bestE
-      topW := topW.push bestP
-      wSum := wSum + bestP
-      probs := probs.set! bestE (-2.0)
-    let invW := if wSum > 0.0 then 1.0 / wSum else 0.0
-    for k in [:d.topK] do
-      let eid := topIds[k]!
-      let ew := topW[k]! * invW
-      hitsPerExp := hitsPerExp.set! eid (hitsPerExp[eid]!.push (m, ew))
-
-  let tokBytes := h * 4
-  for eid in [:d.numExperts] do
-    let hits := hitsPerExp[eid]!
-    if !hits.isEmpty then
-      let hitM := hits.size
-      let mut xSubBa := ByteArray.emptyWithCapacity (hitM * tokBytes)
-      for (m, _) in hits do
-        xSubBa := xSubBa ++ xBa.extract (m * tokBytes) ((m + 1) * tokBytes)
-      let guOut := byteArrayToFloats (← runGemmEntryBa rt tGu (eid * guOneBytes) (2 * ei) hitM xSubBa)
-      let mut midSub := Array.mkEmpty (hitM * ei)
-      for hm in [:hitM] do
-        let base := hm * (2 * ei)
-        for i in [:ei] do
-          midSub := midSub.push (siluF guOut[base + i]! * guOut[base + ei + i]!)
-      let dnOut := byteArrayToFloats (← runGemmEntryBa rt tDn (eid * dnOneBytes) h hitM (floatsToByteArray midSub))
-      for hm in [:hitM] do
-        let (m, ew) := hits[hm]!
-        let mut row := outRows[m]!
-        let dBase := hm * h
-        for i in [:h] do
-          row := row.set! i (row[i]! + ew * dnOut[dBase + i]!)
-        outRows := outRows.set! m row
-
-  let mut flatOut := Array.mkEmpty (mTokens * h)
-  for r in outRows do flatOut := flatOut ++ r
-  return floatsToByteArray flatOut
+  let some guBh := lookupBankHandle? rt.bankIds tGu.bankId
+    | throw (IO.userError s!"Qwen4Runtime: missing bank {tGu.bankId}")
+  let some dnBh := lookupBankHandle? rt.bankIds tDn.bankId
+    | throw (IO.userError s!"Qwen4Runtime: missing bank {tDn.bankId}")
+  let fmtTag := quantFormatToTag tGu.fmt
+  if tGu.fmt != tDn.fmt || tGu.hadBlock != tDn.hadBlock || fmtTag > 3 then
+    throw (IO.userError s!"Qwen4Runtime: unsupported expert format mismatch in `{pfx}`")
+  moeRouted guBh tGu.inBankOffset.toUInt64 dnBh tDn.inBankOffset.toUInt64
+    fmtTag.toUInt32 tGu.hadBlock.toUInt32 mTokens.toUInt32 h.toUInt32
+    d.numExperts.toUInt32 d.topK.toUInt32 ei.toUInt32
+    xBa rLogitsBa shOutBa shGateBa
 
 /-! ## Full 40-Layer Forward Pass, `blk.40` MTP Speculative Decode, & WikiText-2 PPL -/
 
@@ -967,20 +902,15 @@ private def argmaxBatchBa (vocabSize mRows : Nat) (logitsBa : ByteArray) : IO (A
   return byteArrayToNatsU32 idsBa
 
 /-- Run `tokIds` (`M >= 1` tokens starting at `cache0.seqLen`) through all `numLayers` backbone layers,
-    returning `(logitsF32Ba, multiStreamHyperRows [M][4*H], updatedCache)`. -/
+    returning `(logitsF32Ba, multiStreamHyperBa [M * hcCount * H * 4 B], updatedCache)`. -/
 def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
     (computeAllLogits : Bool := true) (engramWorkers : Nat := 8) :
-    IO (ByteArray × Array (Array Float) × Qwen4CacheState) := do
-  if tokIds.isEmpty then return (ByteArray.empty, #[], cache0)
+    IO (ByteArray × ByteArray × Qwen4CacheState) := do
+  if tokIds.isEmpty then return (ByteArray.empty, ByteArray.empty, cache0)
   let d := rt.dims
   let mTokens := tokIds.size
-  let embRows ← embedTokensBatch rt tokIds
-  let mut hyperRows : Array (Array Float) := Array.mkEmpty mTokens
-  for m in [:mTokens] do
-    let e := embRows[m]!
-    let mut rep := Array.mkEmpty (d.hcCount * d.hiddenDim)
-    for _ in [:d.hcCount] do rep := rep ++ e
-    hyperRows := hyperRows.push rep
+  let hyperStepBytes := d.hcCount * d.hiddenDim * 4
+  let mut hyperBa ← embedTokensBa rt tokIds d.hcCount
 
   let mut dnArr := cache0.deltaNet
   let mut qsaArr := cache0.qsa
@@ -989,10 +919,10 @@ def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheSt
 
   for l in [:d.numLayers] do
     if d.pleLayerIdx? == some l then
-      let (h1, p1) ← forwardPle rt l tokIds hyperRows pleSt engramWorkers
-      hyperRows := h1
+      let (h1, p1) ← forwardPle rt l tokIds hyperBa pleSt engramWorkers
+      hyperBa := h1
       pleSt := p1
-    let (attnInBa, attnInj) ← forwardHyperConn rt s!"b.{l}.ahc" mTokens hyperRows true
+    let (attnInBa, attnInjBa) ← forwardHyperConn rt s!"b.{l}.ahc" mTokens hyperBa true
     let attnOutBa ←
       if (rt.tensorMap.get? s!"b.{l}.sa.q").isSome then
         let (o, q1) ← forwardQsa rt s!"b.{l}.sa" startPos mTokens attnInBa qsaArr[l]!
@@ -1002,84 +932,71 @@ def forwardBatch (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheSt
         let (o, d1) ← forwardDeltaNet rt s!"b.{l}.dn" mTokens attnInBa dnArr[l]!
         dnArr := dnArr.set! l d1
         pure o
-    hyperRows := applyHyperInjectBa d hyperRows attnOutBa attnInj
+    hyperBa ← applyHyperInjectBa d mTokens hyperBa attnOutBa attnInjBa
 
-    let (mlpInBa, mlpInj) ← forwardHyperConn rt s!"b.{l}.mhc" mTokens hyperRows true
+    let (mlpInBa, mlpInjBa) ← forwardHyperConn rt s!"b.{l}.mhc" mTokens hyperBa true
     let mlpOutBa ← forwardMoe rt s!"b.{l}.moe" mTokens mlpInBa
-    hyperRows := applyHyperInjectBa d hyperRows mlpOutBa mlpInj
+    hyperBa ← applyHyperInjectBa d mTokens hyperBa mlpOutBa mlpInjBa
 
-  let rowsForHead := if computeAllLogits then hyperRows else #[hyperRows[mTokens - 1]!]
-  let (finalBa, _) ← forwardHyperConn rt "hc_mix" rowsForHead.size rowsForHead false
-  let logitsBa ← runGemmBa rt "lm_head" rowsForHead.size finalBa
+  let lastHyperBa := hyperBa.extract ((mTokens - 1) * hyperStepBytes) (mTokens * hyperStepBytes)
+  let headCount := if computeAllLogits then mTokens else 1
+  let headHyperBa := if computeAllLogits then hyperBa else lastHyperBa
+  let (finalBa, _) ← forwardHyperConn rt "hc_mix" headCount headHyperBa false
+  let logitsBa ← runGemmBa rt "lm_head" headCount finalBa
   let nextCache : Qwen4CacheState := {
     seqLen := startPos + mTokens
     deltaNet := dnArr
     qsa := qsaArr
     ple := pleSt
     mtpQsa := cache0.mtpQsa
-    lastHyper := hyperRows[mTokens - 1]!
+    lastHyper := lastHyperBa
   }
-  return (logitsBa, hyperRows, nextCache)
+  return (logitsBa, hyperBa, nextCache)
 
-/-- Batched MTP QSA cache warmup over `m` pairs `(prevHypers[k], nextToks[k])` at `mtpQsa0.seqLen`. -/
-private def mtpWarmBatch (rt : Qwen4Runtime) (nextToks : Array Nat) (prevHypers : Array (Array Float))
+/-- Batched MTP QSA cache warmup over `m` pairs `(prevHypersBa [m*hc*H], nextToks[0..m-1])` at `mtpQsa0.seqLen`. -/
+private def mtpWarmBatch (rt : Qwen4Runtime) (nextToks : Array Nat) (prevHypersBa : ByteArray)
     (mtpQsa0 : QsaLayerState) : IO QsaLayerState := do
-  let m := min nextToks.size prevHypers.size
-  if m == 0 then return mtpQsa0
   let d := rt.dims
   let h := d.hiddenDim
-  let embRows ← embedTokensBatch rt (nextToks.extract 0 m)
-  let nEmbW ← getSmall rt "mtp.n_emb"
-  let nHidW ← getSmall rt "mtp.n_hid"
-  let mut embNormFlat : Array Float := Array.mkEmpty (m * h)
-  let mut hidNormFlat : Array Float := Array.mkEmpty (m * d.hcCount * h)
-  for k in [:m] do
-    embNormFlat := embNormFlat ++ qwen4RmsNormOffset embRows[k]! nEmbW h d.rmsEps
-    hidNormFlat := hidNormFlat ++ qwen4RmsNormOffset prevHypers[k]! nHidW h d.rmsEps
-  let embProj := byteArrayToFloats (← runGemmBa rt "mtp.fc_emb" m (floatsToByteArray embNormFlat))
-  let hidProj := byteArrayToFloats (← runGemmBa rt "mtp.fc_hid" (m * d.hcCount) (floatsToByteArray hidNormFlat))
-  let mut hyperRows : Array (Array Float) := Array.mkEmpty m
-  for k in [:m] do
-    let eBase := k * h
-    let hBase := k * d.hcCount * h
-    let mut backbone := Array.mkEmpty (d.hcCount * h)
-    for s in [:d.hcCount] do
-      let sOff := hBase + s * h
-      for i in [:h] do
-        backbone := backbone.push (hidProj[sOff + i]! + embProj[eBase + i]!)
-    hyperRows := hyperRows.push backbone
-  let (attnInBa, _) ← forwardHyperConn rt "mtp.l.ahc" m hyperRows false
+  let hyperStepBytes := d.hcCount * h * 4
+  let m := min nextToks.size (prevHypersBa.size / max hyperStepBytes 1)
+  if m == 0 then return mtpQsa0
+  let embBa ← embedTokensBa rt (nextToks.extract 0 m) 1
+  let nEmbWBa ← getSmallBa rt "mtp.n_emb"
+  let nHidWBa ← getSmallBa rt "mtp.n_hid"
+  let embNormBa ← hyperOp 0 m.toUInt32 1 h.toUInt32 d.rmsEps embBa nEmbWBa ByteArray.empty
+  let hidSliceBa := prevHypersBa.extract 0 (m * hyperStepBytes)
+  let hidNormBa ← hyperOp 0 m.toUInt32 d.hcCount.toUInt32 h.toUInt32 d.rmsEps hidSliceBa nHidWBa ByteArray.empty
+  let embProjBa ← runGemmBa rt "mtp.fc_emb" m embNormBa
+  let hidProjBa ← runGemmBa rt "mtp.fc_hid" (m * d.hcCount) hidNormBa
+  let hyperBa ← hyperOp 5 m.toUInt32 d.hcCount.toUInt32 h.toUInt32 0.0 hidProjBa embProjBa ByteArray.empty
+  let (attnInBa, _) ← forwardHyperConn rt "mtp.l.ahc" m hyperBa false
   let (_, mtpQsa1) ← forwardQsa rt "mtp.l.sa" mtpQsa0.seqLen m attnInBa mtpQsa0
   return mtpQsa1
 
 /-- One `blk.40` MTP (`mtp.*`) draft step (`mtp.go:75-100`). -/
-def mtpDraftOne (rt : Qwen4Runtime) (pos curTok : Nat) (prevHyper : Array Float)
-    (mtpQsa0 : QsaLayerState) : IO (Nat × Array Float × QsaLayerState) := do
+def mtpDraftOne (rt : Qwen4Runtime) (pos curTok : Nat) (prevHyperBa : ByteArray)
+    (mtpQsa0 : QsaLayerState) : IO (Nat × ByteArray × QsaLayerState) := do
   let d := rt.dims
   let h := d.hiddenDim
-  let embRows ← embedTokensBatch rt #[curTok]
-  let nEmbW ← getSmall rt "mtp.n_emb"
-  let nHidW ← getSmall rt "mtp.n_hid"
-  let embNorm := qwen4RmsNormOffset embRows[0]! nEmbW h d.rmsEps
-  let embProj := byteArrayToFloats (← runGemmBa rt "mtp.fc_emb" 1 (floatsToByteArray embNorm))
-  let hidNorm := qwen4RmsNormOffset prevHyper nHidW h d.rmsEps
-  let hidProj := byteArrayToFloats (← runGemmBa rt "mtp.fc_hid" d.hcCount (floatsToByteArray hidNorm))
-  let mut backbone := Array.mkEmpty (d.hcCount * h)
-  for s in [:d.hcCount] do
-    let sOff := s * h
-    for i in [:h] do
-      backbone := backbone.push (hidProj[sOff + i]! + embProj[i]!)
-  let mut hyperRows := #[backbone]
-  let (attnInBa, attnInj) ← forwardHyperConn rt "mtp.l.ahc" 1 hyperRows true
+  let embBa ← embedTokensBa rt #[curTok] 1
+  let nEmbWBa ← getSmallBa rt "mtp.n_emb"
+  let nHidWBa ← getSmallBa rt "mtp.n_hid"
+  let embNormBa ← hyperOp 0 1 1 h.toUInt32 d.rmsEps embBa nEmbWBa ByteArray.empty
+  let embProjBa ← runGemmBa rt "mtp.fc_emb" 1 embNormBa
+  let hidNormBa ← hyperOp 0 1 d.hcCount.toUInt32 h.toUInt32 d.rmsEps prevHyperBa nHidWBa ByteArray.empty
+  let hidProjBa ← runGemmBa rt "mtp.fc_hid" d.hcCount hidNormBa
+  let mut hyperBa ← hyperOp 5 1 d.hcCount.toUInt32 h.toUInt32 0.0 hidProjBa embProjBa ByteArray.empty
+  let (attnInBa, attnInjBa) ← forwardHyperConn rt "mtp.l.ahc" 1 hyperBa true
   let (attnOutBa, mtpQsa1) ← forwardQsa rt "mtp.l.sa" pos 1 attnInBa mtpQsa0
-  hyperRows := applyHyperInjectBa d hyperRows attnOutBa attnInj
-  let (mlpInBa, mlpInj) ← forwardHyperConn rt "mtp.l.mhc" 1 hyperRows true
+  hyperBa ← applyHyperInjectBa d 1 hyperBa attnOutBa attnInjBa
+  let (mlpInBa, mlpInjBa) ← forwardHyperConn rt "mtp.l.mhc" 1 hyperBa true
   let mlpOutBa ← forwardMoe rt "mtp.l.moe" 1 mlpInBa
-  hyperRows := applyHyperInjectBa d hyperRows mlpOutBa mlpInj
-  let (sampleBa, _) ← forwardHyperConn rt "mtp.mix" 1 hyperRows false
+  hyperBa ← applyHyperInjectBa d 1 hyperBa mlpOutBa mlpInjBa
+  let (sampleBa, _) ← forwardHyperConn rt "mtp.mix" 1 hyperBa false
   let logitsBa ← runGemmBa rt "lm_head" 1 sampleBa
   let bestIds ← argmaxBatchBa d.vocabSize 1 logitsBa
-  return (bestIds[0]!, hyperRows[0]!, mtpQsa1)
+  return (bestIds[0]!, hyperBa, mtpQsa1)
 
 /-- Telemetry receipt for one `generateTokens` call. -/
 structure RuntimeGenStats where
@@ -1110,27 +1027,28 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
   let mut cache := Qwen4CacheState.empty d
   let mut pos := 0
   let mut lastLogitsBa : ByteArray := ByteArray.empty
-  let mut carryHyper? : Option (Array Float) := none
+  let mut carryHyper? : Option ByteArray := none
+  let hyperStepBytes := d.hcCount * d.hiddenDim * 4
   let stepSz := max prefillChunk 1
   while pos < pIds.size do
     let stop := min pIds.size (pos + stepSz)
     let chunk := pIds.extract pos stop
-    let (lgBa, hypRows, c1) ← rt.forwardBatch chunk cache (computeAllLogits := false) engramWorkers
+    let (lgBa, hypAllBa, c1) ← rt.forwardBatch chunk cache (computeAllLogits := false) engramWorkers
     lastLogitsBa := lgBa
     let mut mqNext := c1.mtpQsa
     if rt.hasMtp && mtpWidth > 1 then
       let mut warmToks : Array Nat := #[]
-      let mut warmHyps : Array (Array Float) := #[]
+      let mut warmHypsBa : ByteArray := ByteArray.empty
       if let some prevH := carryHyper? then
         warmToks := warmToks.push chunk[0]!
-        warmHyps := warmHyps.push prevH
+        warmHypsBa := warmHypsBa ++ prevH
       if chunk.size >= 2 then
         for k in [:chunk.size - 1] do
           warmToks := warmToks.push chunk[k + 1]!
-          warmHyps := warmHyps.push hypRows[k]!
+          warmHypsBa := warmHypsBa ++ hypAllBa.extract (k * hyperStepBytes) ((k + 1) * hyperStepBytes)
       if !warmToks.isEmpty then
-        mqNext ← rt.mtpWarmBatch warmToks warmHyps mqNext
-      carryHyper? := some hypRows[chunk.size - 1]!
+        mqNext ← rt.mtpWarmBatch warmToks warmHypsBa mqNext
+      carryHyper? := some (hypAllBa.extract ((chunk.size - 1) * hyperStepBytes) (chunk.size * hyperStepBytes))
     cache := { c1 with mtpQsa := mqNext }
     pos := stop
   let t1 ← IO.monoMsNow
@@ -1167,7 +1085,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     if w ≤ 1 then
       let prevH := cache.lastHyper
       let (lgBa, _, c1) ← rt.forwardBatch #[curAnchor] cache (computeAllLogits := false) engramWorkers
-      let mq1 ← if rt.hasMtp && effWidth > 1 then rt.mtpWarmBatch #[curAnchor] #[prevH] c1.mtpQsa else pure c1.mtpQsa
+      let mq1 ← if rt.hasMtp && effWidth > 1 then rt.mtpWarmBatch #[curAnchor] prevH c1.mtpQsa else pure c1.mtpQsa
       cache := { c1 with mtpQsa := mq1 }
       let nxtIds ← argmaxBatchBa d.vocabSize 1 lgBa
       let nxt := nxtIds[0]!
@@ -1203,13 +1121,13 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
       -- `mQsaFirstSnap` already consumed `(savedCache.lastHyper, draftChain[0])` (`seqLen == savedCache.seqLen`).
       -- For `nAcc > 1`, warm the remaining `nAcc - 1` accepted tokens with their true target hidden states!
       if nAcc == w then
-        let mQsaFull ← rt.mtpWarmBatch (draftChain.extract 1 w) (hypAll.extract 0 (w - 1)) mQsaFirstSnap
+        let mQsaFull ← rt.mtpWarmBatch (draftChain.extract 1 w) (hypAll.extract 0 ((w - 1) * hyperStepBytes)) mQsaFirstSnap
         cache := { cFull with mtpQsa := mQsaFull }
       else
         let (_, hypRolled, cRolled) ← rt.forwardBatch (draftChain.extract 0 nAcc) savedCache (computeAllLogits := false) engramWorkers
         let mQsaRolled ←
           if nAcc ≤ 1 then pure mQsaFirstSnap
-          else rt.mtpWarmBatch (draftChain.extract 1 nAcc) (hypRolled.extract 0 (nAcc - 1)) mQsaFirstSnap
+          else rt.mtpWarmBatch (draftChain.extract 1 nAcc) (hypRolled.extract 0 ((nAcc - 1) * hyperStepBytes)) mQsaFirstSnap
         cache := { cRolled with mtpQsa := mQsaRolled }
 
       let mut hitStop := false
@@ -1241,88 +1159,136 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     mtpSteps      := steps
     mtpAccepted   := acceptedExtra })
 
-/-- Exact teacher-forced cross-entropy perplexity `exp(-1/N ∑ log P(tok_{t+1} | tok_{≤t}))` in chunks of `chunkSz`. -/
+/-- Exact teacher-forced cross-entropy perplexity `exp(-1/N ∑ log P(tok_{t+1} | tok_{≤t}))`.
+    When `tokenIds.size >= win` and `win >= 64`, evaluates standard `llama-perplexity` non-overlapping
+    `win`-token windows, prefilling the first `win / 2` context tokens (`computeAllLogits := false`) and
+    scoring second-half predictions `pos ∈ [win / 2, win - 2]` so every scored token has `>= win / 2`
+    left context. For shorter sequences, scores all `tokenIds.size - 1` next-token transitions. -/
 def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 64)
     (contextWindow : Nat := 512) : IO Float := do
   if tokenIds.size < 2 then
     throw (IO.userError "evalPerplexity requires at least 2 tokens")
   let d := rt.dims
-  let totalPred := tokenIds.size - 1
   let win := max contextWindow 2
-  let mut nllSum : Float := 0.0
-  let mut scoredCount : Nat := 0
-  let mut winStart := 0
-  while winStart < totalPred do
-    let winEnd := min tokenIds.size (winStart + win)
-    if winEnd - winStart ≥ 2 then
+  let step := max chunkSz 1
+  if tokenIds.size ≥ win && win ≥ 64 then
+    let nChunks := tokenIds.size / win
+    let first := win / 2
+    let nPred := win - 1
+    let mut nllSum : Float := 0.0
+    let mut scoredCount : Nat := 0
+    for ci in [:nChunks] do
+      let base := ci * win
       let mut cache := Qwen4CacheState.empty d
-      let nLocal := winEnd - winStart - 1
       let mut pos := 0
-      let step := max chunkSz 1
-      while pos < nLocal do
-        let stop := min nLocal (pos + step)
-        let chunk := tokenIds.extract (winStart + pos) (winStart + stop)
-        let targets := (tokenIds.extract (winStart + pos + 1) (winStart + stop + 1)).map (·.toUInt32)
+      while pos < first do
+        let stop := min first (pos + step)
+        let warm := tokenIds.extract (base + pos) (base + stop)
+        let (_, _, c1) ← rt.forwardBatch warm cache (computeAllLogits := false)
+        cache := c1
+        pos := stop
+      while pos < nPred do
+        let stop := min nPred (pos + step)
+        let chunk := tokenIds.extract (base + pos) (base + stop)
+        let targets := (tokenIds.extract (base + pos + 1) (base + stop + 1)).map (·.toUInt32)
         let (lgBa, _, c1) ← rt.forwardBatch chunk cache (computeAllLogits := true)
         cache := c1
         let nllBa ← logitsEval chunk.size.toUInt32 d.vocabSize.toUInt32 1 lgBa (u32ArrayToByteArray targets)
         nllSum := nllSum + readF64LE nllBa
         scoredCount := scoredCount + chunk.size
         pos := stop
-    winStart := winStart + win - 1
-  return Float.exp (nllSum / Float.ofNat (max scoredCount 1))
+      if nChunks ≥ 2 then
+        let curPpl := Float.exp (nllSum / Float.ofNat (max scoredCount 1))
+        IO.eprintln s!"[evalPerplexity] [{ci + 1}/{nChunks}] scored={scoredCount} ppl={curPpl}"
+    return Float.exp (nllSum / Float.ofNat (max scoredCount 1))
+  else
+    let totalPred := tokenIds.size - 1
+    let mut nllSum : Float := 0.0
+    let mut scoredCount : Nat := 0
+    let mut winStart := 0
+    while winStart < totalPred do
+      let winEnd := min tokenIds.size (winStart + win)
+      if winEnd - winStart ≥ 2 then
+        let mut cache := Qwen4CacheState.empty d
+        let nLocal := winEnd - winStart - 1
+        let mut pos := 0
+        while pos < nLocal do
+          let stop := min nLocal (pos + step)
+          let chunk := tokenIds.extract (winStart + pos) (winStart + stop)
+          let targets := (tokenIds.extract (winStart + pos + 1) (winStart + stop + 1)).map (·.toUInt32)
+          let (lgBa, _, c1) ← rt.forwardBatch chunk cache (computeAllLogits := true)
+          cache := c1
+          let nllBa ← logitsEval chunk.size.toUInt32 d.vocabSize.toUInt32 1 lgBa (u32ArrayToByteArray targets)
+          nllSum := nllSum + readF64LE nllBa
+          scoredCount := scoredCount + chunk.size
+          pos := stop
+      winStart := winStart + win - 1
+    return Float.exp (nllSum / Float.ofNat (max scoredCount 1))
 
 /-! ## Live 11-Run `receipts.json` Auto-Tuning Sweep (`TuneCampaign`) -/
 
-private def parseFirstNatInLine (line : String) : Nat :=
-  let digits := String.ofList (line.toList.filter fun c => '0' ≤ c && c ≤ '9')
-  digits.toNat?.getD 0
+/-- Observations from a single host. Event counters are monotonic totals since boot. -/
+structure TuneSample where
+  adspSsr : Nat
+  lmkdKills : Nat
+  cachedKiB : Nat
+  highWaterMiB : Nat
+  tempC : Nat
 
-private def readProcRssMiB : IO Nat := do
-  try
-    let txt ← IO.FS.readFile "/proc/self/status"
-    for ln in txt.splitOn "\n" do
-      if ln.startsWith "VmRSS:" then
-        return (parseFirstNatInLine ln) / 1024
-    return 0
-  catch _ => return 0
+private def procKiB (path key : String) : IO Nat := do
+  for line in (← IO.FS.readFile path).splitOn "\n" do
+    if line.startsWith key then
+      let fields := ((line.drop key.length).trimAscii.toString.splitOn " ").filter (· != "")
+      if let [value, "kB"] := fields then
+        if let some n := value.toNat? then return n
+  throw (IO.userError s!"missing or malformed {key} in {path}")
 
-private def readPeakThermalC : IO Nat := do
-  let mut best := 35
-  for z in [:16] do
-    try
-      let raw ← IO.FS.readFile s!"/sys/class/thermal/thermal_zone{z}/temp"
-      let v := parseFirstNatInLine raw
-      let deg := if v > 1000 then v / 1000 else v
-      if deg > best && deg < 130 then best := deg
-    catch _ => pure ()
-  return best
+private def readCounter (key : String) : IO Nat := do
+  let some path ← IO.getEnv key | throw (IO.userError s!"--tune-out requires {key} counter path")
+  let some n := parseStrictNat? (← IO.FS.readFile path)
+    | throw (IO.userError s!"invalid {key} counter at {path}")
+  return n
+
+/-- Fail closed on missing telemetry. A device-specific collector must expose the
+    two cumulative Android event counters and the peak temperature in millidegrees. -/
+def readTuneSample : IO TuneSample := do
+  let ssr ← readCounter "LINFER_ADSP_SSR_COUNT"
+  let kills ← readCounter "LINFER_LMKD_KILL_COUNT"
+  let peak ← readCounter "LINFER_PEAK_TEMP_MC"
+  if peak == 0 then throw (IO.userError "missing peak temperature")
+  let cached ← procKiB "/proc/meminfo" "Cached:"
+  let rss ← procKiB "/proc/self/status" "VmHWM:"
+  return ⟨ssr, kills, cached, (rss + 1023) / 1024, (peak + 999) / 1000⟩
 
 /-- Execute all 11 `(mtpWidth, chunkTokens, engramPrefetchDepth)` configurations (`runId = 0..10`)
     against `rt` (`decodeCount` tokens per run) and return a `TuneCampaign` satisfying `TuneCampaign.valid`. -/
 def runLiveTuneCampaign (rt : Qwen4Runtime) (promptIds : Array UInt32) (decodeCount : Nat := 16)
-    (limits : TuneGateLimits := { maxRssMiB := 14336, maxTempC := 90 }) : IO TuneCampaign := do
+    (limits : TuneGateLimits := { maxRssMiB := 14336, maxTempC := 90 })
+    (sample : IO TuneSample := readTuneSample) : IO TuneCampaign := do
   let configs : List (Nat × Nat × Nat) :=
     [ (1, 16, 1), (1, 64, 2), (2, 16, 2), (2, 32, 2), (2, 64, 4),
       (4, 16, 2), (4, 32, 3), (4, 64, 4), (6, 32, 3), (8, 32, 4), (8, 64, 4) ]
   let mut runs : List TuneRunReceipt := []
   let mut rid := 0
   for (w, ch, dep) in configs do
+    let before ← sample
     let (emitted, stats) ← rt.generateTokens promptIds (max decodeCount 2) w none ch dep false
-    let rss ← readProcRssMiB
-    let temp ← readPeakThermalC
-    let decMs := max stats.decodeMs 1
-    let tps := max 1 ((emitted.length * 1000) / decMs)
+    let after ← sample
+    if after.adspSsr < before.adspSsr || after.lmkdKills < before.lmkdKills then
+      throw (IO.userError s!"tuning counters reset during run {rid}")
+    -- The first token comes from prefill. Never round a stalled run up to 1 tok/s.
+    let tps := if stats.decodeMs == 0 then 0 else ((emitted.length - 1) * 1000) / stats.decodeMs
+    IO.eprintln s!"[tune] run={rid} width={w} prompt={stats.promptTokens} prefill_ms={stats.prefillMs} decoded={emitted.length - 1} decode_ms={stats.decodeMs} mtp_steps={stats.mtpSteps} mtp_accepted={stats.mtpAccepted}"
     runs := runs ++ [{
       runId := rid
       mtpWidth := w
       chunkTokens := ch
       engramPrefetchDepth := dep
-      adspSsrCount := 0
-      lmkdKillCount := 0
-      pageCacheDeltaKb := 0
-      peakRssMiB := rss
-      peakTempC := temp
+      adspSsrCount := after.adspSsr - before.adspSsr
+      lmkdKillCount := after.lmkdKills - before.lmkdKills
+      pageCacheDeltaKb := after.cachedKiB - before.cachedKiB
+      peakRssMiB := max before.highWaterMiB after.highWaterMiB
+      peakTempC := max before.tempC after.tempC
       effectiveTokPerSec := tps
     }]
     rid := rid + 1

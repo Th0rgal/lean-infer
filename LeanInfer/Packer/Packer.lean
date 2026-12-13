@@ -214,16 +214,18 @@ def tileFmtOfQuantFormat? : QuantFormat → Option TileFmt
     Unrotated formats use the diagonal weighting directly; rotated formats use the unweighted scale
     search plus dense rotated-domain code refinement (see the module header). -/
 def quantizeTileWeighted? (fmt : TileFmt) (w : Array Float) (hw : Array Float) (rows cols : Nat)
-    (hadBlock : Nat := 64) (densePasses : Nat := 2) : Option PackedTile := Id.run do
+    (hadBlock : Nat := if fmt.rotated then 64 else 0) (densePasses : Nat := 2) : Option PackedTile := Id.run do
   if !superTileShapeOk rows cols || w.size != rows * cols || hw.size != rows * cols then return none
-  if fmt.rotated && (cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock) then return none
-  let wr ← match (if fmt.rotated then fwhtBlocks? w hadBlock else some w) with
+  let useHad := fmt.rotated || (fmt == .hq4 && hadBlock > 0)
+  if useHad && (hadBlock < 64 || cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock) then return none
+  if !useHad && hadBlock != 0 then return none
+  let wr ← match (if useHad then fwhtBlocks? w hadBlock else some w) with
     | some v => pure v
     | none => return none
   let group (r cg : Nat) : Float × Array Nat := Id.run do
     let start := r * cols + cg * superTileGroupSize
     let vs := wr.extract start (start + superTileGroupSize)
-    if !fmt.rotated then
+    if !useHad then
       return quantizeGroupWeighted fmt.grid vs (hw.extract start (start + superTileGroupSize))
     else
       let (s, codes) := fmt.grid.quantizeGroup vs fp16Round
@@ -255,12 +257,13 @@ def cropMatrix (w : Array Float) (pcols rows cols : Nat) : Array Float :=
     `quantizeTileWeighted?`, giving exactly `QuantFormat.tiledBytes rows cols` bytes. Rotated
     formats still require `hadBlock ∣ cols`, so their padding is always empty. -/
 def quantizeTilePadded? (fmt : TileFmt) (w hw : Array Float) (rows cols : Nat)
-    (hadBlock : Nat := 64) : Option PackedTile :=
+    (hadBlock : Nat := if fmt.rotated then 64 else 0) : Option PackedTile :=
   if rows == 0 || cols == 0 || w.size != rows * cols || hw.size != rows * cols then none
   else
     let pr := QuantFormat.padTo64 rows
     let pc := QuantFormat.padTo64 cols
-    if fmt.rotated && pc != cols then none
+    let useHad := fmt.rotated || (fmt == .hq4 && hadBlock > 0)
+    if useHad && pc != cols then none
     else quantizeTileWeighted? fmt (padMatrix w rows cols pr pc) (padMatrix hw rows cols pr pc)
       pr pc hadBlock
 
@@ -486,6 +489,9 @@ def layoutEntryOk (e : PackLayoutEntry) : Bool :=
   decide (0 < e.fmt.tiledBytes e.rows e.cols) &&
   (if isHadamardRotatedQuant e.fmt then
      ModelArchSpec.isPowerOfTwo e.hadBlock && decide (64 ≤ e.hadBlock ∧ e.cols % e.hadBlock == 0)
+   else if allowsOptionalHadamardQuant e.fmt then
+     decide (e.hadBlock == 0) ||
+       (ModelArchSpec.isPowerOfTwo e.hadBlock && decide (64 ≤ e.hadBlock ∧ e.cols % e.hadBlock == 0))
    else
      decide (e.hadBlock == 0))
 
