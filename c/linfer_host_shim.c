@@ -1002,6 +1002,61 @@ __attribute__((target("dotprod")))
 __attribute__((target("+dotprod")))
 #endif
 #endif
+static void host_gemm_dot8(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
+    uint32_t ct = c->col_tiles;
+    for (uint32_t r = r0; r < r1; ++r) {
+        uint32_t lr = r & 63u;
+        for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
+            uint32_t mb = c->m_tok - m0 < 16 ? c->m_tok - m0 : 16;
+            float acc[16] = {0};
+            for (uint32_t cg = 0; cg < ct; ++cg) {
+                const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
+                const uint8_t *gp = st + lr * c->gb, *scale = st + c->pb + 2 * lr;
+                float sc = host_fp16_to_f32((uint16_t)scale[0] | ((uint16_t)scale[1] << 8));
+                /* Both halves fit signed bytes. Restore bit 7 after SDOT. */
+                int8x16_t lo[4], hi[4];
+                uint8x16x4_t planes = {{ vld1q_u8(gp), vld1q_u8(gp + 16),
+                                          vld1q_u8(gp + 32), vld1q_u8(gp + 48) }};
+                for (int i = 0; i < 4; ++i) {
+                    const uint8x16_t order = {0,8,16,24,32,40,48,56,1,9,17,25,33,41,49,57};
+                    uint8x16_t idx = vaddq_u8(order, vdupq_n_u8(2 * i));
+                    uint64x2_t u = vreinterpretq_u64_u8(vqtbl4q_u8(planes, idx));
+                    /* Transpose two 8x8 bit matrices by exchanging off-diagonal blocks. */
+                    uint64x2_t t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 7)), vdupq_n_u64(0x00aa00aa00aa00aaULL));
+                    u = veorq_u64(u, veorq_u64(t, vshlq_n_u64(t, 7)));
+                    t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 14)), vdupq_n_u64(0x0000cccc0000ccccULL));
+                    u = veorq_u64(u, veorq_u64(t, vshlq_n_u64(t, 14)));
+                    t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 28)), vdupq_n_u64(0x00000000f0f0f0f0ULL));
+                    u = veorq_u64(u, veorq_u64(t, vshlq_n_u64(t, 28)));
+                    uint8x16_t v = vreinterpretq_u8_u64(u);
+                    lo[i] = vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(127)));
+                    hi[i] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 1), vdupq_n_u8(64)));
+                }
+                for (uint32_t m = 0; m < mb; ++m) {
+                    size_t idx = (size_t)(m0 + m) * ct + cg;
+                    const int8_t *x = c->xq_all + idx * 64;
+                    int32x4_t l = vdupq_n_s32(0), h = vdupq_n_s32(0);
+                    for (int i = 0; i < 4; ++i) {
+                        int8x16_t v = vld1q_s8(x + 16*i);
+                        l = vdotq_s32(l, lo[i], v);
+                        h = vdotq_s32(h, hi[i], v);
+                    }
+                    int32x4_t d = vaddq_s32(l, vshlq_n_s32(h, 1));
+                    acc[m] += sc * ((float)vaddvq_s32(d) * c->xs_all[idx] + c->bias_all[idx]);
+                }
+            }
+            for (uint32_t m = 0; m < mb; ++m) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
+        }
+    }
+}
+
+#if !defined(__ARM_FEATURE_DOTPROD)
+#if defined(__clang__)
+__attribute__((target("dotprod")))
+#else
+__attribute__((target("+dotprod")))
+#endif
+#endif
 static void host_gemm_dot(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
     uint32_t ct = c->col_tiles;
     for (uint32_t r = r0; r < r1; ++r) {
@@ -1074,6 +1129,7 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (g_use_avx2) { host_gemm_quant_range_avx2(c, r0, r1); return; }
 #elif defined(LINFER_ARM_DOT)
+    if (g_use_dot && c->bits == 8) { host_gemm_dot8(c, r0, r1); return; }
     if (g_use_dot && c->bits >= 2 && c->bits <= 4) { host_gemm_dot(c, r0, r1); return; }
 #endif
     uint32_t ct = c->col_tiles, tst = c->total_st, gb = c->gb, pb = c->pb, bits = c->bits;
