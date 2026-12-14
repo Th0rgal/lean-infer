@@ -8,6 +8,11 @@ outputs of `quant_act_tiles`, including any zero padding and Hadamard transform.
 There is no server dispatch, full-model inference, CUDA speed claim or formal
 proof of native execution in this probe.
 
+The kernel uses neither CUDA headers nor libdevice. Both the probe and
+embedded build point Clang SDK discovery at a new empty directory. This
+avoids a version diagnostic from unrelated installed CUDA toolkits while
+retaining warnings as errors. It does not check JIT or driver compatibility.
+
 ## Contract
 
 Launch `linfer_projection(w,x,xs,bias,y,bits,rows,groups,tokens)` with a

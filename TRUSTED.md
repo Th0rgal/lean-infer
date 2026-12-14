@@ -253,7 +253,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 199 lines, fnv1a64=0x32a5522f7fdec295
-`cuda/embed.py`, 34 lines, fnv1a64=0x856e091c43d1d992
+`cuda/embed.py`, 37 lines, fnv1a64=0x1cac1d6ea9143fea
 `tests/cuda_driver.c`, 161 lines, fnv1a64=0x043707ca26f2c069
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
