@@ -337,6 +337,7 @@ private def findSmallCached? (rt : Qwen4Runtime) (name : String) : Option (Array
 /-- Cache telemetry is per open bank generation. Read before releasing the mapping. -/
 def logExpertCache (rt : Qwen4Runtime) : IO Unit := do
   for (bid, h) in rt.cachedBanks do
+    if (← bankCacheGet h 6) == 0 then continue
     let mut fields := #[]
     for (name, i) in [("pairs", 0), ("hits", 1), ("misses", 2), ("evictions", 3),
                       ("bypasses", 4), ("logical_bytes_saved", 5), ("reserved_bytes", 6)] do
@@ -507,7 +508,7 @@ private def trimExpertCaches (rt : Qwen4Runtime) : IO Unit := do
   if free.getD 0 < 2568 then
     rt.logExpertCache
     for (_, h) in rt.cachedBanks do
-      discard <| bankCacheSet h 0 0 0
+      if (← bankCacheGet h 6) != 0 then discard <| bankCacheSet h 0 0 0
 
 /-- Open and validate a `.linfer` v2 model container (+ optional `HQ_PAGE` Engram shard) via `O_DIRECT`. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)

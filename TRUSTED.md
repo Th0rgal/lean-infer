@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 1881 lines, fnv1a64=0x6780f565a9ef424b
+`c/linfer_host_shim.c`, 1954 lines, fnv1a64=0xb053fa19465ad6f1
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -115,6 +115,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   POSIX worker pool (`par_run`, startup-barrier synchronized) with hoisted `g_byte_expand[256]` 64-weight
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
   `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
+  On ARM64 Linux and Android the hardware capability bit ASIMDDP enables a separate SDOT
+  path for HQ2, HQ3 and HQ4. Other ARM64 platforms require compile-time dot-product support.
+  This path expands bit planes or nibbles in registers and accumulates signed 32-bit lanes.
   `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
   `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
   never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
@@ -135,7 +138,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_telemetry_set` / `linfer_telemetry_get` publish `/health`
   `(phase, tok_s, tokens_generated)` counters via C11 `__atomic` loads/stores (zero cross-thread
   `IO.Ref` sharing).
-- **Tested:** `linfer-host-test` (64/64 checks: `O_DIRECT` Engram shard + negative boundary tests,
+- **Tested:** `linfer-host-test` (75/75 checks including bounded expert reuse, `O_DIRECT` Engram shard + negative boundary tests,
   doorbell state machine, `O_DIRECT` prefix cache, `/health` & `/v1/chat/completions` & SSE, Qwen4
   248k `tiktoken.model` 36-token golden sequence, `enable_thinking` `<think></think>` chat prompt
   toggle, SIMD `bankGemm` vs `bankEmbedRow` parity across `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`, and
@@ -146,6 +149,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 - **Not tested:** Full 40-layer Qwen4 WikiText-2 PPL `< 5.25` and folded-Razr Wave 3–5 throughput gates.
 
 ## Standalone host test fixture
+
+`tests/arm_dot.c`, 83 lines, fnv1a64=0x9ab7f71670e18550
+
+`tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The test binary never links into the runtime.
 
 `tests/expert_read.c`, 187 lines, fnv1a64=0xbc86e1aa985464c7
 
@@ -160,7 +167,7 @@ resident output parity, forced contention, eviction, read failure and cleanup.
 ## Axiom-audit modules
 
 `LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
-`LeanInfer/Proofs/AxiomAudit.lean`, 137 lines, fnv1a64=0x55d1a4b485f0e6ac
+`LeanInfer/Proofs/AxiomAudit.lean`, 138 lines, fnv1a64=0x33cb7ab1cd1ba33d
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
   `LeanInfer.*` constant) and the hand-listed theorem audit.

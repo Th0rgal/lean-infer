@@ -134,3 +134,26 @@ can insert BOS at each window start depending on vocabulary configuration.
 Compare the actual ID stream and reset behavior before using an upstream
 score. The raw WikiText archive and the historical detokenized test text
 also have different hashes. Keep their results separate.
+
+## Reconstructing the historical corpus
+
+Run from the repository root with a local copy of the tokenizer from
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8).
+The helper verifies fixed SHA-256 digests before using the ZIP or executing
+the pinned lm-evaluation-harness Python preprocessor. It passes the entire
+UTF-8 test split as a single page. Splitting on lines first changes the result.
+
+```sh
+curl -fsSL https://huggingface.co/datasets/ggml-org/ci/resolve/927b3642933080f1b0e811e2f916e14c292992f9/wikitext-2-raw-v1.zip -o wiki.zip
+curl -fsSL https://raw.githubusercontent.com/EleutherAI/lm-evaluation-harness/a7286607ee29e2002382140a68dd3f4dba405b60/lm_eval/tasks/wikitext/preprocess_wikitext.py -o wiki.py
+python3 -I scripts/quality_corpus.py wiki.zip wiki.py "$CHECKPOINT/tiktoken.model" wiki_test_detok.txt
+lake env lean --run scripts/quality_tokens.lean "$CHECKPOINT/tiktoken.model" wiki_test_detok.txt 4096 prefix.u32
+python3 -I scripts/quality_corpus.py wiki.zip wiki.py "$CHECKPOINT/tiktoken.model" replay.txt --tokens prefix.u32
+cmp replay.txt wiki_test_detok.txt
+```
+
+The expected prefix SHA-256 is `f2637866b2783397da8ab3a81fb51bfd52269a1d4ff148fa07dee7536c198246`.
+Lean and the offline Transformers 5.27.1 tokenizer with tiktoken 0.14.0 agreed
+on all 4,096 IDs. The independent tokenizer emitted 284,768 IDs on the complete
+file. This check covers input identity only. BF16 inference still requires
+the checkpoint weights and an independent forward pass.

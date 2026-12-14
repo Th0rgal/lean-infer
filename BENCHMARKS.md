@@ -1,0 +1,153 @@
+# Controlled off-device chat benchmarks
+
+[scripts/bench.py](scripts/bench.py) drives a dedicated local `linfer-serve` or
+`llama-server` through the OpenAI chat endpoint. Use Linux with CPU affinity,
+a filesystem supporting direct reads, and Python 3.10+ without third-party
+packages. The driver starts one server at a time on loopback. Run only trusted
+binaries and manifests on an available host. No provider, phone, production
+server or cloud credentials are needed.
+
+## Run one case
+
+Prepare a UTF-8 prompt as one user message. The target prompt length includes
+the rendered chat template. Keep the underlying checkpoint, tokenizer,
+Engram table, reasoning mode, CPU affinity, available memory and accelerator
+residency fixed across both runs. Pin the source revision of every binary.
+Use a separate manifest for each server build, including upstream llama.cpp,
+any fork, the baseline and the candidate.
+
+The following example assumes a Linux host with CPUs 0–3 available. Replace
+the placeholder hashes with lowercase hexadecimal digests and set the paths,
+revision, actual build flags and hardware. Run from the directory containing
+the inputs. Paths are relative to the working directory. Keep all manifest
+contents and arguments safe to publish in the receipt.
+
+```json
+{
+  "engine": "linfer",
+  "binary": "./linfer-serve",
+  "revision": "<40-character commit>",
+  "build_flags": "-O3 -pthread -fPIC",
+  "model_id": "qwen4-35b-a3b-linfer",
+  "checkpoint_sha256": "<BF16 source manifest digest>",
+  "tokenizer_sha256": "<tiktoken.model digest>",
+  "engram_source_sha256": "<source table digest>",
+  "quantization": "HQ3_HAD",
+  "artifacts": {
+    "model": "qwen4-35b-a3b-hq3.linfer",
+    "tokenizer": "tiktoken.model",
+    "engram": "qwen4-engram-20b.hqpage"
+  },
+  "hardware": "DGX Spark, GB10, CPU only",
+  "track": "arm64-cpu",
+  "residency": "2048 MiB bank cap",
+  "budget_mib": 8192,
+  "args": ["--preload-limit-mib", "2048"],
+  "cpus": [0, 1, 2, 3],
+  "prompt": "prompt-512.txt",
+  "context": 4096,
+  "pp": 512,
+  "tg": 128,
+  "width": 1,
+  "warmups": 1,
+  "repetitions": 5,
+  "timeout_s": 1800
+}
+```
+
+For llama.cpp use `"engine": "llama.cpp"`, its binary and build details, a
+compatible `model_id` alias, the first GGUF as `artifacts.model` and every
+other shard and auxiliary file under distinct artifact keys. Tokenizer and
+Engram may be embedded. Pass the exact backend flags for the pinned revision
+in `args`, e.g. `["-ngl", "0"]` for a CPU build supporting that flag.
+Specify the appropriate draft options in a separate `mtp_args` array for
+llama.cpp widths greater than 1. Confirm the effective width from its logs.
+The two servers may define width differently. For Lean it includes the
+anchor. The driver sets the model path, loopback address, port and common
+server-specific flags. Do not duplicate those options.
+
+```sh
+python3 -B tests/bench_http.py
+python3 scripts/bench.py run baseline.json baseline-run.json
+python3 scripts/bench.py run candidate.json candidate-run.json
+python3 scripts/bench.py compare baseline-run.json candidate-run.json
+```
+
+The first two run commands work without quality evidence. Comparison requires
+the extra evidence below. Supply unused output paths. Each receipt records the
+configuration, commands, binary and artifact hashes, selected environment,
+host, UTC timestamps, startup time, raw samples, medians, nearest-rank p95
+and population variance. Artifact hashing uses direct reads before startup
+to avoid populating the weight page cache. It still exercises storage.
+Partial receipts have `complete=false`; retain them for diagnosis. Server logs
+go to stderr. Keep them separately and inspect any fallback messages.
+
+## Protocol
+
+- Use the cross product of pp128/512/2048, tg128/512 and widths 1/2/4/6/8.
+  Run longer contexts separately. Include code, prose, reasoning and structured
+  prompts. Repeat each case in alternating engine order. Increase repetitions
+  to at least 20 for meaningful latency tails.
+- Use zero warmups for a new process per sample. This measures the first
+  inference after server startup. OS and drive caches can survive restarts.
+  Treat these as process restarts only. Report cold storage separately with
+  independently verified cache state for each sample. Unset all GGML_* and
+  LLAMA_ARG_* overrides. Nonempty reasoning fields invalidate a sample.
+  Positive warmups run in the same process as the timed repetitions.
+  Prefix caching is disabled in Lean and the request sets `cache_prompt=false`.
+  Check the effective server policy separately.
+- A tg128 request asks for 129 completion tokens. The first is produced from
+  prefill. The client rejects truncation, early stops, wrong prompt lengths,
+  reported cache hits and invalid phase durations. Use long-form prompts that
+  satisfy the requested length. Keep early-stop failures in the experiment log.
+- Lean supplies `linfer_telemetry`. The client recomputes phase rates from
+  counts and milliseconds. It preserves MTP steps and extra accepted tokens.
+  In LeanInfer/Host/Runtime.lean the final verification sets
+  `w := min effWidth (rem + 1)` and counts accepted drafts before the
+  `emitted.size < maxNewTokens` guard. The surplus verification consumes
+  time but delivers no token. Effective decode counts only tokens delivered
+  after prefill. The response must still contain exactly tg + 1 tokens.
+  The server does not report draft attempts or rollback time here.
+- The llama.cpp adapter expects `usage` and, for phase timing, `timings` with
+  `prompt_n`, `predicted_n`, `prompt_ms` and `predicted_ms`. Confirm that
+  predicted time on the pinned build excludes first-token computation.
+  Missing phase timing leaves null fields and prevents comparison.
+- Request elapsed time includes client HTTP, generation and response parsing.
+  Server timing boundaries can differ. The comparison uses the ratio of
+  median whole-request times. Lean currently constructs the full SSE body
+  before sending, so TTFT and individual token latencies are unavailable.
+- Linux `VmHWM` is a process lifetime peak. Deltas of `read_bytes` and
+  `syscr` cover the entire server process during a request, including prefill.
+  Missing counters are null. To isolate decode traffic, subtract equal-prompt
+  runs with different generation lengths and divide by the token difference.
+
+## Comparison evidence and limits
+
+For each manifest add `prompt_ids_sha256` computed **independently for each
+engine** from the rendered input IDs (little-endian uint32) and a `quality`
+object with `ppl_ceiling_exclusive` set to 5.25 for this Qwen4 release, numeric `ppl`, `protocol_sha256` and `receipt_sha256`. Use the
+same pinned corpus, scoring windows, tokenization and evaluation protocol.
+Keep both raw quality receipts tied to their respective artifact hashes.
+The comparison refuses absent evidence, mismatched controls, different output
+text hashes, incomplete series, fewer than three measured repetitions, and a
+PPL of 5.25 or higher for either model or a candidate worse than the baseline.
+This release comparison is specific to the Qwen4 target. Use raw receipts
+for exploratory workloads that miss the quality gate.
+
+The operator supplies token digests, quality data, checkpoint identity, build
+metadata, backend, residency and memory constraints. The driver cannot
+authenticate those declarations, establish token equivalence from counts,
+or enforce the memory budget. Use governed resource limits and confirm actual
+hardware placement, Engram/MTP availability and worker affinities independently.
+A request speedup is conditional on those checks. The output hash is for the
+assistant content only. Different quantizations may produce different text.
+Keep those runs separate. Affinity is sampled on the main thread. Run
+on an isolated host since another process could bind the selected port before
+the server does. The p95 of phase milliseconds measures slow requests. The
+p95 of rates measures fast requests.
+
+Report CUDA, ARM64 CPU, constrained CPU and simulated accelerator results on
+separate tracks. This client supplies no hardware counters for GPU memory,
+dispatches, effective bandwidth, queue depth, layer timing, expert locality,
+allocations, energy or thermal throttling. Collect those from the corresponding
+profiler under the same conditions before making hardware or release claims.
