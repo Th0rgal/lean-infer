@@ -83,6 +83,8 @@ decimal score count followed by a single LF (here `2040`).
 | --- | --- | --- |
 | `tokens.u32` | 4096 | Evaluated IDs including targets |
 | `targets.u32` | 2040 | Absolute target **positions**, 257–511, 769–1023, …, 3841–4095 |
+| `scored_ids.u32` | 2040 | New host traces only. Vocabulary IDs passed to the native scorer |
+| `nll.f64` | 2040 | New host traces only. Native per-row losses before chunk reduction |
 | `logits.f32` | 2040 × 248320 | Pre-softmax logits for the corresponding targets, ascending vocabulary ID |
 | `layer-000.f32` … `layer-039.f32` | 4088 × 8192 each | Optional post-MLP residuals, all 511 inputs per window, stream then channel |
 
@@ -114,6 +116,34 @@ six-decimal server display and floating-point reduction order. If the BF16
 reference misses the PPL target, preserve that result and investigate the
 protocol before changing any acceptance criterion. Teacher-forced top-1
 agreement does not test autoregressive generation or speculative rollback.
+
+## Verify the native scoring path
+
+On a new `--ppl-trace` capture, verify the actual scored IDs and row losses
+with the independent Python scorer. This strict mode requires the frozen
+4,096-ID WikiText-2 prefix, eight 512-token windows, vocabulary 248,320 and
+a runtime candidate. Old traces remain readable without this switch.
+
+```sh
+python3 scripts/quality.py tokens.u32 reference --candidate candidate \
+  --native-scores --log server.log > native-differential.json
+```
+
+For each row `i`, `target_positions[i]` indexes the corpus, `target_ids[i]`
+is the token there, and both reports give `nll[i]`, `top1[i]` and
+`target_rank[i]`. Rank is one-based, with smaller vocabulary IDs winning
+exact ties. The candidate also records `native_nll[i]`. The scorer rejects
+an ID mismatch, a negative or nonfinite loss or a difference above 1e-9
+nats between native loss and independent replay of the **same candidate
+logits**. This tolerance allows for FP64 summation order over the vocabulary.
+An error names the first affected target. Check those diagnostics before
+interpreting model differences.
+
+Use `first_top1_disagreement` and `first_target_rank_disagreement` to locate
+prediction changes between models. Each is an absolute target position or
+`null`. These differences may be genuine model differences. They do not
+by themselves establish an alignment error. The log comparison and the
+quality thresholds above still apply.
 
 ## Tests
 

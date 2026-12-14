@@ -487,6 +487,16 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
   let badTarget ← fails (logitsEval 2 2 1 tied (writeU32LE targets 4 2))
   results := results.push (← check "logits FFI rejects nonfinite rows and invalid targets" (
     badScore && badGreedy && badTarget))
+  let shifted := floatsToByteArray #[1.0, 0.0, 0.0, 1.0]
+  let total ← logitsEval 2 2 1 shifted targets
+  let detailed ← logitsEval 2 2 2 shifted targets
+  let shortRejected ← fails (logitsEval 2 2 2 shifted ByteArray.empty)
+  let invalidRejected ← fails (logitsEval 2 2 2 invalid targets)
+  let targetRejected ← fails (logitsEval 2 2 2 shifted (writeU32LE targets 4 2))
+  results := results.push (← check "diagnostic NLL preserves sum, row order and validation" (
+    shortRejected && invalidRejected && targetRejected && detailed.size == 24 &&
+    detailed.extract 0 8 == total &&
+    ((Float.ofBits (readU64LE detailed 16)) - (Float.ofBits (readU64LE detailed 8)) - 1.0).abs < 1.0e-12))
   for n in [2048, 2049, 2051, 2052, 2053, 2055, 2056] do
     let scores := (Array.range (n / 4)).map Float.ofNat
     let selected := Qwen4Runtime.qsaSelectedGroups scores 512
@@ -715,6 +725,8 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
         let traced ← rtPre.evalPerplexity ids 8 64 (some out)
         let duplicateRejected ← fails (rtPre.evalPerplexity ids 8 64 (some out))
         let positions ← IO.FS.readBinFile (out / "targets.u32")
+        let scored ← IO.FS.readBinFile (out / "scored_ids.u32")
+        let losses ← IO.FS.readBinFile (out / "nll.f64")
         let tokens ← IO.FS.readBinFile (out / "tokens.u32")
         let scores ← IO.FS.readBinFile (out / "logits.f32")
         let h0 ← IO.FS.readBinFile (out / "layer-000.f32")
@@ -722,7 +734,14 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
         let marker ← IO.FS.readFile (out / "complete")
         let expected := (Array.range 62).foldl (fun (b : ByteArray) i =>
           (((b.push (33 + i % 31 + 64 * (i / 31)).toUInt8).push 0).push 0).push 0) ByteArray.empty
+        unless scored.size == 62 * 4 && losses.size == 62 * 8 do return false
+        let mut sum := 0.0
+        for i in [:62] do
+          let pos := (readU32LE expected (4 * i)).toNat
+          unless (readU32LE scored (4 * i)).toNat == ids[pos]! do return false
+          sum := sum + Float.ofBits (readU64LE losses (8 * i))
         return partialRejected && duplicateRejected && traced == pplSplit &&
+          (Float.exp (sum / 62.0) - traced).abs < 1.0e-10 &&
           positions.data == expected.data && tokens.size == 128 * 4 &&
           scores.size == 62 * 64 * 4 && h0.size == 126 * 128 * 4 && h1.size == h0.size &&
           marker == "62\n"

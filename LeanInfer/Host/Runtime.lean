@@ -1357,12 +1357,16 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
         let targets := (tokenIds.extract (base + pos + 1) (base + stop + 1)).map (·.toUInt32)
         let (hidden, c1) ← rt.forwardBackbone chunk cache (traceDir := traceDir)
         let lgBa ← rt.projectLogits chunk.size hidden
+        let targetBytes := u32ArrayToByteArray targets
+        let mode : UInt32 := if traceDir.isSome then 2 else 1
+        let nllBa ← logitsEval chunk.size.toUInt32 d.vocabSize.toUInt32 mode lgBa targetBytes
         if let some dir := traceDir then
           let offsets := (Array.range chunk.size).map fun i => (base + pos + i + 1).toUInt32
           appendTrace (dir / "targets.u32") (u32ArrayToByteArray offsets)
+          appendTrace (dir / "scored_ids.u32") targetBytes
+          appendTrace (dir / "nll.f64") (nllBa.extract 8 nllBa.size)
           appendTrace (dir / "logits.f32") lgBa
         cache := c1
-        let nllBa ← logitsEval chunk.size.toUInt32 d.vocabSize.toUInt32 1 lgBa (u32ArrayToByteArray targets)
         nllSum := nllSum + readF64LE nllBa
         scoredCount := scoredCount + chunk.size
         pos := stop

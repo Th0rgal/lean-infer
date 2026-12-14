@@ -86,7 +86,8 @@ opaque deltanetStep (mTokens numKHeads numVHeads headDim : UInt32) (eps : Float)
 @[extern "linfer_qsa_attend"]
 opaque qsaAttend (mTokens numQHeads numKvHeads headDim ropeDim totalKv : UInt32) (eps : Float) (qgF32 qNormF32 cosSinF32 kCacheF32 vCacheF32 maskU8 : @& ByteArray) : IO ByteArray
 
-/-- `mode = 0`: returns `mTokens` `UInt32` argmax IDs; `mode = 1`: returns 8-byte `Float` sum of NLL over `targetsU32`. -/
+/-- Mode 0 returns `mTokens` UInt32 argmax IDs. Mode 1 returns the Float64 NLL sum.
+    Mode 2 returns that same sum followed by the `mTokens` Float64 losses in input order. -/
 @[extern "linfer_logits_eval"]
 opaque logitsEval (mTokens vocabSize mode : UInt32) (logitsF32 targetsU32 : @& ByteArray) : IO ByteArray
 
