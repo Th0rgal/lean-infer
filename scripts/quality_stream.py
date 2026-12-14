@@ -80,13 +80,15 @@ class Weights:
             key = prefix + name
             with self.open(key) as f:
                 view = f.get_slice(key)
-                floating = template.is_floating_point()
-                allowed = ("BF16", "F32") if floating else ("I64",)
-                if tuple(view.get_shape()) != template.shape or view.get_dtype() not in allowed:
+                # The pinned snapshot has only BF16 weights and I64 n-gram buffers.
+                # Reject other source precisions instead of rounding during transfer.
+                expected = "BF16" if template.is_floating_point() else "I64"
+                if tuple(view.get_shape()) != template.shape or view.get_dtype() != expected:
                     raise ValueError(f"{key}: wrong tensor shape or dtype")
-                dtype = torch.bfloat16 if floating else torch.long
-                state[name] = f.get_tensor(key).to(device=device, dtype=dtype)
+                state[name] = f.get_tensor(key).to(device=device)
         module.load_state_dict(state, strict=True, assign=True)
+        if any(buffer.is_meta for buffer in module.buffers()):
+            raise ValueError(f"{prefix}: uninitialized meta buffer")
         return module.eval()
 
 
@@ -113,7 +115,7 @@ class SparseEmbedding(torch.nn.Module):
             raise ValueError("PLE row count mismatch")
 
     def forward(self, ids):
-        flat = ids.flatten()
+        flat = ids.to("cpu").flatten()
         if (flat < 0).any() or (flat >= self.rows).any():
             raise ValueError("PLE index outside table")
         result = self.weight.new_empty((flat.numel(), self.cols))
@@ -122,7 +124,7 @@ class SparseEmbedding(torch.nn.Module):
             if keep.any():
                 with self.weights.open(key) as f:
                     result[keep] = f.get_tensor(key).index_select(0, flat[keep] - lo)
-        return result.view(*ids.shape, self.cols)
+        return result.view(*ids.shape, self.cols).to(ids.device)
 
 
 def inputs(config, weights, device, tokens, plan):
@@ -170,6 +172,9 @@ def stream(config, weights, device, tokens, plan, out):
         del layer
         print(f"layer {i + 1}/{config.num_hidden_layers} complete", file=sys.stderr, flush=True)
 
+    del args
+    if device != "cpu":
+        torch.cuda.empty_cache()
     with torch.device("meta"):
         mixer = qwen.Qwen4MoeTextGatedResidual(config, use_combine=False)
         head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
@@ -185,9 +190,38 @@ def stream(config, weights, device, tokens, plan, out):
             target.write(struct.pack("<I", index))
 
 
+def validate_device(device, budget_mib):
+    if device == "cpu":
+        if budget_mib is not None:
+            raise ValueError("--cuda-budget-mib requires cuda:N")
+    elif (not device.startswith("cuda:") or not device[5:].isdigit()
+          or budget_mib is None or budget_mib <= 0):
+        raise ValueError("use cpu or cuda:N with a positive --cuda-budget-mib")
+
+
+def prepare_device(device, budget_mib):
+    validate_device(device, budget_mib)
+    if device == "cpu":
+        return {}
+    if not torch.cuda.is_available() or int(device[5:]) >= torch.cuda.device_count():
+        raise ValueError(f"unavailable CUDA device {device}")
+    gpu = torch.device(device)
+    torch.cuda.set_device(gpu)
+    available, total = torch.cuda.mem_get_info(gpu)
+    budget = budget_mib * 2**20
+    if budget > available or not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise ValueError("insufficient free CUDA memory or BF16 support")
+    torch.cuda.set_per_process_memory_fraction(budget / total, gpu)
+    return dict(gpu=torch.cuda.get_device_name(gpu), cuda_budget_mib=budget_mib)
+
+
 def capture(args):
     if transformers.__version__ != "5.27.1":
         raise ValueError("use transformers==5.27.1 for this reference")
+    out = args.output
+    if out.exists() or out.is_symlink() or not out.parent.is_dir():
+        raise ValueError("need a new output directory under an existing parent")
+    device_info = prepare_device(args.device, args.cuda_budget_mib)
     root = args.checkpoint.resolve(strict=True)
     if any(digest(root / key) != sha for key, sha in PINS.items()):
         raise ValueError("unexpected Qwen4 tokenizer, config or shard index")
@@ -198,12 +232,13 @@ def capture(args):
     ids = read_tokens(args.tokens, cfg.vocab_size)
     plan = list(windows(len(ids), 512))
     targets = positions(plan)
-    out = args.output
     size = 4 * (len(ids) + len(targets) * (1 + cfg.vocab_size) +
                 cfg.num_hidden_layers * cfg.hc_count * cfg.hidden_size * sum(n for _, _, n in plan))
-    if out.exists() or size > shutil.disk_usage(out.parent).free:
+    if size > shutil.disk_usage(out.parent).free:
         raise ValueError(f"need a new output directory and {size} bytes of free disk")
     weights = Weights(root)
+    if {p.name for p in weights.files.values()} != set(SHARDS):
+        raise ValueError("unexpected indexed checkpoint shards")
     sources = set(weights.files.values()) | {p for p in root.iterdir() if p.suffix in (".json", ".model")}
     if not all(p.is_file() for p in sources):
         raise ValueError("incomplete checkpoint")
@@ -224,15 +259,9 @@ def capture(args):
     for name, expected in SHARDS.items():
         if manifest["checkpoint_sha256"].get(name) != expected:
             raise ValueError(f"{name}: checkpoint SHA-256 mismatch")
-    if args.device != "cpu":
-        device = torch.device(args.device)
-        torch.cuda.set_device(device)
-        available, total = torch.cuda.mem_get_info(device)
-        budget = args.cuda_budget_mib * 2**20
-        if not 0 < budget <= available or not torch.cuda.is_bf16_supported(including_emulation=False):
-            raise ValueError("insufficient free CUDA memory or BF16 support")
-        torch.cuda.set_per_process_memory_fraction(budget / total, device)
-        manifest.update(gpu=torch.cuda.get_device_name(device), cuda_budget_mib=args.cuda_budget_mib)
+    manifest.update(device_info)
+    if args.device != "cpu" and torch.cuda.mem_get_info(args.device)[0] < args.cuda_budget_mib * 2**20:
+        raise ValueError("insufficient free CUDA memory after checkpoint verification")
     out.mkdir()
     (out / "tokens.u32").write_bytes(args.tokens.read_bytes())
     stream(cfg, weights, args.device, ids, plan, out)
@@ -248,9 +277,10 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--cuda-budget-mib", type=int)
     args = parser.parse_args()
-    if args.device != "cpu":
-        if not args.device.startswith("cuda:") or not args.device[5:].isdigit() or not args.cuda_budget_mib:
-            parser.error("use cpu or cuda:N with --cuda-budget-mib")
+    try:
+        validate_device(args.device, args.cuda_budget_mib)
+    except ValueError as exc:
+        parser.error(str(exc))
     capture(args)
 
 

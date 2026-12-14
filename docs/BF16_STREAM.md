@@ -9,6 +9,13 @@ The script pins the config, index, tokenizer, corpus and token hashes, checks
 all 4,096 IDs with the installed tokenizer and verifies all 33 shard hashes against the pinned LFS object IDs.
 It runs offline without checkpoint Python code.
 
+The [pinned metadata](https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B/revision/c93e56b88723044caa5fb44d752795e41f7a0cc8)
+lists 56,823,261,808 BF16 and 35 I64 elements. The shard 33 header
+identifies layer 0's `linear_attn.A_log` as BF16 with shape `[32]`.
+Transformers 5.27.1 has no Qwen4 parameter exceptions for a BF16 load.
+The streaming loader rejects F32 checkpoint weights and any unresolved
+meta buffers. The independent RoPE frequencies are generated in float32.
+
 Use an isolated allocation. The tested synthetic CPU environment used Python
 3.14, PyTorch 2.15.0+cpu, Transformers 5.27.1, safetensors 0.8.0 and NumPy
 2.5.5. Keep the reference stack free of optional fused kernels. Generate
@@ -25,8 +32,11 @@ python3 -B scripts/quality.py tokens.u32 reference --candidate candidate \
 ```
 
 For GPU offload append `--device cuda:0 --cuda-budget-mib "$ALLOCATED_MIB"`
-to the capture command. The device must support BF16. The script checks
-free CUDA memory and caps the PyTorch allocator. Account separately for
+to the capture command. The device must support native BF16. A positive
+budget is mandatory for CUDA and invalid for CPU. Before hashing the
+snapshot the script checks device availability, BF16 support and free
+CUDA memory, then caps the PyTorch allocator. It checks free memory again
+after verification. Account separately for
 CUDA context, external kernels, host allocations and filesystem cache.
 Use externally enforced resource limits. The hash pass reads the entire
 snapshot and can disturb shared storage and caches.
@@ -50,13 +60,15 @@ a shape calculation. The eight residual tensors together occupy about
 64 MiB. Temporaries and the library runtime add to peak RSS. The original
 PLE embedding uses 40,960,917,504 bytes across 128 ordered shards. The official n-gram module calculates
 lookup indices, then the sparse adapter gathers those rows from one
-memory-mapped CPU shard at a time. Its result has at most 511 × 2,048 BF16
+memory-mapped CPU shard at a time. It stages IDs on CPU and returns gathered
+rows to the caller's device. Its result has at most 511 × 2,048 BF16
 values per call. This approach can populate the OS page cache.
 Allow over 7.4 GB of free disk for the trace. Discard incomplete captures.
 
 The synthetic CPU test covers two complete windows, gated DeltaNet, indexed
 attention, PLE, MoE, post-MLP residuals and scored logits. It also checks
-numeric shard ordering, bounds and shape rejection. Synthetic equivalence
+numeric shard ordering, bounds, shape rejection, an altered F32 `A_log`
+and mocked CUDA resource checks. Synthetic equivalence
 does not establish checkpoint quality, full-scale memory use or CUDA
 equivalence. Validate per-layer cosines and PPL with the frozen protocol
 before making model-selection decisions.

@@ -5,10 +5,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 import quality_stream as qs
 
 
@@ -62,6 +64,28 @@ class StreamTest(unittest.TestCase):
         self.assertFalse(any(info.values()), info)
         self.weights = qs.Weights(self.root)
 
+    def test_float32_source_outside_pinned_schema(self):
+        key = qs.PREFIX + "layers.0.linear_attn.A_log"
+        shard = self.weights.files[key]
+        tensors = load_file(shard)
+        value = tensors[key].float() + 0.000123
+        tensors[key] = value
+        replacement = self.root / "replacement.safetensors"
+        save_file(tensors, replacement)
+        replacement.replace(shard)
+        # 5.27.1 has no Qwen4 BF16 exceptions. Its generic loader rounds this
+        # modified shard, but the frozen protocol must reject a different source.
+        official = qs.qwen.Qwen4MoeForCausalLM.from_pretrained(
+            self.root, local_files_only=True, dtype=torch.bfloat16,
+            attn_implementation="eager", experts_implementation="eager")
+        self.assertEqual(official._get_dtype_plan(torch.bfloat16), {})
+        actual = official.model.layers[0].linear_attn.A_log
+        self.assertEqual(actual.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(actual, value.bfloat16()))
+        self.assertFalse(torch.equal(actual.float(), value))
+        with self.assertRaisesRegex(ValueError, "A_log: wrong tensor shape or dtype"):
+            qs.decoder(self.model.config, self.weights, "cpu", 0)
+
     @torch.inference_mode()
     def test_independent_windows_match_official_forward(self):
         tokens = torch.randint(0, 64, (1024,)).tolist()
@@ -86,6 +110,13 @@ class StreamTest(unittest.TestCase):
         sparse = qs.SparseEmbedding(self.weights, prefix, 16, dense.shape)
         ids = torch.arange(len(dense)).flip(0).repeat(2, 1)
         self.assertTrue(torch.equal(sparse(ids), dense[ids]))
+        # Exercise both transfer boundaries without requiring GPU access.
+        remote = Mock(device=torch.device("meta"), shape=ids.shape)
+        remote.to.return_value = ids
+        gathered = sparse(remote)
+        remote.to.assert_called_once_with("cpu")
+        self.assertEqual(gathered.device, remote.device)
+        self.assertEqual(gathered.shape, (*ids.shape, dense.shape[1]))
         with self.assertRaisesRegex(ValueError, "index outside"):
             sparse(torch.tensor([-1]))
         with self.assertRaisesRegex(ValueError, "index outside"):
@@ -98,6 +129,53 @@ class StreamTest(unittest.TestCase):
             head = torch.nn.Linear(32, 63, bias=False)
         with self.assertRaisesRegex(ValueError, "shape or dtype"):
             self.weights.assign(head, "lm_head.", "cpu")
+
+    def test_refuse_meta_buffer(self):
+        with torch.device("meta"):
+            head = torch.nn.Linear(32, 64, bias=False)
+            head.register_buffer("scratch", torch.empty(1), persistent=False)
+        with self.assertRaisesRegex(ValueError, "uninitialized meta buffer"):
+            self.weights.assign(head, "lm_head.", "cpu")
+
+
+class PreflightTest(unittest.TestCase):
+    def test_reject_invalid_budget_at_cli(self):
+        for device, budget in [("cpu", 1), ("cuda:0", -1), ("cuda:0", 0), ("cuda:0", None)]:
+            argv = ["stream", "checkpoint", "text", "tokens", "out", "--device", device]
+            if budget is not None:
+                argv.extend(["--cuda-budget-mib", str(budget)])
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), \
+                    patch.object(qs, "capture") as capture:
+                with self.assertRaises(SystemExit) as exc:
+                    qs.main()
+                self.assertEqual(exc.exception.code, 2)
+                capture.assert_not_called()
+
+    def test_invalid_cuda_before_hash(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(qs, "digest") as digest, \
+                patch.object(torch, "cuda") as cuda:
+            args = SimpleNamespace(device="cuda:0", cuda_budget_mib=2, output=Path(root) / "out")
+            cuda.device_count.return_value = 1
+            for available, free_mib, bf16 in [(False, 3, True), (True, 1, True), (True, 3, False)]:
+                cuda.is_available.return_value = available
+                cuda.mem_get_info.return_value = (free_mib * 2**20, 4 * 2**20)
+                cuda.is_bf16_supported.return_value = bf16
+                with self.assertRaisesRegex(ValueError, "CUDA"):
+                    qs.capture(args)
+            digest.assert_not_called()
+            cuda.set_per_process_memory_fraction.assert_not_called()
+            cuda.is_bf16_supported.return_value = True
+            qs.prepare_device(args.device, args.cuda_budget_mib)
+            cuda.set_per_process_memory_fraction.assert_called_once_with(0.5, torch.device("cuda:0"))
+
+    def test_invalid_destination_before_hash(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(qs, "digest") as digest:
+            path = Path(root) / "link"
+            path.symlink_to(Path(root) / "missing")
+            for out in (Path(root), path, Path(root) / "missing" / "out"):
+                with self.assertRaisesRegex(ValueError, "output directory"):
+                    qs.capture(SimpleNamespace(output=out))
+            digest.assert_not_called()
 
 
 if __name__ == "__main__":
