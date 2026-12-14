@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 1727 lines, fnv1a64=0xcb87d586473ceaae
+`c/linfer_host_shim.c`, 1800 lines, fnv1a64=0xc15bd585a0ac50b2
 `LeanInfer/Host/OdirectFfi.lean`, 107 lines, fnv1a64=0x1feac4e855f78029
 
 - **Does:** Twenty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -115,6 +115,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   POSIX worker pool (`par_run`, startup-barrier synchronized) with hoisted `g_byte_expand[256]` 64-weight
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
   `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
+  On ARM64 Linux and Android the hardware capability bit ASIMDDP enables a separate SDOT
+  path for HQ2, HQ3 and HQ4. Other ARM64 platforms require compile-time dot-product support.
+  This path expands bit planes or nibbles in registers and accumulates signed 32-bit lanes.
   `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
   `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
   never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
@@ -139,6 +142,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Standalone host test fixture
 
+`tests/arm_dot.c`, 83 lines, fnv1a64=0x9ab7f71670e18550
+
+`tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The test binary never links into the runtime.
+
 `tests/expert_read.c`, 187 lines, fnv1a64=0xbc86e1aa985464c7
 
 `tests/expert_read.sh` builds an isolated Linux test executable with read and allocation
@@ -147,7 +154,7 @@ instrumentation. The fixture is locked for audit and is never linked into the ru
 ## Axiom-audit modules
 
 `LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
-`LeanInfer/Proofs/AxiomAudit.lean`, 137 lines, fnv1a64=0x55d1a4b485f0e6ac
+`LeanInfer/Proofs/AxiomAudit.lean`, 138 lines, fnv1a64=0x33cb7ab1cd1ba33d
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
   `LeanInfer.*` constant) and the hand-listed theorem audit.

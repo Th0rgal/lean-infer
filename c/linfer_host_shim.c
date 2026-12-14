@@ -18,6 +18,15 @@
 #include <immintrin.h>
 #elif defined(__aarch64__)
 #include <arm_neon.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+#if defined(__ARM_FEATURE_DOTPROD) || (defined(__linux__) && defined(HWCAP_ASIMDDP) && \
+    (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)))
+#define LINFER_ARM_DOT 1
+static int g_use_dot;
+#endif
 #endif
 
 #define LINFER_PAGE 4096u
@@ -709,6 +718,12 @@ static void gemm_init_once(void) {
     }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (__builtin_cpu_supports("avx2")) g_use_avx2 = 1;
+#elif defined(LINFER_ARM_DOT)
+#if defined(__linux__) && defined(HWCAP_ASIMDDP)
+    g_use_dot = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#else
+    g_use_dot = 1; /* compiler target requires dotprod */
+#endif
 #endif
 }
 
@@ -873,6 +888,62 @@ static inline int32_t dot64_u7_i8_neon(const uint8_t *u, const int8_t *x) {
 }
 #endif
 
+#if defined(LINFER_ARM_DOT)
+/* One pair of bytes per bit plane, expanded in increasing column order. */
+static inline uint8x16_t expand_plane(const uint8_t *p, uint8_t mask) {
+    const uint8x16_t bit = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+    uint8x16_t pair = vcombine_u8(vdup_n_u8(p[0]), vdup_n_u8(p[1]));
+    return vandq_u8(vtstq_u8(pair, bit), vdupq_n_u8(mask));
+}
+
+#if !defined(__ARM_FEATURE_DOTPROD)
+#if defined(__clang__)
+__attribute__((target("dotprod")))
+#else
+__attribute__((target("+dotprod")))
+#endif
+#endif
+static void host_gemm_dot(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
+    uint32_t ct = c->col_tiles;
+    for (uint32_t r = r0; r < r1; ++r) {
+        uint32_t lr = r & 63u;
+        for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
+            uint32_t mb = c->m_tok - m0 < 16 ? c->m_tok - m0 : 16;
+            float acc[16] = {0};
+            for (uint32_t cg = 0; cg < ct; ++cg) {
+                const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
+                const uint8_t *gp = st + lr * c->gb, *scale = st + c->pb + 2 * lr;
+                float sc = host_fp16_to_f32((uint16_t)scale[0] | ((uint16_t)scale[1] << 8));
+                int8x16_t w[4];
+                if (c->bits == 4) {
+                    for (int i = 0; i < 2; ++i) {
+                        uint8x16_t v = vld1q_u8(gp + 16 * i);
+                        uint8x16_t lo = vandq_u8(v, vdupq_n_u8(15)), hi = vshrq_n_u8(v, 4);
+                        w[2*i] = vreinterpretq_s8_u8(vzip1q_u8(lo, hi));
+                        w[2*i+1] = vreinterpretq_s8_u8(vzip2q_u8(lo, hi));
+                    }
+                } else {
+                    for (int i = 0; i < 4; ++i) {
+                        const uint8_t *p = gp + 2 * i;
+                        uint8x16_t v = vorrq_u8(expand_plane(p, 1), expand_plane(p + 8, 2));
+                        if (c->bits == 3) v = vorrq_u8(v, expand_plane(p + 16, 4));
+                        w[i] = vreinterpretq_s8_u8(v);
+                    }
+                }
+                for (uint32_t m = 0; m < mb; ++m) {
+                    size_t idx = (size_t)(m0 + m) * ct + cg;
+                    const int8_t *x = c->xq_all + idx * 64;
+                    int32x4_t d = vdupq_n_s32(0);
+                    for (int i = 0; i < 4; ++i) d = vdotq_s32(d, w[i], vld1q_s8(x + 16*i));
+                    acc[m] += sc * ((float)vaddvq_s32(d) * c->xs_all[idx] + c->bias_all[idx]);
+                }
+            }
+            for (uint32_t m = 0; m < mb; ++m) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
+        }
+    }
+}
+#endif
+
 static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
     const HostGemmCtx *c = (const HostGemmCtx *)vctx;
     uint32_t per = (c->rows + nth - 1u) / nth;
@@ -903,6 +974,8 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
     }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (g_use_avx2) { host_gemm_quant_range_avx2(c, r0, r1); return; }
+#elif defined(LINFER_ARM_DOT)
+    if (g_use_dot && c->bits >= 2 && c->bits <= 4) { host_gemm_dot(c, r0, r1); return; }
 #endif
     uint32_t ct = c->col_tiles, tst = c->total_st, gb = c->gb, pb = c->pb, bits = c->bits;
     uint8_t u64[64] __attribute__((aligned(16)));
