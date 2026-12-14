@@ -72,3 +72,21 @@ and mocked CUDA resource checks. Synthetic equivalence
 does not establish checkpoint quality, full-scale memory use or CUDA
 equivalence. Validate per-layer cosines and PPL with the frozen protocol
 before making model-selection decisions.
+
+## Router observations
+
+Add `--routes` to capture the official decoder's top eight expert IDs in rank
+order for all 4,088 teacher-forced inputs. `routes.csv` contains 1,308,160
+data rows. The token index skips each window's final unconsumed target.
+The window and position columns identify the original input. Use only a
+completed capture and verify the CSV digest in `capture.json`.
+
+```sh
+python3 scripts/replay_experts.py reference/routes.csv --origin captured --bits 3 > replay.json
+```
+
+This simulation serializes teacher-forced routes as scalar requests with
+a continuous cache across windows. The reference itself resets model state
+at every window. Hardware request order, batched prefill reuse and the routes
+of a quantized autoregressive model can differ. These evaluation traces must
+remain held out from calibration and expert placement training.
