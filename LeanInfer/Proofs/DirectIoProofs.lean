@@ -116,4 +116,22 @@ theorem qwen4EngramSample_nonvacuous :
   | some req =>
     exact ⟨req, rfl, planEngramPageRead_sound _ _ _ _ _ _ hplan⟩
 
+/-- A successful read may be short. Its exact suffix must fit the file, and
+    the next direct request may start only if that suffix remains aligned. -/
+theorem expertRead_progress (file bankStart bankSize off len dst done got : Nat)
+    (hbank : bankStart ≤ file) (hsize : bankSize ≤ file - bankStart)
+    (hoff : off ≤ bankSize) (hlen : len ≤ bankSize - off)
+    (hpos : (bankStart + off) % 4096 = 0) (hdst : dst % 4096 = 0)
+    (halign : len % 4096 = 0)
+    (hread : 0 < got ∧ got ≤ min (len - done) 4194304) :
+    let cursor := done + got
+    let remaining := len - cursor
+    remaining < len - done ∧
+    cursor + remaining = len ∧
+    bankStart + off + cursor + remaining ≤ file ∧
+    (remaining % 4096 = 0 →
+      (bankStart + off + cursor) % 4096 = 0 ∧ (dst + cursor) % 4096 = 0) := by
+  dsimp only
+  omega
+
 end LeanInfer.Proofs
