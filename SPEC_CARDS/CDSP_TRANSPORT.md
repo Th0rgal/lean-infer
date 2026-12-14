@@ -28,8 +28,10 @@ For off-device qualification, `LINFER_CDSP_BATCH=1` permits resident rpcmem
 projections of at least 4,194,304 quantized weights to use Method 2 for
 all supported token counts. Other settings retain the existing threshold
 of at most two tokens with one token per command. Floating-point tensors,
-paged banks and routed MoE still use their own paths. No change to the ABI,
-allocation size, DSP skeleton or FastRPC synchronization is required.
+paged banks and routed MoE still use their own paths. For the separate
+`LINFER_CDSP_EXPERTS=1` option, see [routed experts](CDSP_EXPERTS.md).
+The resident projection option requires no change to the ABI,
+allocation size, DSP skeleton or FastRPC synchronization.
 
 The input limit is the smaller of eight and 65,536 divided by padded columns,
 rounded down. For each resulting batch the row strip is 65,536 divided by

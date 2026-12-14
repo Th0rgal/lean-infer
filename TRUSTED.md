@@ -68,8 +68,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2168 lines, fnv1a64=0x41bf4d9eaab8848b
-`LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xe65dbe0f07e11a69
+`c/linfer_host_shim.c`, 2318 lines, fnv1a64=0x008eff69c68c45a6
+`LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -130,6 +130,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `moe_routed_par` borrows the quantized token row on singleton hits and reuses
   private activation storage within each worker. See the [MoE scratch card](SPEC_CARDS/MOE_SCRATCH.md)
   for bounds, allocation and lifetime assumptions.
+  A nonzero expert handle switches both routed projections to batched CDSP
+  Method 2, retaining host routing, SwiGLU and combine. See the [expert
+  transport card](SPEC_CARDS/CDSP_EXPERTS.md) for staging ownership, counters
+  and fail-closed behavior.
   `linfer_logits_eval` rejects a batch containing any nonfinite logit or
   out-of-vocabulary scoring target. Trace mode 2 returns the same FP64 sum
   as scoring mode 1 plus the validated row losses in order. Workers signal invalid rows with reserved
@@ -189,6 +193,11 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 
 `tests/moe_scratch.sh` checks worker allocations, input gathering and output
 parity in a standalone Linux executable.
+
+`tests/expert_dsp.c`, 228 lines, fnv1a64=0x38a23b989ff6a9e7
+
+`tests/expert_dsp.sh` compares the exported host and CDSP expert paths
+using the scalar skeleton behind a mock provider in an isolated executable.
 
 ## Axiom-audit modules
 

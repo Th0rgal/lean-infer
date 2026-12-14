@@ -358,4 +358,18 @@ theorem rpc_batch_windows (cols batch : Nat)
   exact Nat.le_trans (Nat.mul_le_mul_right batch (Nat.div_mul_le_self _ _))
     (Nat.div_mul_le_self _ _)
 
+/-- Routed expert batches use one strip for each projection. For inputs
+    already aligned to 64 channels, the limits apply to H → 2E and E → H. -/
+theorem rpc_expert_pair_windows (h e batch : Nat)
+    (hh : 0 < h) (he : 0 < e) (bh : h ≤ 4096) (be : e ≤ 4096)
+    (positive : 0 < batch) (width : batch ≤ 8) :
+    let strip := (65536 / batch / 64) * 64
+    batch ≤ 65536 / h ∧ 2 * e ≤ strip ∧ batch ≤ 65536 / e ∧ h ≤ strip := by
+  dsimp only
+  have room : 8192 ≤ 65536 / batch := (Nat.le_div_iff_mul_le positive).mpr (by omega)
+  refine ⟨(Nat.le_div_iff_mul_le hh).mpr ?_, by omega,
+          (Nat.le_div_iff_mul_le he).mpr ?_, by omega⟩
+  · exact Nat.le_trans (Nat.mul_le_mul_right h width) (by omega)
+  · exact Nat.le_trans (Nat.mul_le_mul_right e width) (by omega)
+
 end LeanInfer.Proofs

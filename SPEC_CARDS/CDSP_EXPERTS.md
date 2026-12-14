@@ -1,0 +1,90 @@
+# Routed expert projections on CDSP
+
+Repository `Th0rgal/lean-infer`, base `f7f20fd385e6aa5c6b2ad397f76a2eea7dc5acc9`.
+Covers `LeanInfer/Host/{Runtime,OdirectFfi}.lean`,
+`LeanInfer/Proofs/DoorbellProofs.lean`, `c/linfer_host_shim.c`,
+`tests/expert_dsp.{c,sh}` and the corresponding `TRUSTED.md` entries.
+
+## Opt-in and placement
+
+The default routed expert path remains on the host. For qualification,
+`LINFER_CDSP_EXPERTS=1` requires a live CDSP handle at model open. With
+`linfer-serve`, supply `--cdsp` or `--cdsp-uri` and obtain a successful
+probe. An absent variable or `0` selects the existing host path. Other
+values abort model loading. Rebuild the Lean executable and shim together
+because the internal FFI takes an additional handle. The Lean argument
+defaults to zero for existing callers.
+
+For each active expert, the host gathers the routed F32 input rows in
+groups of up to eight, sends gate/up to Method 2, applies SwiGLU locally,
+then sends the intermediate rows to Method 2 for the down projection.
+The DSP skeleton quantizes activations and applies the selected Hadamard
+transform for each projection. The host retains softmax selection, routing
+weights and combination with the shared branch. That branch's projections
+follow the [ordinary projection policy](CDSP_TRANSPORT.md).
+`LINFER_CDSP_BATCH` controls that separate policy. Expert batching is
+intrinsic to the new opt-in.
+
+Both hidden and intermediate widths must be positive multiples of 64
+and at most 4096. One packed gate/up and down pair must fit 4 MiB.
+Unsupported pairs, allocation failures, short reads and unacknowledged
+commands fail the call. The operation returns its Lean result only after
+every expert completes. Staging and execution errors latch until CDSP
+session teardown, so subsequent requests cannot silently use CPU results.
+A rejected precondition before dispatch leaves the session unchanged.
+
+## Memory and ownership
+
+One mutex serializes the process's expert staging session. A second handle
+is rejected while the first owns it. Callers must finish inference and
+close all banks before closing the session. Allocation is lazy.
+
+- F32 input/intermediate and gate/up work arrays use 393,216 bytes.
+- Resident rpcmem weights are used at their original offsets. Other weights
+  use a shared staging allocation with 4 MiB of payload, a 4096-byte control
+  page and two 256 KiB vector windows. A pair is staged once per active
+  expert, then reused for every group of rows.
+- A paged pair uses the existing [expert cache](EXPERT_CACHE.md) when
+  eligible. A slot stays exclusive through both projections and all batches.
+  Failed fills or dispatches invalidate the slot. Uncached paged reads use a
+  reusable 4 MiB aligned private destination. Unaligned reads may additionally
+  use the existing bounded bounce buffer. No direct file read targets rpcmem.
+
+The three persistent allocations together cost at most 9,310,208 bytes per
+active session, before allocator overhead. They are separate from bank and
+cache budgets. The runtime releases them when that CDSP handle closes.
+These allocations and the transport's 32-slot limit require independent
+headroom checks before hardware qualification.
+
+## Counters and evidence
+
+Session teardown writes `[cdsp-experts]` to standard error. Each
+`gu_submitted` or `dn_submitted` counts an attempted projection.
+`gu_completed` and `dn_completed` require transport success, a matching
+completion sequence and zero DSP status. `pairs` counts completed active
+experts. `token_hits` counts completed token/expert assignments, including
+completed groups before an error. `staged_bytes` counts weight copies into
+rpcmem, including copies from cache hits. `error` records a latched status.
+These counters cover routed projections only.
+
+- **Kernel-checked.** `rpc_expert_pair_windows` proves that batches of one
+  through eight fit the input limits for both projections and that the
+  output strip covers both 2E and H rows within the stated width limits.
+  `rpc_batch_windows` bounds the strip by the available output window.
+- **Executable.** Run `bash tests/expert_dsp.sh` and
+  `bash tests/expert_dsp.sh --sanitize` on Linux with the Lean shared
+  runtime and a direct-read filesystem. The exported operation receives
+  real Lean arrays. A mock FastRPC provider invokes the scalar skeleton.
+  HQ3 routes ten tokens in groups of nine and one, producing two width-eight
+  commands and four singleton commands. Resident RAM, resident rpcmem,
+  paged, cold-cache and warm-cache results must agree with the host within
+  `1e-5 × (1 + |reference|)` per element. A warm replay must issue zero
+  file reads. The fixture also checks a 2048 × 512 HQ2 singleton with two
+  selected experts and four commands. A missing completion, failed allocation
+  and truncated input must fail. Run `bash tests/bridge.sh` separately to
+  check the helper transport.
+- **Trusted and outside scope.** The proof does not cover C indexing,
+  synchronization, driver coherence, timing, recovery from a hung RPC,
+  numeric parity on HVX, or the physical execution unit. Synthetic tests
+  establish neither model quality nor speed. Keep this option disabled
+  in production until physical qualification succeeds.
