@@ -50,7 +50,12 @@ class Handler(BaseHTTPRequestHandler):
         assert payload["max_tokens"] in (129, 130) and not payload["stream"]
         assert not payload["cache_prompt"] and payload["temperature"] == 0
         assert payload["messages"][0]["content"] == "Test ā"
-        self.send(response("linfer" if "--mtp-width" in sys.argv else "llama.cpp"))
+        data = response("linfer" if "--mtp-width" in sys.argv else "llama.cpp")
+        if "--spec-draft-n-max" in sys.argv:
+            data["timings"].update(draft_n=370, draft_n_accepted=0)
+        if "--mtp-width" in sys.argv and sys.argv[sys.argv.index("--mtp-width")+1] == "4":
+            data["linfer_telemetry"].update(mtp_drafted=381)
+        self.send(data)
 
 
 def manifest(engine):
@@ -204,9 +209,51 @@ class Bench(unittest.TestCase):
         cfg["width"] = 4
         with self.assertRaises(ValueError):
             bench.validate(cfg)
-        cfg["mtp_args"] = ["--draft", "3"]
+        cfg["mtp_args"] = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
         bench.validate(cfg)
-        self.assertEqual(bench.command(cfg, 8080)[-2:], cfg["mtp_args"])
+        self.assertEqual(bench.command(cfg, 8080)[-4:], cfg["mtp_args"])
+
+    def test_matched_drafts(self):
+        opts = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+        a = self.collect("llama.cpp", width=4, mtp_args=opts)
+        b = self.collect("linfer", width=4)
+        self.assertEqual(a["samples"][0]["draft_n"], 370)
+        self.assertEqual(b["samples"][0]["mtp_drafted"], 381)
+        self.assertGreater(bench.compare(a, b)["median_request_speedup"], 0)
+        for r, k in ((a, "draft_n"), (b, "mtp_drafted")):
+            for value in (None, 0, False, -1):
+                bad = copy.deepcopy(r)
+                bad["samples"][0][k] = value
+                with self.subTest(key=k, value=value), self.assertRaises(ValueError):
+                    bench.compare(bad, bad)
+            bad = copy.deepcopy(r)
+            del bad["warmups"][0][k]
+            bad["warmups"][0].pop("draft_n_accepted", None)
+            with self.assertRaisesRegex(ValueError, "missing .* draft evidence"):
+                bench.compare(bad, bad)
+        for opts in (["--draft", "3"], ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]):
+            with self.assertRaises(ValueError):
+                bench.verify_reference_options(dict(a["config"], mtp_args=opts))
+        for opt in ("--spec-type", "--spec_synth_len", "--spec-synth-rates=1"):
+            with self.assertRaises(ValueError):
+                bench.verify_reference_options(dict(a["config"], args=[opt]))
+
+    def test_invalid_drafts(self):
+        for extra in (dict(draft_n=1), dict(draft_n_accepted=1),
+                      dict(draft_n=2, draft_n_accepted=3), dict(draft_n=True, draft_n_accepted=1)):
+            data = response("llama.cpp")
+            data["timings"].update(extra)
+            with self.assertRaises(ValueError):
+                bench.parse(dict(manifest("llama.cpp"), width=4), data)
+        data = response("llama.cpp")
+        data["timings"].update(draft_n=1, draft_n_accepted=1)
+        with self.assertRaisesRegex(ValueError, "unexpected speculation"):
+            bench.parse(manifest("llama.cpp"), data)
+        data = response("linfer")
+        for attempted in (1, 382):
+            data["linfer_telemetry"].update(mtp_drafted=attempted)
+            with self.assertRaisesRegex(ValueError, "drafts inconsistent"):
+                bench.parse(dict(manifest("linfer"), width=4), data)
 
     def test_bad_timing(self):
         cfg = manifest("llama.cpp")

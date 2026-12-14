@@ -198,6 +198,43 @@ def validate_mtp(cfg, timing):
             and cfg["tg"] <= steps + accepted <= cfg["tg"] + 1, "invalid MTP counters")
 
 
+def validate_drafts(cfg, sample, *, comparison):
+    limit = cfg["width"] - 1
+    if cfg["engine"] == "linfer":
+        validate_mtp(cfg, sample)
+        if "mtp_drafted" not in sample:  # Older servers report accepted tokens only.
+            require(not comparison or cfg["width"] == 1, "missing linfer draft evidence")
+            return
+        attempted, accepted = sample["mtp_drafted"], sample["mtp_accepted"]
+        # With actual drafting each step consumes at least one output.
+        # The remaining decode slots bound that step's draft length.
+        steps = sample["mtp_steps"]
+        maximum = sum(min(limit, cfg["tg"] - i) for i in range(steps))
+        require(natural(attempted) and (attempted == 0 or steps <= attempted <= maximum),
+                "drafts inconsistent with steps or width")
+    else:
+        if "draft_n" not in sample and "draft_n_accepted" not in sample:
+            require(not comparison or cfg["width"] == 1, "missing llama.cpp draft evidence")
+            return
+        attempted, accepted = sample.get("draft_n"), sample.get("draft_n_accepted")
+    require(natural(attempted) and natural(accepted) and accepted <= attempted, "invalid draft counts")
+    require(cfg["width"] != 1 or attempted == 0, "unexpected speculation at width 1")
+    if comparison and cfg["width"] > 1:
+        require(0 < attempted <= cfg["tg"] * limit, "drafts missing or exceed width")
+
+
+def verify_reference_options(cfg):
+    # These are the Qwen4 options in both LLAMA_REFERENCE.md pins. Allow
+    # alternative fork conventions for raw runs only. The CLI normalizes '_'.
+    for arg in cfg["args"]:
+        name = arg.split("=")[0].replace("_", "-")
+        require(name not in ("--spec-type", "--spec-draft-n-max")
+                and not name.startswith("--spec-synth-"), "conflicting or synthetic speculation")
+    if cfg["width"] > 1:
+        require(cfg["mtp_args"] == ["--spec-type", "draft-mtp", "--spec-draft-n-max",
+                                     str(cfg["width"] - 1)], "need pinned draft-mtp options for width")
+
+
 def parse(cfg, data):
     require(data["model"] == cfg["model_id"], "model mismatch")
     usage = data["usage"]
@@ -220,7 +257,8 @@ def parse(cfg, data):
     timing = {"prefill_ms": None, "decode_ms": None, "mtp_steps": None, "mtp_accepted": None}
     if cfg["engine"] == "linfer":
         timing = {k: data["linfer_telemetry"][k] for k in timing}
-        validate_mtp(cfg, timing)
+        if "mtp_drafted" in data["linfer_telemetry"]:
+            timing["mtp_drafted"] = data["linfer_telemetry"]["mtp_drafted"]
     elif data.get("timings") is not None:
         t = data["timings"]
         require(isinstance(t, dict) and all(natural(x) for x in
@@ -228,6 +266,8 @@ def parse(cfg, data):
         require(t["prompt_n"] == pp and t.get("cache_n", 0) == 0, "prompt reuse or timing mismatch")
         require(t["predicted_n"] == count, "llama.cpp prediction count mismatch")
         timing.update(prefill_ms=t["prompt_ms"], decode_ms=t["predicted_ms"])
+        timing.update({k: t[k] for k in ("draft_n", "draft_n_accepted") if k in t})
+    validate_drafts(cfg, timing, comparison=False)
     if cfg["engine"] == "linfer" or data.get("timings") is not None:
         require(positive(timing["prefill_ms"]) and positive(timing["decode_ms"]), "invalid timings")
     return dict(prompt_tokens=pp, completion_tokens=count, output_sha256=sha(content.encode()), **timing)
@@ -334,6 +374,8 @@ def compare(base, candidate):
         cfg = r["config"]
         validate(cfg)
         command(cfg, 0)
+        if cfg["engine"] == "llama.cpp":
+            verify_reference_options(cfg)
         require(r["complete"] is True and natural(r["schema"]) and r["schema"] == 1, "incomplete or incompatible receipt")
         require(cfg["repetitions"] >= 3, "at least three samples required")
         require(cfg.get("quality") and cfg.get("prompt_ids_sha256"), "missing quality or token evidence")
@@ -359,8 +401,7 @@ def compare(base, candidate):
             require(natural(sample["prompt_tokens"]) and natural(sample["completion_tokens"])
                     and sample["prompt_tokens"] == cfg["pp"] and sample["completion_tokens"] == cfg["tg"] + 1,
                     "inconsistent token counts")
-            if cfg["engine"] == "linfer":
-                validate_mtp(cfg, sample)
+            validate_drafts(cfg, sample, comparison=True)
             require(positive(sample["prefill_ms"]) and positive(sample["decode_ms"]),
                     "server timing evidence required")
         require(summary(r) == r["summary"], "inconsistent summary")

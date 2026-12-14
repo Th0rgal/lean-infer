@@ -38,3 +38,20 @@ This update covers `LeanInfer/Host/Runtime.lean`, `Serve.lean` and `HostTestCli.
 `Qwen4Runtime.decodeRateTenths` excludes the first output because prefill supplies its logits. The live badge and the chat response truncate the rate to tenths of a token per second. The tuner truncates to whole tokens per second. Usage and cumulative generated counts include every emitted token. A new prefill resets the displayed rate. Zero elapsed milliseconds or fewer than two outputs yield zero decode throughput.
 
 The host suite checks four outputs over 800 ms. Three decoded tokens give 3.75 tok/s, displayed as 3.7 with four completion tokens. A one-output generation advances the live count by one with zero decode speed. These are executable checks. The selection proofs cover receipt ordering and safety predicates. Timing accuracy and Android badge rendering still require device verification.
+
+### Draft evidence for off-device comparisons
+
+This update covers `LeanInfer/Host/Runtime.lean`, `Serve.lean`, `HostTestCli.lean`,
+`scripts/bench.py` and `tests/bench_http.py` from base `5b1905e8fd7dea3cd0ea0cf095eee85275a53b67`.
+For each generation, `RuntimeGenStats.mtpDrafted` counts completed `mtpDraftOne`
+calls. The non-streaming response exposes this as `linfer_telemetry.mtp_drafted`.
+Width 1, absent MTP, or a request satisfied by prefill alone produces zero.
+With width 4 and four remaining outputs, the first step drafts three times
+even if verification rejects every draft. Neither the anchor nor cache warmup
+contributes. Each accepted draft counts toward `mtpAccepted` before truncation.
+
+The host test compares width 1 and width 4 on the same small model. The HTTP
+fixtures distinguish zero attempts from zero acceptance and reject missing
+evidence during speculative comparisons. These are executable checks. They do
+not prove rollback correctness, hardware placement or latency. The 11-run
+tuner receipt and selection contracts are unchanged.

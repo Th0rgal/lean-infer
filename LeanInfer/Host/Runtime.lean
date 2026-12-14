@@ -1092,6 +1092,8 @@ structure RuntimeGenStats where
   decodeMs       : Nat
   mtpSteps       : Nat
   mtpAccepted    : Nat
+  /-- Completed draft predictions, excluding the anchor and cache warmup. -/
+  mtpDrafted     : Nat := 0
   deriving Repr, Inhabited
 
 /-- The first output comes from prefill. A sub-millisecond interval has no measurable rate. -/
@@ -1168,6 +1170,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
   let mut curAnchor := firstTok
   let mut steps := 0
   let mut acceptedExtra := 0
+  let mut drafted := 0
   let effWidth := if rt.hasMtp then (max 1 (min mtpWidth mtpMaxTreeNodes)) else 1
 
   while emitted.size < maxNewTokens do
@@ -1193,6 +1196,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
       let mut dTok := curAnchor
       for k in [:w - 1] do
         let (pred, hNext, qNext) ← rt.mtpDraftOne mQsa.seqLen dTok mHyp mQsa
+        drafted := drafted + 1
         if k == 0 then mQsaFirstSnap := qNext
         draftChain := draftChain.push pred
         mHyp := hNext
@@ -1247,7 +1251,8 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     prefillMs     := t1 - t0
     decodeMs      := t2 - t1
     mtpSteps      := steps
-    mtpAccepted   := acceptedExtra })
+    mtpAccepted   := acceptedExtra
+    mtpDrafted    := drafted })
 
 /-- Exact teacher-forced cross-entropy perplexity `exp(-1/N ∑ log P(tok_{t+1} | tok_{≤t}))`.
     When `tokenIds.size >= win` and `win >= 64`, evaluates standard `llama-perplexity` non-overlapping

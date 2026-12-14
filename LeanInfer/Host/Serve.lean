@@ -216,6 +216,7 @@ def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenSta
     ",\"prefill_tok_s\":" ++ formatTenthsJson preTenths ++
     ",\"decode_tok_s\":" ++ formatTenthsJson decTenths ++
     ",\"mtp_steps\":" ++ toString st.mtpSteps ++
+    ",\"mtp_drafted\":" ++ toString st.mtpDrafted ++
     ",\"mtp_accepted\":" ++ toString st.mtpAccepted ++ "}}"
 
 def completionJson (tokens : List Nat) : String :=
