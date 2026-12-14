@@ -5,7 +5,7 @@ import LeanInfer.Host.Serve
 
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
   [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH.linfer] [--engram PATH.hqpage]
-  [--paged-moe] [--preload-limit-mib N] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N]]
+  [--paged-moe] [--preload-limit-mib N] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]]
   [--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]`
 
 Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. When `--model` is supplied, opens
@@ -57,7 +57,7 @@ def defaultCdspUri : String :=
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] [--preload-limit-mib N] " ++
-  "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N]] " ++
+  "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]"
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
@@ -153,6 +153,13 @@ def main (args : List String) : IO UInt32 := do
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let pplWin ← match argNat? args "--ppl-window" 512 with
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
+  let traceDir ← match optStringArg args "--ppl-trace" with
+    | .ok v => pure (v.map System.FilePath.mk)
+    | .error msg => IO.eprintln msg; return 1
+  if traceDir.isSome && (pplPath?.isNone || tuneOut?.isSome || pplWin < 64 ||
+      pplMaxTok < pplWin || pplMaxTok % pplWin != 0 || args.count "--ppl-trace" != 1) then
+    IO.eprintln "[linfer-serve] use --ppl-trace once with --ppl-eval and an explicit whole-window --ppl-max-tokens"
+    return 1
   let tuneTok ← match argNat? args "--tune-tokens" 16 with
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
 
@@ -195,8 +202,10 @@ def main (args : List String) : IO UInt32 := do
         let rawText ← IO.FS.readFile pplPath
         let allIds := (encodeSegment tok rawText false).map (·.toNat)
         let evalIds := if pplMaxTok > 1 && allIds.size > pplMaxTok then allIds.extract 0 pplMaxTok else allIds
+        if traceDir.isSome && evalIds.size != pplMaxTok then
+          throw (IO.userError "PPL trace input shorter than requested token count")
         let t0 ← IO.monoMsNow
-        let ppl ← rt.evalPerplexity evalIds 64 pplWin
+        let ppl ← rt.evalPerplexity evalIds 64 pplWin traceDir
         let t1 ← IO.monoMsNow
         IO.println s!"[linfer-serve] PPL={ppl} tokens={evalIds.size} window={pplWin} elapsed_ms={t1 - t0}"
         return 0

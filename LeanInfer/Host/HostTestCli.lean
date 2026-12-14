@@ -621,6 +621,24 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let pplWhole ← rtPre.evalPerplexity ids 32 64
       results := results.push (← check "two PPL windows agree across warmup chunk boundaries" (
         pplSplit > 1.0 && (pplSplit - pplWhole).abs < 0.0001))
+      let traceOk ← IO.FS.withTempDir fun tmp => do
+        let out := tmp / "capture"
+        let partialRejected ← fails (rtPre.evalPerplexity (ids.push 1) 8 64 (some out))
+        let traced ← rtPre.evalPerplexity ids 8 64 (some out)
+        let duplicateRejected ← fails (rtPre.evalPerplexity ids 8 64 (some out))
+        let positions ← IO.FS.readBinFile (out / "targets.u32")
+        let tokens ← IO.FS.readBinFile (out / "tokens.u32")
+        let scores ← IO.FS.readBinFile (out / "logits.f32")
+        let h0 ← IO.FS.readBinFile (out / "layer-000.f32")
+        let h1 ← IO.FS.readBinFile (out / "layer-001.f32")
+        let marker ← IO.FS.readFile (out / "complete")
+        let expected := (Array.range 62).foldl (fun (b : ByteArray) i =>
+          (((b.push (33 + i % 31 + 64 * (i / 31)).toUInt8).push 0).push 0).push 0) ByteArray.empty
+        return partialRejected && duplicateRejected && traced == pplSplit &&
+          positions.data == expected.data && tokens.size == 128 * 4 &&
+          scores.size == 62 * 64 * 4 && h0.size == 126 * 128 * 4 && h1.size == h0.size &&
+          marker == "62\n"
+      results := results.push (← check "PPL trace preserves score, layer shapes and absolute target positions" traceOk)
       -- Regression for sparse indexer + MTP rollback past idxBudget (idxCompress = 4, idxBudget = 4)
       let rtSparse : Qwen4Runtime := { rtPre with dims := { rtPre.dims with idxBudget := 4, idxCompress := 4 } }
       let (spW1, _) ← rtSparse.generateTokens #[1, 2, 3, 4, 5, 6] 6 1 none 3 2 false

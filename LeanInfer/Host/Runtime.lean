@@ -905,9 +905,20 @@ private def argmaxBatchBa (vocabSize mRows : Nat) (logitsBa : ByteArray) : IO (A
   let idsBa ← logitsEval mRows.toUInt32 vocabSize.toUInt32 0 logitsBa ByteArray.empty
   return byteArrayToNatsU32 idsBa
 
+/-- Diagnostic only. Append one chunk without retaining a corpus-sized buffer. -/
+private def appendTrace (file : System.FilePath) (bytes : ByteArray) : IO Unit :=
+  IO.FS.withFile file .append fun h => do
+    h.write bytes
+    h.flush
+
+private def layerFile (dir : System.FilePath) (layer : Nat) : System.FilePath :=
+  let n := toString layer
+  dir / ("layer-" ++ String.ofList (List.replicate (3 - n.length) '0') ++ n ++ ".f32")
+
 /-- Advance the backbone and return all hidden streams without projecting logits. -/
 private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
-    (engramWorkers : Nat := 8) : IO (ByteArray × Qwen4CacheState) := do
+    (engramWorkers : Nat := 8) (traceDir : Option System.FilePath := none) :
+    IO (ByteArray × Qwen4CacheState) := do
   if tokIds.isEmpty then return (ByteArray.empty, cache0)
   let d := rt.dims
   let mTokens := tokIds.size
@@ -939,6 +950,7 @@ private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Q
     let (mlpInBa, mlpInjBa) ← forwardHyperConn rt s!"b.{l}.mhc" mTokens hyperBa true
     let mlpOutBa ← forwardMoe rt s!"b.{l}.moe" mTokens mlpInBa
     hyperBa ← applyHyperInjectBa d mTokens hyperBa mlpOutBa mlpInjBa
+    if let some dir := traceDir then appendTrace (layerFile dir l) hyperBa
 
   let lastHyperBa := hyperBa.extract ((mTokens - 1) * hyperStepBytes) (mTokens * hyperStepBytes)
   let nextCache : Qwen4CacheState := {
@@ -1177,16 +1189,21 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
 
 /-- Exact teacher-forced cross-entropy perplexity `exp(-1/N ∑ log P(tok_{t+1} | tok_{≤t}))`.
     When `tokenIds.size >= win` and `win >= 64`, evaluates standard `llama-perplexity` non-overlapping
-    `win`-token windows, prefilling the first `win / 2` context tokens (`computeAllLogits := false`) and
+    `win`-token windows, prefilling the first `win / 2` context tokens without projecting logits and
     scoring second-half predictions `pos ∈ [win / 2, win - 2]` so every scored token has `>= win / 2`
     left context. For shorter sequences, scores all `tokenIds.size - 1` next-token transitions. -/
 def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 64)
-    (contextWindow : Nat := 512) : IO Float := do
+    (contextWindow : Nat := 512) (traceDir : Option System.FilePath := none) : IO Float := do
   if tokenIds.size < 2 then
     throw (IO.userError "evalPerplexity requires at least 2 tokens")
   let d := rt.dims
   let win := max contextWindow 2
   let step := max chunkSz 1
+  if let some dir := traceDir then
+    if win < 64 || tokenIds.size % win != 0 || tokenIds.size > 2^32 then
+      throw (IO.userError "PPL trace requires complete windows of at least 64 tokens and UInt32 positions")
+    IO.FS.createDir dir
+    appendTrace (dir / "tokens.u32") (u32ArrayToByteArray (tokenIds.map Nat.toUInt32))
   if tokenIds.size ≥ win && win ≥ 64 then
     let nChunks := tokenIds.size / win
     let first := win / 2
@@ -1200,14 +1217,19 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
       while pos < first do
         let stop := min first (pos + step)
         let warm := tokenIds.extract (base + pos) (base + stop)
-        let (_, c1) ← rt.forwardBackbone warm cache
+        let (_, c1) ← rt.forwardBackbone warm cache (traceDir := traceDir)
         cache := c1
         pos := stop
       while pos < nPred do
         let stop := min nPred (pos + step)
         let chunk := tokenIds.extract (base + pos) (base + stop)
         let targets := (tokenIds.extract (base + pos + 1) (base + stop + 1)).map (·.toUInt32)
-        let (lgBa, _, c1) ← rt.forwardBatch chunk cache (computeAllLogits := true)
+        let (hidden, c1) ← rt.forwardBackbone chunk cache (traceDir := traceDir)
+        let lgBa ← rt.projectLogits chunk.size hidden
+        if let some dir := traceDir then
+          let offsets := (Array.range chunk.size).map fun i => (base + pos + i + 1).toUInt32
+          appendTrace (dir / "targets.u32") (u32ArrayToByteArray offsets)
+          appendTrace (dir / "logits.f32") lgBa
         cache := c1
         let nllBa ← logitsEval chunk.size.toUInt32 d.vocabSize.toUInt32 1 lgBa (u32ArrayToByteArray targets)
         nllSum := nllSum + readF64LE nllBa
@@ -1216,6 +1238,8 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
       if nChunks ≥ 2 then
         let curPpl := Float.exp (nllSum / Float.ofNat (max scoredCount 1))
         IO.eprintln s!"[evalPerplexity] [{ci + 1}/{nChunks}] scored={scoredCount} ppl={curPpl}"
+    if let some dir := traceDir then
+      appendTrace (dir / "complete") s!"{scoredCount}\n".toUTF8
     return Float.exp (nllSum / Float.ofNat (max scoredCount 1))
   else
     let totalPred := tokenIds.size - 1
