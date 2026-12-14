@@ -78,7 +78,18 @@ target linfer_host_shim_o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "c" / "linfer_host_shim.c"
   let header ← inputTextFile <| pkg.dir / "c" / "linfer_bridge.h"
   let leanIncludeDir ← getLeanIncludeDir
-  buildO oFile (srcJob.zipWith (fun src _ => src) header) #["-I", leanIncludeDir.toString] #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"] "cc"
+  let src := srcJob.zipWith (fun src _ => src) header
+  let flags := #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"]
+  if (get_config? linferCuda) == some "1" then
+    let driver ← inputTextFile <| pkg.dir / "cuda" / "driver.h"
+    let dispatch ← inputTextFile <| pkg.dir / "cuda" / "dispatch.h"
+    let gen := pkg.buildDir / "cuda"
+    let ptx ← inputTextFile <| gen / "linfer_cuda_ptx.h"
+    let deps := ((src.zipWith (fun src _ => src) driver).zipWith (fun src _ => src) dispatch)
+    buildO oFile (deps.zipWith (fun src _ => src) ptx) #["-I", leanIncludeDir.toString]
+      (flags ++ #["-DLINFER_ENABLE_CUDA", "-I", gen.toString]) "cc"
+  else
+    buildO oFile src #["-I", leanIncludeDir.toString] flags "cc"
 
 extern_lib liblinfer_host_shim pkg := do
   let o ← linfer_host_shim_o.fetch
