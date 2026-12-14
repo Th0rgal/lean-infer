@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
 from safetensors.torch import load_file, save_file
 import quality_stream as qs
+from replay_experts import load_routes
 
 
 def tiny_config():
@@ -110,8 +111,18 @@ class StreamTest(unittest.TestCase):
                                      window, pos, rank)
                                     for window in range(2) for pos in range(511)
                                     for layer in range(2) for rank in range(2)])
+        requests = load_routes(self.root / "routes.csv", 2, 4, 2)
+        self.assertEqual(list(requests), [4 * r[1] + r[2] for r in observed])
         targets = struct.unpack("<510I", (self.root / "targets.u32").read_bytes())
         self.assertEqual(targets, tuple(range(257, 512)) + tuple(range(769, 1024)))
+
+    def test_invalid_routes(self):
+        plan = [(0, 0, 1)]
+        cfg = SimpleNamespace(num_hidden_layers=1, num_experts=4, num_experts_per_tok=2)
+        for data in ([], [torch.tensor([[0]])], [torch.tensor([[1, 1]])],
+                     [torch.tensor([[2, 4]])], [torch.tensor([[1., 2.]])]):
+            with tempfile.TemporaryDirectory() as out, self.assertRaises(ValueError):
+                qs.write_routes(Path(out), data, cfg, plan)
 
     def test_sparse_embedding(self):
         prefix = qs.PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
