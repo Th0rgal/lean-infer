@@ -134,4 +134,26 @@ theorem expertRead_progress (file bankStart bankSize off len dst done got : Nat)
   dsimp only
   omega
 
+open LeanInfer.Models
+
+/-- At production width neither layer discovery nor a different router count
+    can select an absent or miniature Engram hook. -/
+theorem qwen4ProductionEngram_required (layers vocab experts : Nat) (anchor : Option Nat)
+    (hook : Option EngramHookSpec)
+    (h : qwen4EngramHookFor layers 2048 vocab experts anchor = .ok hook) :
+    anchor = some 1 ∧ hook = some qwen4Engram20B := by
+  by_cases ha : anchor = some 1
+  · subst anchor
+    simp [qwen4EngramHookFor, qwen4Engram20B] at h ⊢
+    exact h.symm
+  · simp [qwen4EngramHookFor, qwen4Engram20B, ha] at h
+
+/-- The production shard open check succeeds exactly at and above the final
+    page boundary, including the partially populated last page. -/
+theorem qwen4ProductionEngram_coverage (bytes : Nat) :
+    (planEngramPageRead qwen4Engram20B bytes 4096 0 0).isSome = true ↔
+      qwen4EngramFileBytes ≤ bytes := by
+  simp [planEngramPageRead, qwen4EngramFileBytes, qwen4Engram20B, ufsDirectPageAlign]
+  split <;> simp_all <;> omega
+
 end LeanInfer.Proofs

@@ -510,7 +510,7 @@ private def trimExpertCaches (rt : Qwen4Runtime) : IO Unit := do
     for (_, h) in rt.cachedBanks do
       if (← bankCacheGet h 6) != 0 then discard <| bankCacheSet h 0 0 0
 
-/-- Open and validate a `.linfer` v2 model container (+ optional `HQ_PAGE` Engram shard) via `O_DIRECT`. -/
+/-- Open a `.linfer` v2 model. A PLE layer requires its matching `HQ_PAGE` Engram shard. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
     (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false)
     (preloadLimitMiB : Option Nat := none) (expertCacheMiB : Nat := 0) : IO Qwen4Runtime := do
@@ -546,11 +546,26 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     if t.hadBlock != 0 && t.hadBlock != 64 then
       throw (IO.userError s!"Qwen4Runtime: unsupported Hadamard block {t.hadBlock} for {t.name}")
 
+  let tmap := TensorEntryMap.ofList manifest.tensors
+  let detected := detectDims tmap
+  let hook? ← match qwen4EngramHookFor detected.numLayers detected.hiddenDim detected.vocabSize
+      detected.numExperts detected.pleLayerIdx? with
+    | .error msg => throw (IO.userError msg)
+    | .ok hook => pure hook
+  let dims := if hook?.any (·.numHashHeads == 4) then
+      { detected with pleVocabBase := 3, pleHeadsPerN := 2 }
+    else detected
   let mut residentMiB := 0
   let mut openedBanks : Array (Nat × UInt64) := #[]
   let mut pagedBanks := #[]
   let mut openedEngram? : Option EngramShard := none
   try
+    -- Validate coverage on the retained descriptor before allocating any weight bank.
+    openedEngram? ← match hook?, engramPath? with
+      | some hook, some path => some <$> EngramShard.openPath hook path
+      | some _, none => throw (IO.userError "Qwen4Runtime: PLE requires --engram PATH.hqpage")
+      | none, some _ => throw (IO.userError "Qwen4Runtime: --engram supplied for a model without PLE")
+      | none, none => pure none
     for b in manifest.banks do
       if b.hostFileOffset + b.totalBytes > fileSize then
         throw (IO.userError s!"Qwen4Runtime: bank {b.bankId} exceeds file size")
@@ -571,30 +586,6 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
 
     if preloadLimitMiB.isSome then
       IO.eprintln s!"[Qwen4Runtime] preloaded bank payload charge: {residentMiB} MiB"
-    let tmap := TensorEntryMap.ofList manifest.tensors
-    let mut dims := detectDims tmap
-    let engram ← match engramPath? with
-      | none => pure none
-      | some ep =>
-        let efd ← odirectOpen ep
-        let esz ← try odirectSize efd finally odirectClose efd
-        let fullPages := (qwen4Engram20B.numRows + qwen4Engram20B.rowsPerPage - 1) / qwen4Engram20B.rowsPerPage
-        let fullMinBytes := fullPages * 4096
-        if esz.toNat ≥ fullMinBytes then
-          let sh ← EngramShard.openPath qwen4Engram20B ep
-          pure (some sh)
-        else
-          -- Miniature test shard: fit 4 prime-modulo heads inside `(esz / 4096) * 60` rows
-          let pages := esz.toNat / 4096
-          let rowsAvail := pages * 60
-          if pages == 0 || rowsAvail < 60 then
-            throw (IO.userError s!"Qwen4Runtime: Engram shard {ep} ({esz} B) too small")
-          let miniHook : EngramHookSpec := { qwen4Engram20B with numRows := rowsAvail, numHashHeads := 4 }
-          dims := { dims with pleVocabBase := 3, pleHeadsPerN := 2 }
-          let sh ← EngramShard.openPath miniHook ep
-          pure (some sh)
-    openedEngram? := engram
-
     let hasMtp := (tmap.get? "mtp.fc_hid").isSome && (tmap.get? "mtp.l.ahc.norm").isSome
 
     let mut smalls : Array (String × Array Float × ByteArray) := #[]
@@ -615,7 +606,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       tensorMap := tmap
       bankIds := openedBanks
       cdspH64 := cdspH64
-      engram? := engram
+      engram? := openedEngram?
       pleTables := buildPleHashTables dims 0
       hasMtp := hasMtp
       smallCache := smalls
@@ -740,6 +731,7 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
   let d := rt.dims
   let mTokens := tokIds.size
   let hcW := d.hcCount * d.hiddenDim
+  let some sh := rt.engram? | throw (IO.userError "Qwen4Runtime: missing Engram shard in PLE")
   let pleDim := (d.pleNgramSize - 1) * d.pleHeadsPerN * 128
   let mut p2 := st.prevTokens.getD 0 d.eosTokenId
   let mut p1 := st.prevTokens.getD 1 d.eosTokenId
@@ -747,16 +739,12 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
   for m in [:mTokens] do
     let cur := tokIds[m]!
     let headReqs := pleRowIdsForStep d rt.pleTables p2 p1 cur
-    let concatVec : Array Float ← match rt.engram? with
-      | some sh =>
-        let rows ← sh.prefetchDecodedRows headReqs (max prefetchWorkers 1)
-        let mut flat := Array.mkEmpty pleDim
-        for r in rows do flat := flat ++ r
-        if flat.size >= d.hiddenDim then pure (flat.extract 0 d.hiddenDim)
-        else pure (flat ++ Array.replicate (d.hiddenDim - flat.size) 0.0)
-      | none =>
-        pure (Array.replicate d.hiddenDim 0.0)
-    embFlat := embFlat ++ concatVec
+    let rows ← sh.prefetchDecodedRows headReqs (max prefetchWorkers 1)
+    let mut flat := Array.mkEmpty pleDim
+    for r in rows do flat := flat ++ r
+    if flat.size < d.hiddenDim then
+      throw (IO.userError s!"Qwen4Runtime: Engram returned {flat.size} of {d.hiddenDim} features")
+    embFlat := embFlat ++ flat.extract 0 d.hiddenDim
     p2 := p1
     p1 := cur
   let embBa := floatsToByteArray embFlat

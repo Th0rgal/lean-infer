@@ -12,6 +12,7 @@ Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. When `--model` 
 the `.linfer` v2 container via `O_DIRECT` (`0 MB` page cache), keeps any live `--cdsp` FastRPC
 handle open for zero-copy `rpcmem` CDSP dispatch, and runs real 40-layer + Engram + `blk.40` MTP
 inference (or `--ppl-eval` / `--tune-out` one-shot evaluation campaigns).
+Models with PLE require `--engram` for every mode.
 -/
 
 namespace LeanInfer.Host.ServeCli
@@ -58,7 +59,8 @@ def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
-  "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]"
+  "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
+  "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
     can dispatch GEMMs on that live session; otherwise closes the handle after probing. -/
