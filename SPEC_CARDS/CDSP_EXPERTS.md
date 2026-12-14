@@ -1,6 +1,6 @@
 # Routed expert projections on CDSP
 
-Repository `Th0rgal/lean-infer`, base `f7f20fd385e6aa5c6b2ad397f76a2eea7dc5acc9`.
+Repository `Th0rgal/lean-infer`, base `3645aee10c3f2f082f576613172a783c4e872041`.
 Covers `LeanInfer/Host/{Runtime,OdirectFfi}.lean`,
 `LeanInfer/Proofs/DoorbellProofs.lean`, `c/linfer_host_shim.c`,
 `tests/expert_dsp.{c,sh}` and the corresponding `TRUSTED.md` entries.
@@ -37,7 +37,9 @@ A rejected precondition before dispatch leaves the session unchanged.
 
 One mutex serializes the process's expert staging session. A second handle
 is rejected while the first owns it. Callers must finish inference and
-close all banks before closing the session. Allocation is lazy.
+close all banks before closing the session. Serialize close with new bank
+opens. The glibc bridge refuses close with a caller-owned mapping still
+live and retains the expert counters and any latched failure. Allocation is lazy.
 
 - F32 input/intermediate and gate/up work arrays use 393,216 bytes.
 - Resident rpcmem weights are used at their original offsets. Other weights

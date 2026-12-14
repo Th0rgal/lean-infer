@@ -179,7 +179,11 @@ int main(int argc, char **argv) {
     assert(!calls && lean_io_result_is_ok(baseline));
     const float *expected = (const float *)lean_sarray_cptr(lean_io_result_get_value(baseline));
     assert(isfinite(expected[0]) && expected[0] != 0 && expected[3 * H] != expected[0]);
+    MoeRoutedCtx oversized = {.ei = MOE_RPC_DIM + 1};
+    assert(moe_routed_cdsp(HANDLE, &oversized, x) == EINVAL && !moe_rpc.handle);
     compare(bank, expected);
+    status(route(bank, HANDLE+1), 0);
+    assert(!moe_rpc.failed && calls == 6);
     assert(live == 1 && moe_rpc.staged_bytes == 2 * (GU + DN));
     status(linfer_bank_close(bank), 1);
 
@@ -204,6 +208,16 @@ int main(int argc, char **argv) {
     assert(calls == fail_at && moe_rpc.failed == -EIO && moe_rpc.completed[1] == 15);
     status(route(bank, HANDLE), 0);
     assert(calls == fail_at); /* sticky failure, no hidden host retry */
+#if defined(__GLIBC__) && defined(__linux__)
+    g_close = bridge_close;
+    maps[0] = (uint8_t *)x; /* simulate a caller-owned mapping */
+    status(linfer_cdsp_close(HANDLE), 0);
+    maps[0] = NULL;
+    g_close = fake_close;
+    assert(moe_rpc.failed == -EIO && moe_rpc.completed[1] == 15 && live == 1);
+    status(route(bank, HANDLE), 0);
+    assert(calls == fail_at);
+#endif
     status(linfer_bank_close(bank), 1);
     status(linfer_cdsp_close(HANDLE), 1);
 

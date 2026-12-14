@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2318 lines, fnv1a64=0x008eff69c68c45a6
+`c/linfer_host_shim.c`, 2333 lines, fnv1a64=0xa63252f8ab6cec89
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -194,7 +194,7 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 `tests/moe_scratch.sh` checks worker allocations, input gathering and output
 parity in a standalone Linux executable.
 
-`tests/expert_dsp.c`, 228 lines, fnv1a64=0x38a23b989ff6a9e7
+`tests/expert_dsp.c`, 242 lines, fnv1a64=0x13b4bf87ac2ac846
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.

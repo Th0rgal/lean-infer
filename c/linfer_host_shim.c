@@ -2194,6 +2194,21 @@ static int moe_routed_cdsp(uint64_t handle, const MoeRoutedCtx *c, const float *
 LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
     if (cdsp_bind() != 0) return cdsp_miss();
     pthread_mutex_lock(&moe_rpc_mu);
+#if defined(__GLIBC__) && defined(__linux__)
+    /* Preserve the sticky error and counters if the caller still owns a
+       mapped bank. Session close must be serialized with bank opens. */
+    if (g_close == bridge_close && moe_rpc.handle == h64 && h64) {
+        int busy = 0;
+        pthread_mutex_lock(&rpc_mu);
+        for (unsigned i = 0; i < BR_SLOTS; ++i)
+            if (maps[i] && maps[i] != moe_rpc.base) busy = 1;
+        pthread_mutex_unlock(&rpc_mu);
+        if (busy) {
+            pthread_mutex_unlock(&moe_rpc_mu);
+            return cdsp_rc(-EBUSY);
+        }
+    }
+#endif
     if (moe_rpc.handle == h64) moe_rpc_drop();
     int rc = g_close(h64);
     pthread_mutex_unlock(&moe_rpc_mu);
