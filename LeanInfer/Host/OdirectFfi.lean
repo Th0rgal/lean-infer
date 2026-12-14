@@ -58,6 +58,14 @@ opaque bankOpen (path : @& String) (fileOff byteLen cdspH64 : UInt64) (paged : U
 @[extern "linfer_bank_close"]
 opaque bankClose (bankId : UInt64) : IO Unit
 
+/-- Configure an idle paged expert bank. A zero budget releases the mapping. -/
+@[extern "linfer_bank_cache_set"]
+opaque bankCacheSet (bankId budgetBytes guBytes dnBytes : UInt64) : IO UInt64
+
+/-- Per-bank counters, indexed by the tags documented in SPEC_CARDS/EXPERT_CACHE.md. -/
+@[extern "linfer_bank_cache_get"]
+opaque bankCacheGet (bankId : UInt64) (tag : UInt32) : IO UInt64
+
 /-- Read `count` elements from `inBankOff` (`dtypeTag`: `5` = BF16→F32, `6` = F32, `0` = raw bytes). -/
 @[extern "linfer_bank_read_f32"]
 opaque bankReadF32 (bankId inBankOff : UInt64) (count dtypeTag : UInt32) : IO ByteArray

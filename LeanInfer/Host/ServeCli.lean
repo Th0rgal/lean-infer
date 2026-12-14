@@ -5,7 +5,7 @@ import LeanInfer.Host.Serve
 
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
   [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH.linfer] [--engram PATH.hqpage]
-  [--paged-moe] [--preload-limit-mib N] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]]
+  [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]]
   [--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]`
 
 Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. When `--model` is supplied, opens
@@ -56,7 +56,7 @@ def defaultCdspUri : String :=
 
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
-  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] [--preload-limit-mib N] " ++
+  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]"
 
@@ -137,6 +137,16 @@ def main (args : List String) : IO UInt32 := do
   let preloadLimitMiB ← match argNat? args limitFlag 0 with
     | .ok n => pure (if args.contains limitFlag then some n else none)
     | .error msg => IO.eprintln msg; return 1
+  let cacheFlag := "--expert-cache-mib"
+  if args.count cacheFlag > 1 || args.any (·.startsWith (cacheFlag ++ "=")) then
+    IO.eprintln "[linfer-serve] use --expert-cache-mib N once"
+    return 1
+  let cacheMiB ← match argNat? args cacheFlag 0 with
+    | .ok n => pure n
+    | .error msg => IO.eprintln msg; return 1
+  if cacheMiB > 0 && preloadLimitMiB.isNone then
+    IO.eprintln "[linfer-serve] --expert-cache-mib requires --preload-limit-mib"
+    return 1
   let host ← match optStringArg args "--host" with
     | .ok (some h) => pure h
     | .ok none => pure "127.0.0.1"
@@ -189,7 +199,7 @@ def main (args : List String) : IO UInt32 := do
       | some mp =>
         let h64 := match cdspHandle? with | some h => h.h64 | none => 0
         IO.println s!"[linfer-serve] loading model={mp} engram={engramPath?.getD "none"} paged_moe={pagedMoe} cdsp_h64={h64}"
-        let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB
+        let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB cacheMiB
         IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
         pure (some rt)
 

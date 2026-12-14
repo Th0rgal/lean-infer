@@ -68,16 +68,16 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 1800 lines, fnv1a64=0xc15bd585a0ac50b2
-`LeanInfer/Host/OdirectFfi.lean`, 107 lines, fnv1a64=0x1feac4e855f78029
+`c/linfer_host_shim.c`, 1954 lines, fnv1a64=0xb053fa19465ad6f1
+`LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
-- **Does:** Twenty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+- **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
   `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`,
   `linfer_bank_open`, `linfer_bank_close`, `linfer_bank_read_f32`, `linfer_bank_embed_row`,
   `linfer_bank_gemm`, `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`,
   `linfer_telemetry_set`, `linfer_telemetry_get`, `linfer_hyper_op`, `linfer_causal_conv1d`,
-  `linfer_moe_routed`)
+  `linfer_moe_routed`, `linfer_bank_cache_set`, `linfer_bank_cache_get`)
   bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
   `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
   `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
@@ -124,13 +124,21 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, argmax / double-precision
   log-sum-exp NLL, 4-stream Hyper-Connection RMSNorm/gate/inject, dilated causal depthwise Conv1d,
   and single-quantize parallel active-expert MoE routing/SwiGLU/combine across `par_run`.
-  `moe_read_expert` reads aligned paged projections directly into worker-owned scratch
+  `linfer_bank_cache_set` configures a paged gate/up bank's optional expert pair cache
+  while idle. One anonymous mapping charges header, slots, alignment and OS page rounding
+  to its byte budget. Existing worker scratch is separate. Both paged projections are
+  keyed by exact offsets and sizes plus down bank identity and generation. The owner
+  lease pins the cache while the bank mutex serializes slot assignment, publication
+  and `linfer_bank_cache_get` counters. A worker exclusively holds its slot through both
+  GEMMs. Failed fills invalidate their slot. Closing a bank drains leases, frees its
+  cache and invalidates dependent entries. Model files must remain immutable while open.
+  `moe_read_expert` reads aligned paged projections directly into private scratch or leased slots
   on Linux and Android. See [the paged expert card](SPEC_CARDS/PAGED_EXPERT_IO.md)
   for fallback paths, ownership and tests.
   `linfer_telemetry_set` / `linfer_telemetry_get` publish `/health`
   `(phase, tok_s, tokens_generated)` counters via C11 `__atomic` loads/stores (zero cross-thread
   `IO.Ref` sharing).
-- **Tested:** `linfer-host-test` (64/64 checks: `O_DIRECT` Engram shard + negative boundary tests,
+- **Tested:** `linfer-host-test` (75/75 checks including bounded expert reuse, `O_DIRECT` Engram shard + negative boundary tests,
   doorbell state machine, `O_DIRECT` prefix cache, `/health` & `/v1/chat/completions` & SSE, Qwen4
   248k `tiktoken.model` 36-token golden sequence, `enable_thinking` `<think></think>` chat prompt
   toggle, SIMD `bankGemm` vs `bankEmbedRow` parity across `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`, and
@@ -150,6 +158,11 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `tests/expert_read.sh` builds an isolated Linux test executable with read and allocation
 instrumentation. The fixture is locked for audit and is never linked into the runtime.
+
+`tests/expert_cache.c`, 166 lines, fnv1a64=0x0cb6f14bf1430a6a
+
+`tests/expert_cache.sh` exercises the cache on Linux with real direct reads,
+resident output parity, forced contention, eviction, read failure and cleanup.
 
 ## Axiom-audit modules
 
