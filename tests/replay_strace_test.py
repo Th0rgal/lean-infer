@@ -81,6 +81,38 @@ class TraceTest(unittest.TestCase):
         log.insert(0, log[0].replace(PATH, "/capture/engram"))
         self.assertEqual(self.extract(log), self.expected)
 
+    def test_split_after_comma(self):
+        for before in (" ", "  "):
+            for after in ("", " "):
+                log = lines()
+                start, end = log[0].split(", ", 1)
+                log[:1] = [start + "," + before + "<unfinished ...>\n",
+                           "1 <... pread64 resumed>" + after + end]
+                self.assertEqual(self.extract(log), self.expected)
+
+    @unittest.skipUnless(shutil.which("strace") and sys.platform == "linux", "needs Linux strace")
+    def test_threaded_capture(self):
+        log = self.model.with_suffix(".threaded")
+        read = """
+import os, sys, threading
+fd = os.open(sys.argv[1], os.O_RDONLY)
+barrier = threading.Barrier(4)
+def worker(i):
+    for j in range(16):
+        barrier.wait()
+        os.pread(fd, 4096, 4096 * i)
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+"""
+        subprocess.run(["strace", "-f", "-qq", "-s", "0", "-yy", "-e", "trace=pread64",
+                        "-e", "signal=none", "-o", str(log), sys.executable, "-c", read,
+                        str(self.model)], check=True, timeout=30)
+        rows = list(convert.model_reads(log.read_text().splitlines(), str(self.model)))
+        self.assertEqual(len({tid for _, tid, _, _ in rows}), 4)
+        self.assertCountEqual([(off, size) for _, _, off, size in rows],
+                              [(4096 * i, 4096) for i in range(4)] * 16)
+
     def test_unrelated_results(self):
         for result in ['"", 4096, 0) = 0', '0x1234, 4096, 0) = -1 EIO (Input/output error)']:
             extra = f'3 pread64(42</other>, {result}\n'

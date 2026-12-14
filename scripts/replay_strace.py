@@ -3,6 +3,7 @@
 import argparse
 from bisect import bisect_right
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -31,7 +32,7 @@ def directory(model, layers=40, experts=256):
                 "invalid directory size")
         data = f.read(length)
         require(len(data) == length and zlib.crc32(data) == dcrc, "invalid directory CRC")
-    file_bytes = model.stat().st_size
+        file_bytes = os.fstat(f.fileno()).st_size
     banks = {}
     for bank, tag, _, _, off, size in struct.iter_unpack("<IIIIQQ", data[:32 * nb]):
         require(bank not in banks and tag <= 1 and off % 4096 == 0
@@ -94,11 +95,11 @@ def model_reads(lines, model_path):
                 pending[tid] = (num, call[:-len(" <unfinished ...>")])
                 continue
             index = num
-        descriptor = re.match(r'pread64\(\d+<([^>]+)>, ', call)
+        descriptor = re.match(r'pread64\(\d+<([^>]+)>,\s*', call)
         require(descriptor, f"line {num}: expected annotated fd with -yy")
         if descriptor[1] != model_path:
             continue
-        fields = re.fullmatch(r'pread64\(\d+<([^>]+)>, ""\.\.\., (\d+), (\d+)\)\s+= (\d+)', call)
+        fields = re.fullmatch(r'pread64\(\d+<([^>]+)>,\s*""\.\.\.,\s*(\d+),\s*(\d+)\)\s+= (\d+)', call)
         require(fields, f"line {num}: expected complete pread64 with -s 0 -yy")
         _, count, off, result = fields.groups()
         require(int(count) > 0 and result == count, f"line {num}: short model read")
