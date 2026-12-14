@@ -139,7 +139,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Standalone host test fixture
 
-`tests/expert_read.c`, 182 lines, fnv1a64=0x92cba891d6b70ca3
+`tests/expert_read.c`, 187 lines, fnv1a64=0xbc86e1aa985464c7
 
 `tests/expert_read.sh` builds an isolated Linux test executable with read and allocation
 instrumentation. The fixture is locked for audit and is never linked into the runtime.

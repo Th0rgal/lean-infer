@@ -2,6 +2,9 @@
    actual destination and inject one short read, EOF or error at a time. */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
+#ifdef NDEBUG
+#error This fixture requires assertions
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
@@ -152,8 +155,8 @@ static void bench(const LinferBank *bank) {
 
 int main(int argc, char **argv) {
     assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "--bench")));
-    uint8_t *data = malloc(BYTES);
-    assert(data);
+    uint8_t *data = moe_weight_scratch(BYTES);
+    assert(data && (uintptr_t)data % LINFER_PAGE == 0);
     for (unsigned tile = 0; tile < BYTES; tile += 1664) {
         for (unsigned j = 0; j < 1536; ++j) data[tile + j] = (uint8_t)(tile / 1664 + 19 * j);
         for (unsigned j = 1536; j < 1664; j += 2) {
@@ -175,7 +178,9 @@ int main(int argc, char **argv) {
     check_worker(bank);
     if (argc == 3) bench(&bank);
     assert(!truncate(argv[1], LINFER_PAGE));
+    reads = aligned_allocations = 0;
     assert(moe_read_expert(&bank, 0, data, GU) == EIO);
+    assert(reads == 1 && first_dst == (uintptr_t)data && aligned_allocations == 0);
     free(data);
     assert(!close(fd));
     puts("paged expert read PASS");
