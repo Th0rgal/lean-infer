@@ -45,10 +45,20 @@ class Handler(BaseHTTPRequestHandler):
                        prefix_cache_entries=0, cdsp_ready=False))
 
     def do_POST(self):
-        assert self.path == "/v1/chat/completions"
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert payload["max_tokens"] in (129, 130) and not payload["stream"]
         assert not payload["cache_prompt"] and payload["temperature"] == 0
+        if self.path == "/v1/completions":
+            assert "--no-op-offload" in sys.argv and "--no-warmup" in sys.argv
+            assert sys.argv[sys.argv.index("--ubatch-size")+1] == "64"
+            assert payload["prompt"] == [248045] + list(range(125)) + [248068, 248069]
+            assert "messages" not in payload
+            data = response("llama.cpp")
+            data["choices"] = [{"text": "sentence", "finish_reason": "length"}]
+            data["timings"]["cache_n"] = 0
+            self.send(data)
+            return
+        assert self.path == "/v1/chat/completions"
         assert payload["messages"][0]["content"] == "Test ā"
         data = response("linfer" if "--mtp-width" in sys.argv else "llama.cpp")
         if "--spec-draft-n-max" in sys.argv:

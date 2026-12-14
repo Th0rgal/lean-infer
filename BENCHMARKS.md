@@ -137,6 +137,76 @@ go to stderr. Keep them separately and inspect any fallback messages.
   Missing counters are null. To isolate decode traffic, subtract equal-prompt
   runs with different generation lengths and divide by the token difference.
 
+## CPU phase diagnostics with identical prompt IDs
+
+Use [scripts/bench_cpu.py](scripts/bench_cpu.py) to run a width-one pair on
+an isolated Linux CPU allocation. This path avoids differences between chat
+templates. It bypasses llama.cpp prompt tokenization. The two HTTP APIs have
+different client and server overhead, so **do not compare request latency**
+from these receipts. The runner reports each engine's prefill and decode
+metrics separately and produces no speedup or release verdict.
+
+1. Build `linfer-serve` and `LeanInferHost` from the same revision. Keep its
+   `Tokenizer.olean` in `.lake/build/lib/lean`. If needed, pass `--lib DIR`
+   and `--lean PATH` before the subcommand. Use the same Lean toolchain.
+2. Build the [pinned CPU reference](LLAMA_REFERENCE.md) with `--stage tools`
+   and keep the build directory intact. Use the original `reference.json`.
+   Both GGUF shards must be in the same directory with standard
+   `-00001-of-00002.gguf` and `-00002-of-00002.gguf` suffixes.
+3. Start with the Lean manifest above as `linfer.json`, with width 1,
+   the canonical alias and track `arm64-cpu` or `x86_64-cpu`. Only
+   `--paged-moe`, `--preload-limit-mib` and `--expert-cache-mib` are accepted
+   in `args`. Use `expected_binary_sha256` to enforce a specific Lean binary.
+4. Prepare `reference-case.json` with independently verified source identities.
+   All paths are relative to the invocation directory. Example fields follow.
+
+```json
+{
+  "reference": "build/up-cpu/reference.json",
+  "model": "/models/Qwen4-35B-A3B-Full40-HMX-Compact-00001-of-00002.gguf",
+  "quantization": "Full40-HMX-Compact",
+  "checkpoint_sha256": "<BF16 source manifest digest>",
+  "tokenizer_sha256": "<source tiktoken.model digest>",
+  "engram_source_sha256": "<source table digest>"
+}
+```
+
+Check the rendered length first. Adjust prompt text to reach the desired
+`pp`, retaining the exact bytes including trailing newlines. Unset
+`LINFER_CUDA*`, `LLAMA_*` and `GGML_*` environment overrides. Run both orders
+when capacity permits. Use new output directories and retain stderr logs.
+
+```sh
+python3 -B tests/bench_http.py
+python3 -B tests/bench_cpu_test.py
+python3 -B tests/bench_tokens.py
+python3 -B scripts/bench_cpu.py count linfer.json
+python3 -B scripts/bench_cpu.py run linfer.json reference-case.json ab 2>ab.log
+python3 -B scripts/bench_cpu.py run linfer.json reference-case.json ba --first linfer 2>ba.log
+```
+
+Each `pair.json` records command order, IDs of the input artifacts, renderer
+and reference build, warmups, raw samples, affinity and summary statistics.
+It stores the little-endian uint32 prompt digest and both request digests.
+It never stores raw prompt IDs. An optional `prompt_ids_sha256` in either case
+must match the computed value. The reference uses the same CPU set, one slot,
+64-row batches, no startup warmup, no prompt cache, no context shift, zero
+GPU layers, no KV or operation offload and lazy per-layer embeddings. Both
+servers receive greedy requests for `tg + 1` tokens. Reject incomplete runs.
+
+Inspect both sets of logs and actual placement. The Lean pool ceiling comes
+from online CPUs capped at 16, while llama.cpp uses the affinity-set size for
+both thread counts. A narrow CPU set can oversubscribe Lean. The driver
+records this discrepancy. Process affinity does not establish worker counts.
+GGUF mmap and lazy reads can retain pages across runs. Lean uses a separate
+bank preload policy and direct reads. The common memory budget and source
+identity remain operator declarations. Apply identical external limits.
+Repacking, PLE availability, quantization quality and differing generated
+sequences can change the work per token. See `same_output_text` and inspect
+the actual token streams independently before inferring parity. The two
+servers also charge first-token sampling to different timing phases.
+See the [CPU spec card](SPEC_CARDS/CPU_PHASE_PAIR.md) for the token path.
+
 ## Comparison evidence and limits
 
 For each manifest add `prompt_ids_sha256` computed **independently for each
