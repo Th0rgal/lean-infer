@@ -306,6 +306,7 @@ structure Qwen4Runtime where
   manifest   : LinferManifest
   tensorMap  : TensorEntryMap
   bankIds    : Array (Nat × UInt64)
+  cachedBanks : Array (Nat × UInt64) := #[]
   cdspH64    : UInt64
   engram?    : Option EngramShard
   pleTables  : PleHashTables
@@ -333,8 +334,19 @@ private def lookupBankHandle? (bankIds : Array (Nat × UInt64)) (bid : Nat) : Op
 private def findSmallCached? (rt : Qwen4Runtime) (name : String) : Option (Array Float × ByteArray) :=
   (rt.smallCache.find? (fun p => p.1 == name)).map (·.2)
 
+/-- Cache telemetry is per open bank generation. Read before releasing the mapping. -/
+def logExpertCache (rt : Qwen4Runtime) : IO Unit := do
+  for (bid, h) in rt.cachedBanks do
+    let mut fields := #[]
+    for (name, i) in [("pairs", 0), ("hits", 1), ("misses", 2), ("evictions", 3),
+                      ("bypasses", 4), ("logical_bytes_saved", 5), ("reserved_bytes", 6)] do
+      let n ← bankCacheGet h i
+      fields := fields.push s!"{name}={n}"
+    IO.eprintln s!"[expert-cache] bank={bid} {String.intercalate " " fields.toList}"
+
 /-- Close all open `O_DIRECT` VA banks and optional Engram shard. -/
 def close (rt : Qwen4Runtime) : IO Unit := do
+  try rt.logExpertCache catch _ => pure ()
   for (_, h) in rt.bankIds do
     try bankClose h catch _ => pure ()
   if let some sh := rt.engram? then
@@ -457,10 +469,52 @@ private def readMemAvailableMiB : IO (Option Nat) := do
     | none,   some b => some b
     | none,   none   => none
 
+/-- Cache shares are assigned only to paged pairs. Heterogeneous pair sizes
+    within one bank fall back to ordinary reads on a size mismatch. -/
+private def enableExpertCaches (dims : Qwen4RuntimeDims) (tmap : TensorEntryMap)
+    (paged : Array (Nat × UInt64)) (used request : Nat) (limit : Option Nat) :
+    IO (Array (Nat × UInt64)) := do
+  if request == 0 then return #[]
+  let mut eligible : Array (Nat × UInt64 × Nat × Nat) := #[]
+  let count := dims.numExperts
+  if count == 0 then return #[]
+  for i in [:dims.numLayers + 1] do
+    let pfx := if i == dims.numLayers then "mtp.l.moe" else s!"b.{i}.moe"
+    let some gu := tmap.get? (pfx ++ ".exp_gu") | continue
+    let some dn := tmap.get? (pfx ++ ".exp_dn") | continue
+    let some h := lookupBankHandle? paged gu.bankId | continue
+    if (lookupBankHandle? paged dn.bankId).isNone || eligible.any (·.1 == gu.bankId) then continue
+    if gu.byteLen % count != 0 || dn.byteLen % count != 0 then continue
+    eligible := eligible.push (gu.bankId, h, gu.byteLen / count, dn.byteLen / count)
+  if eligible.isEmpty then return #[]
+  let available ← readMemAvailableMiB
+  let budget := expertBudgetMiB used request available limit * 1048576
+  let share := budget / eligible.size
+  if share == 0 then return #[]
+  let mut caches := #[]
+  for (bid, h, gu, dn) in eligible do
+    let reserved ← bankCacheSet h share.toUInt64 gu.toUInt64 dn.toUInt64
+    if reserved.toNat > share then throw (IO.userError "expert cache exceeded its share")
+    if reserved != 0 then
+      caches := caches.push (bid, h)
+      IO.eprintln s!"[expert-cache] bank={bid} budget_bytes={share} reserved_bytes={reserved}"
+  return caches
+
+/-- Release all cache mappings between requests if headroom is low or unknown. -/
+private def trimExpertCaches (rt : Qwen4Runtime) : IO Unit := do
+  if rt.cachedBanks.isEmpty then return
+  let free ← readMemAvailableMiB
+  if free.getD 0 < 2568 then
+    rt.logExpertCache
+    for (_, h) in rt.cachedBanks do
+      discard <| bankCacheSet h 0 0 0
+
 /-- Open and validate a `.linfer` v2 model container (+ optional `HQ_PAGE` Engram shard) via `O_DIRECT`. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
     (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false)
-    (preloadLimitMiB : Option Nat := none) : IO Qwen4Runtime := do
+    (preloadLimitMiB : Option Nat := none) (expertCacheMiB : Nat := 0) : IO Qwen4Runtime := do
+  if expertCacheMiB > 0 && preloadLimitMiB.isNone then
+    throw (IO.userError "expert cache requires a cumulative preload limit")
   let fd ← odirectOpen modelPath
   let (manifest, fileSize) ← try
     let fsz := (← odirectSize fd).toNat
@@ -493,6 +547,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
 
   let mut residentMiB := 0
   let mut openedBanks : Array (Nat × UInt64) := #[]
+  let mut pagedBanks := #[]
   let mut openedEngram? : Option EngramShard := none
   try
     for b in manifest.banks do
@@ -511,6 +566,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       let cdspForBank : UInt64 := if b.residency == .pinnedRpcmem && usePaged == 0 then cdspH64 else 0
       let bh ← bankOpen modelPath b.hostFileOffset.toUInt64 b.totalBytes.toUInt64 cdspForBank usePaged
       openedBanks := openedBanks.push (b.bankId, bh)
+      if usePaged != 0 then pagedBanks := pagedBanks.push (b.bankId, bh)
 
     if preloadLimitMiB.isSome then
       IO.eprintln s!"[Qwen4Runtime] preloaded bank payload charge: {residentMiB} MiB"
@@ -548,7 +604,11 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
         let pair ← readParamBytesAndFloats manifest tmap openedBanks t.name
         smalls := smalls.push (t.name, pair.1, pair.2)
 
+    let cachedBanks ← enableExpertCaches dims tmap pagedBanks residentMiB expertCacheMiB preloadLimitMiB
+    if expertCacheMiB > 0 && cachedBanks.isEmpty then
+      IO.eprintln "[expert-cache] disabled (no eligible pair or insufficient budget)"
     return {
+      cachedBanks := cachedBanks
       dims := dims
       manifest := manifest
       tensorMap := tmap
@@ -1043,6 +1103,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     (mtpWidth : Nat := 1) (tok? : Option Qwen4Tokenizer := none) (prefillChunk : Nat := 64)
     (engramWorkers : Nat := 8) (publishTelemetry : Bool := false) :
     IO (List Nat × RuntimeGenStats) := do
+  rt.trimExpertCaches
   let d := rt.dims
   let pIds : Array Nat := if promptIds.isEmpty then #[d.eosTokenId] else promptIds.map (·.toNat)
   let isStop (id : Nat) : Bool :=
@@ -1194,6 +1255,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     left context. For shorter sequences, scores all `tokenIds.size - 1` next-token transitions. -/
 def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 64)
     (contextWindow : Nat := 512) (traceDir : Option System.FilePath := none) : IO Float := do
+  rt.trimExpertCaches
   if tokenIds.size < 2 then
     throw (IO.userError "evalPerplexity requires at least 2 tokens")
   let d := rt.dims

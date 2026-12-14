@@ -35,4 +35,28 @@ theorem preload_rejects_individual_fit :
     preloadTotal? 1399 (536 * 1048576) (some 3104) (some 1934) = none := by
   decide
 
+theorem expertBudget_bounded {used request amount : Nat} {available limit : Option Nat}
+    (h : expertBudgetMiB used request available limit = amount) (hp : 0 < amount) :
+    amount ≤ request ∧ amount * 1048576 < 2^64 ∧
+    ∃ free cap, available = some free ∧ limit = some cap ∧
+      used + amount ≤ cap ∧ amount + 2568 ≤ free := by
+  cases available with
+  | none => simp [expertBudgetMiB] at h; omega
+  | some free =>
+    cases limit with
+    | none => simp [expertBudgetMiB] at h; omega
+    | some cap =>
+      simp only [expertBudgetMiB] at h
+      exact ⟨by omega, by omega, free, cap, rfl, rfl, by omega, by omega⟩
+
+theorem expertBudget_share (budget banks reserved : Nat)
+    (h : reserved ≤ budget / banks) : banks * reserved ≤ budget :=
+  Nat.le_trans (Nat.mul_le_mul_left banks h) (Nat.mul_div_le budget banks)
+
+theorem expertBudget_nonvacuous :
+    expertBudgetMiB 1935 4096 (some 5000) (some 4096) = 2161 ∧
+    expertBudgetMiB 1935 4096 (some 3000) (some 4096) = 432 ∧
+    expertBudgetMiB 1935 4096 none (some 4096) = 0 := by
+  decide
+
 end LeanInfer.Contracts

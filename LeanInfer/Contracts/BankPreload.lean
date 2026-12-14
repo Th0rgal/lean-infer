@@ -14,4 +14,11 @@ def admitBank? (usedMiB charge : Nat) (available limit : Option Nat) : Option Na
 def preloadTotal? (usedMiB bytes : Nat) (available limit : Option Nat) : Option Nat :=
   admitBank? usedMiB ((bytes + 1048575) / 1048576) available limit
 
+/-- Reserve cache bytes only after whole-bank charges. Never speculate about
+    missing headroom. Restrict the result to the native UInt64 interface. -/
+def expertBudgetMiB (used request : Nat) (available limit : Option Nat) : Nat :=
+  match available, limit with
+  | some free, some cap => min (min request (cap - used)) (min (free - 2568) (2^44 - 1))
+  | _, _ => 0
+
 end LeanInfer.Contracts

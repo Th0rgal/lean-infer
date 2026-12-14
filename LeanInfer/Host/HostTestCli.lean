@@ -707,6 +707,28 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
         preloadTotal? 1399 (536 * 1048576) (some 3103) (some 1935) == none &&
         preloadTotal? 0 1 none (some 1935) == none &&
         preloadTotal? 0 1 none none == some 1))
+      results := results.push (← check "expert cache shares cumulative cap and headroom" (
+        expertBudgetMiB 1935 4096 (some 5000) (some 4096) == 2161 &&
+        expertBudgetMiB 1935 4096 (some 3000) (some 4096) == 432 &&
+        expertBudgetMiB 1935 4096 (some 3000) (some 1935) == 0 &&
+        expertBudgetMiB 1935 4096 (some 2567) (some 4096) == 0 &&
+        expertBudgetMiB 1935 4096 none (some 4096) == 0 &&
+        expertBudgetMiB 1935 4096 (some 5000) none == 0))
+      let rtCached ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 true (some 8) 2
+      let cacheOk ← try
+        let (first, _) ← rtCached.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+        let (second, _) ← rtCached.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+        let mut reserved := 0
+        let mut hits := 0
+        for (_, h) in rtCached.cachedBanks do
+          reserved := reserved + (← bankCacheGet h 6).toNat
+          hits := hits + (← bankCacheGet h 1).toNat
+        -- Missing headroom is a supported reason to stay uncached.
+        pure (first == toksW1 && second == first && reserved ≤ 2 * 1048576 &&
+          (rtCached.cachedBanks.isEmpty || hits > 0))
+      finally
+        rtCached.close
+      results := results.push (← check "bounded expert reuse preserves greedy tokens" cacheOk)
       let rtZero ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false (some 0)
       let zeroTokens ← try
         let (tp, _) ← rtZero.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -219,7 +220,6 @@ static pthread_mutex_t rpc_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *bridge_path;
 #if defined(__GLIBC__) && defined(__linux__)
 #include <spawn.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 extern char **environ;
@@ -505,11 +505,13 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
 }
 
 /* === O_DIRECT VA-Bank Table & Super-Tile GEMM === */
+typedef struct ExpertCache ExpertCache;
 typedef struct {
     int in_use, closing, paged, is_rpcmem, fd;
     uint32_t gen, active_ops;
     uint8_t *ptr;
     uint64_t file_off, byte_len, file_size;
+    ExpertCache *cache;
 } LinferBank;
 
 static pthread_mutex_t g_bank_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -533,6 +535,97 @@ static void bank_release(LinferBank *b) {
     if (--b->active_ops == 0u && b->closing) pthread_cond_broadcast(&g_bank_cv);
     pthread_mutex_unlock(&g_bank_mu);
 }
+
+/* Owner bank leases pin the mapping. g_bank_mu guards metadata only, never
+   weight I/O or GEMMs. An exclusive busy slot pins both projections. */
+typedef struct {
+    const LinferBank *down;
+    uint32_t gen, busy;
+    uint64_t gu_off, dn_off, recent;
+} ExpertSlot;
+
+struct ExpertCache {
+    uint64_t stats[7]; /* capacity, hits, admissions, evictions, bypasses, saved bytes, mapped bytes */
+    uint64_t clock, gu_bytes, dn_bytes;
+    size_t payload, stride, dn_start;
+    ExpertSlot slots[];
+};
+
+static int cache_free_locked(LinferBank *b) {
+    if (b->cache && munmap(b->cache, (size_t)b->cache->stats[6])) return errno;
+    b->cache = NULL;
+    return 0;
+}
+
+static int cache_set_locked(LinferBank *b, uint64_t budget, uint64_t gu, uint64_t dn, uint64_t *used) {
+    *used = 0;
+    if (b->active_ops != 1 || b->closing) return EBUSY;
+    if (!budget) return cache_free_locked(b);
+    if (b->cache) return EBUSY;
+    if (!b->paged || !gu || !dn || gu > b->byte_len || budget > PTRDIFF_MAX) return EINVAL;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || page % LINFER_PAGE) return ENOTSUP;
+    budget -= budget % (uint64_t)page;
+    if (gu > budget || dn > budget - gu || budget <= sizeof(ExpertCache)) return 0;
+    uint64_t align = LINFER_PAGE;
+    uint64_t mid = (gu + align - 1) / align * align;
+    uint64_t stride = mid + (dn + align - 1) / align * align;
+    uint64_t n = (budget - sizeof(ExpertCache)) / (stride + sizeof(ExpertSlot));
+    if (n > b->byte_len / gu) n = b->byte_len / gu;
+    if (!n) return 0;
+    /* budget and stride are 4 KiB multiples, so rounding metadata up to 4 KiB
+       still fits. Account for the final partial OS page even on 16 KiB hosts. */
+    uint64_t payload = (sizeof(ExpertCache) + n * sizeof(ExpertSlot) + align - 1) / align * align;
+    uint64_t total = (payload + n * stride + page - 1) / page * page;
+    if (total > budget) return EOVERFLOW;
+    ExpertCache *a = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (a == MAP_FAILED) return errno;
+    a->stats[0] = n;
+    a->stats[6] = total;
+    a->gu_bytes = gu; a->dn_bytes = dn;
+    a->payload = (size_t)payload; a->stride = (size_t)stride; a->dn_start = (size_t)mid;
+    b->cache = a;
+    *used = total;
+    return 0;
+}
+
+LEAN_EXPORT lean_obj_res linfer_bank_cache_set(uint64_t bank_id, uint64_t budget_bytes, uint64_t gu_bytes, uint64_t dn_bytes) {
+    LinferBank *b = bank_acquire(bank_id);
+    if (!b) return linfer_err("invalid cache bank", EINVAL);
+    uint64_t used;
+    pthread_mutex_lock(&g_bank_mu);
+    int rc = cache_set_locked(b, budget_bytes, gu_bytes, dn_bytes, &used);
+    pthread_mutex_unlock(&g_bank_mu);
+    bank_release(b);
+    if (rc) return linfer_err("bank cache configuration", rc);
+    return lean_io_result_mk_ok(lean_box_uint64(used));
+}
+
+LEAN_EXPORT lean_obj_res linfer_bank_cache_get(uint64_t bank_id, uint32_t tag) {
+    if (tag >= 7) return linfer_err("invalid cache counter", EINVAL);
+    LinferBank *b = bank_acquire(bank_id);
+    if (!b) return linfer_err("invalid cache bank", EINVAL);
+    pthread_mutex_lock(&g_bank_mu);
+    uint64_t value = b->cache ? b->cache->stats[tag] : 0;
+    pthread_mutex_unlock(&g_bank_mu);
+    bank_release(b);
+    return lean_io_result_mk_ok(lean_box_uint64(value));
+}
+
+/* Called after draining this bank. Remove references in other owners before
+   reusing its slot, even if a future generation counter wraps. */
+static int cache_close_locked(LinferBank *b) {
+    int rc = cache_free_locked(b);
+    if (rc) return rc;
+    for (unsigned j = 0; j < LINFER_MAX_BANKS; ++j) {
+        ExpertCache *a = g_banks[j].cache;
+        if (!a) continue;
+        for (size_t i = 0; i < a->stats[0]; ++i)
+            if (a->slots[i].down == b) a->slots[i].down = NULL;
+    }
+    return 0;
+}
+
 
 static int odirect_read_span(int fd, uint64_t file_off, uint64_t file_size, uint8_t *dst, uint64_t len) {
     if (file_size > (uint64_t)INT64_MAX - 4095ULL) return EOVERFLOW;
@@ -610,7 +703,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     for (uint32_t i = 0; i < LINFER_MAX_BANKS; i++) {
         if (!g_banks[i].in_use) {
             uint32_t g = g_banks[i].gen + 1u; if (g == 0u) g = 1u;
-            g_banks[i] = (LinferBank){ 1, 0, paged ? 1 : 0, is_rpc, fd, g, 0u, ptr, file_off, byte_len, fsz };
+            g_banks[i] = (LinferBank){ 1, 0, paged ? 1 : 0, is_rpc, fd, g, 0u, ptr, file_off, byte_len, fsz, NULL };
             uint64_t hid = ((uint64_t)g << 16) | (i + 1u);
             pthread_mutex_unlock(&g_bank_mu);
             return lean_io_result_mk_ok(lean_box_uint64(hid));
@@ -633,6 +726,12 @@ LEAN_EXPORT lean_obj_res linfer_bank_close(uint64_t bank_id) {
     }
     b->closing = 1;
     while (b->active_ops > 0u) pthread_cond_wait(&g_bank_cv, &g_bank_mu);
+    int rc = cache_close_locked(b);
+    if (rc) {
+        b->closing = 0;
+        pthread_mutex_unlock(&g_bank_mu);
+        return linfer_err("bank cache cleanup", rc);
+    }
     uint8_t *ptr = b->ptr; int is_rpc = b->is_rpcmem, fd = b->fd;
     b->ptr = NULL; b->fd = -1; b->in_use = 0; b->closing = 0; b->gen++;
     pthread_mutex_unlock(&g_bank_mu);
@@ -1509,6 +1608,49 @@ typedef struct {
     int err_rc;
 } MoeRoutedCtx;
 
+/* At most eight ways per set. Conflicting in-flight requests use private
+   scratch instead of blocking or observing a partially populated entry. */
+static ExpertSlot *moe_cache_claim(const MoeRoutedCtx *c, uint64_t gu, uint64_t dn, int *hit) {
+    ExpertCache *a = c->b_gu->cache;
+    *hit = 0;
+    if (!a) return NULL;
+    ExpertSlot *best = NULL;
+    pthread_mutex_lock(&g_bank_mu);
+    if (c->b_dn->paged && c->gu_one == a->gu_bytes && c->dn_one == a->dn_bytes) {
+        size_t sets = (a->stats[0] + 7) / 8;
+        for (size_t i = (gu / a->gu_bytes) % sets; i < a->stats[0]; i += sets) {
+            ExpertSlot *s = &a->slots[i];
+            if (s->down == c->b_dn && s->gen == c->b_dn->gen && s->gu_off == gu && s->dn_off == dn) {
+                best = s->busy ? NULL : s;
+                *hit = best != NULL;
+                break;
+            }
+            if (!s->busy && (!best || !s->down || (best->down && s->recent < best->recent))) best = s;
+        }
+    }
+    if (!best) {
+        a->stats[4]++;
+    } else {
+        if (*hit) {
+            a->stats[1]++;
+            a->stats[5] += a->gu_bytes + a->dn_bytes;
+        } else {
+            a->stats[2]++;
+            if (best->down) a->stats[3]++;
+        }
+        *best = (ExpertSlot){ c->b_dn, c->b_dn->gen, 1, gu, dn, ++a->clock };
+    }
+    pthread_mutex_unlock(&g_bank_mu);
+    return best;
+}
+
+static void moe_cache_release(ExpertSlot *s, int valid) {
+    pthread_mutex_lock(&g_bank_mu);
+    if (!valid) s->down = NULL;
+    s->busy = 0;
+    pthread_mutex_unlock(&g_bank_mu);
+}
+
 /* Private to a worker invocation, reused for all its active experts. */
 static uint8_t *moe_weight_scratch(size_t len) {
 #if defined(__linux__) && defined(O_DIRECT)
@@ -1526,7 +1668,7 @@ static int moe_read_expert(const LinferBank *bank, uint64_t off, uint8_t *dst, s
         off > bank->byte_len || len > bank->byte_len - off) return EIO;
     uint64_t pos = bank->file_off + off;
 #if defined(__linux__) && defined(O_DIRECT)
-    /* Only worker-owned RAM can be the direct destination, never rpcmem or Lean arrays. */
+    /* Only exclusively leased RAM can be the direct destination, never rpcmem or Lean arrays. */
     if ((pos | (uintptr_t)dst | len) % LINFER_PAGE == 0) {
         while (len) {
             size_t ask = len < (4u << 20) ? len : (4u << 20);
@@ -1557,8 +1699,7 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
         if (hm > max_hm) max_hm = hm;
     }
     if (max_hm == 0u) return;
-    uint8_t *gu_tmp = c->b_gu->paged ? moe_weight_scratch((size_t)c->gu_one) : NULL;
-    uint8_t *dn_tmp = c->b_dn->paged ? moe_weight_scratch((size_t)c->dn_one) : NULL;
+    uint8_t *gu_tmp = NULL, *dn_tmp = NULL;
     int8_t *sub_xq = (int8_t *)malloc((size_t)max_hm * ct_h * 64u);
     float *sub_xs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
     float *sub_bs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
@@ -1568,23 +1709,35 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     float *mid_xs = (float *)malloc((size_t)max_hm * ct_ei * sizeof(float));
     float *mid_bs = (float *)malloc((size_t)max_hm * ct_ei * sizeof(float));
     float *x_work = (float *)malloc((size_t)c->ei * sizeof(float));
-    if ((c->b_gu->paged && !gu_tmp) || (c->b_dn->paged && !dn_tmp) || !sub_xq || !sub_xs || !sub_bs ||
+    if (!sub_xq || !sub_xs || !sub_bs ||
         !gu_y || !mid_f || !mid_xq || !mid_xs || !mid_bs || !x_work) {
         __atomic_store_n(&c->err_rc, ENOMEM, __ATOMIC_RELAXED);
     } else {
         for (uint32_t ai = a0; ai < a1; ai++) {
             uint32_t eid = c->active_eids[ai], h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
-            const uint8_t *gu_w = NULL, *dn_w = NULL;
-            if (c->b_gu->paged) {
-                int r = moe_read_expert(c->b_gu, c->gu_off + (uint64_t)eid * c->gu_one, gu_tmp, (size_t)c->gu_one);
-                if (r != 0) { __atomic_store_n(&c->err_rc, r, __ATOMIC_RELAXED); break; }
-                gu_w = gu_tmp;
-            } else gu_w = c->b_gu->ptr + c->gu_off + (uint64_t)eid * c->gu_one;
-            if (c->b_dn->paged) {
-                int r = moe_read_expert(c->b_dn, c->dn_off + (uint64_t)eid * c->dn_one, dn_tmp, (size_t)c->dn_one);
-                if (r != 0) { __atomic_store_n(&c->err_rc, r, __ATOMIC_RELAXED); break; }
-                dn_w = dn_tmp;
-            } else dn_w = c->b_dn->ptr + c->dn_off + (uint64_t)eid * c->dn_one;
+            uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
+            uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
+            int hit;
+            ExpertSlot *slot = moe_cache_claim(c, gu, dn, &hit);
+            uint8_t *gu_w, *dn_w;
+            if (slot) {
+                ExpertCache *a = c->b_gu->cache;
+                gu_w = (uint8_t *)a + a->payload + (size_t)(slot - a->slots) * a->stride;
+                dn_w = gu_w + a->dn_start;
+            } else {
+                if (c->b_gu->paged && !gu_tmp) gu_tmp = moe_weight_scratch((size_t)c->gu_one);
+                if (c->b_dn->paged && !dn_tmp) dn_tmp = moe_weight_scratch((size_t)c->dn_one);
+                gu_w = c->b_gu->paged ? gu_tmp : c->b_gu->ptr + gu;
+                dn_w = c->b_dn->paged ? dn_tmp : c->b_dn->ptr + dn;
+            }
+            int rc = gu_w && dn_w ? 0 : ENOMEM;
+            if (!rc && !hit && c->b_gu->paged) rc = moe_read_expert(c->b_gu, gu, gu_w, (size_t)c->gu_one);
+            if (!rc && !hit && c->b_dn->paged) rc = moe_read_expert(c->b_dn, dn, dn_w, (size_t)c->dn_one);
+            if (rc) {
+                if (slot) moe_cache_release(slot, 0);
+                __atomic_store_n(&c->err_rc, rc, __ATOMIC_RELAXED);
+                break;
+            }
 
             for (uint32_t k = 0; k < hm; k++) {
                 uint32_t m = c->hit_m[h0 + k];
@@ -1606,6 +1759,7 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
             HostGemmCtx g_dn = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, c->h_dim, c->ei, ct_ei,
                                  dn_w, NULL, mid_xs, mid_bs, mid_xq, c->hit_dn_out + (size_t)h0 * c->h_dim };
             host_gemm_par(&g_dn, 0u, 1u);
+            if (slot) moe_cache_release(slot, 1);
         }
     }
     free(gu_tmp); free(dn_tmp); free(sub_xq); free(sub_xs); free(sub_bs);
