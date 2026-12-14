@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--bench")));
     for (unsigned bits = 2; bits <= 8; bits = bits < 4 ? bits+1 : bits*2) {
         for (unsigned m = 1; m <= 18; m++) compare(bits,m,67,3,0);
-        if (bits <= 4 && argc == 2) {
+        if (argc == 2) {
             compare(bits,1,1024,32,21);
             compare(bits,16,1024,32,21);
         }

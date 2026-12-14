@@ -599,4 +599,28 @@ theorem sdot64_reduction (product : Nat → Int) :
   refine sumFin_congr _ _ (fun block => ?_)
   exact (sumFin_grid 4 4 (fun i => product (16 * block.val + i))).symm
 
+/-- Exchange off-diagonal bits of a packed eight-by-eight matrix. -/
+def transposeExchange (u mask : BitVec 64) (shift : Nat) : BitVec 64 :=
+  let t := (u ^^^ (u >>> shift)) &&& mask
+  u ^^^ (t ^^^ (t <<< shift))
+
+/-- The three exchanges send every individual bit of every plane to
+    the corresponding bit of its column byte. -/
+theorem hq8_transpose_basis : ∀ i : Fin 64,
+    let x := (1 : BitVec 64) <<< i.val
+    let a := transposeExchange x 0x00aa00aa00aa00aa 7
+    let b := transposeExchange a 0x0000cccc0000cccc 14
+    transposeExchange b 0x00000000f0f0f0f0 28 =
+      (1 : BitVec 64) <<< (8 * (i.val % 8) + i.val / 8) := by
+  decide +kernel
+
+/-- Decomposing an unsigned byte into two nonnegative signed operands
+    preserves the exact product with an arbitrary signed activation. -/
+theorem hq8_split_product (u : Fin 256) (x : Int) :
+    (↑(u.val % 128) : Int) * x + 2 * (↑(64 * (u.val / 128) : Nat) * x) =
+    (↑u.val : Int) * x := by
+  rw [← Int.mul_assoc, ← Int.add_mul]
+  congr 1
+  omega
+
 end LeanInfer.Proofs

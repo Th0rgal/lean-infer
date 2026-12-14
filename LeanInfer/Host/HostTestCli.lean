@@ -618,8 +618,13 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
     IO.FS.writeBinFile hqPagePath synthHqPageShard
     let rtPre ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false
     try
-      let (toksW1, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
-      let (toksW4, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
+      let (toksW1, statsW1) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+      let (toksW4, statsW4) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
+      results := results.push (← check "draft telemetry excludes anchors and counts rejected predictions" (
+        statsW1.mtpDrafted == 0 && statsW4.mtpDrafted >= 3 &&
+        statsW4.mtpAccepted <= statsW4.mtpDrafted && statsW4.mtpDrafted <= 3 * statsW4.mtpSteps &&
+        (completionTextWithStatsJson "ok" statsW4).contains
+          ("\"mtp_drafted\":" ++ toString statsW4.mtpDrafted ++ ",")))
       results := results.push (← check "blk.40 MTP width=4 matches width=1 greedy target exactly" (
         toksW1.length == 5 && toksW1 == toksW4))
       let (whole, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 5
@@ -755,7 +760,7 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let ppl ← rtPre.evalPerplexity #[1, 2, 3, 4, 5, 6, 7, 8] 4 8
       results := results.push (← check s!"evalPerplexity finite positive ({ppl})" (
         ppl > 1.0 && ppl < 10000.0))
-      let receipt := completionTextWithStatsJson "ok" ⟨512, 4, 1000, 800, 3, 0⟩
+      let receipt := completionTextWithStatsJson "ok" ⟨512, 4, 1000, 800, 3, 0, 0⟩
       results := results.push (← check "decode rate excludes prefill and preserves completion usage" (
         Qwen4Runtime.decodeRateTenths 0 20 == 0 &&
         Qwen4Runtime.decodeRateTenths 1 20 == 0 &&

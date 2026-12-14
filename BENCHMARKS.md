@@ -60,10 +60,14 @@ compatible `model_id` alias, the first GGUF as `artifacts.model` and every
 other shard and auxiliary file under distinct artifact keys. Tokenizer and
 Engram may be embedded. Pass the exact backend flags for the pinned revision
 in `args`, e.g. `["-ngl", "0"]` for a CPU build supporting that flag.
-Specify the appropriate draft options in a separate `mtp_args` array for
-llama.cpp widths greater than 1. Confirm the effective width from its logs.
-The two servers may define width differently. For Lean it includes the
-anchor. The driver sets the model path, loopback address, port and common
+For comparisons at width W greater than 1, use the [pinned llama.cpp](LLAMA_REFERENCE.md)
+options in this order, with the final argument equal to W − 1. Width 4 uses
+`"mtp_args":["--spec-type","draft-mtp","--spec-draft-n-max","3"]`.
+Lean width includes the anchor. Omit `mtp_args` at width 1. Keep the speculation
+type and maximum out of `args`. Synthetic acceptance flags are excluded from
+comparisons. Other fork conventions can still be recorded as raw runs.
+Confirm effective width and model placement from logs.
+The driver sets the model path, loopback address, port and common
 server-specific flags. Do not duplicate those options.
 
 ```sh
@@ -101,17 +105,29 @@ go to stderr. Keep them separately and inspect any fallback messages.
   reported cache hits and invalid phase durations. Use long-form prompts that
   satisfy the requested length. Keep early-stop failures in the experiment log.
 - Lean supplies `linfer_telemetry`. The client recomputes phase rates from
-  counts and milliseconds. It preserves MTP steps and extra accepted tokens.
+  counts and milliseconds. It preserves MTP steps, completed draft predictions
+  (`mtp_drafted`) and extra accepted tokens (`mtp_accepted`).
   In LeanInfer/Host/Runtime.lean the final verification sets
   `w := min effWidth (rem + 1)` and counts accepted drafts before the
   `emitted.size < maxNewTokens` guard. The surplus verification consumes
   time but delivers no token. Effective decode counts only tokens delivered
   after prefill. The response must still contain exactly tg + 1 tokens.
-  The server does not report draft attempts or rollback time here.
+  Cache warmup and the anchor do not count as drafts. Rollback time is included
+  in decode time and is unavailable separately.
 - The llama.cpp adapter expects `usage` and, for phase timing, `timings` with
-  `prompt_n`, `predicted_n`, `prompt_ms` and `predicted_ms`. Confirm that
-  predicted time on the pinned build excludes first-token computation.
+  `prompt_n`, `predicted_n`, `prompt_ms` and `predicted_ms`. Both source pins
+  count the first sample in `predicted_n` and start the generation interval
+  after that sample (`tools/server/server-common.h` and `server-context.cpp`).
+  Lean charges first-token argmax to decode after projecting the prompt logits.
   Missing phase timing leaves null fields and prevents comparison.
+- For widths above 1, every warmup and sample must show positive draft counts
+  for comparison. The pinned references emit `draft_n` and `draft_n_accepted`
+  in `timings` only when drafts were made. Lean can fall back to width 1 if
+  the model lacks MTP. Missing draft evidence or zero attempts still allow raw
+  diagnostics. Zero accepted drafts with positive attempts is a valid result.
+  Divide the sum of accepted counts by the sum of drafted counts within one
+  engine's measured samples for its acceptance fraction. This does not measure
+  delivered tokens or guarantee a speedup.
 - Request elapsed time includes client HTTP, generation and response parsing.
   Server timing boundaries can differ. The comparison uses the ratio of
   median whole-request times. Lean currently constructs the full SSE body
