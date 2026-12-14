@@ -1888,6 +1888,15 @@ static int moe_read_expert(const LinferBank *bank, uint64_t off, uint8_t *dst, s
     return odirect_read_span(bank->fd, pos, bank->file_size, dst, len);
 }
 
+/* Private activation storage for one Qwen4 decode hit. The completed
+   gate/up projection doubles as quantization work space after SwiGLU. */
+enum { MOE_LOCAL_EI = 512 };
+typedef struct {
+    float f[3 * MOE_LOCAL_EI + 2 * (MOE_LOCAL_EI / 64)];
+    int8_t q[MOE_LOCAL_EI];
+} MoeLocalScratch;
+_Static_assert(sizeof(MoeLocalScratch) <= 12 * 1024, "MoE worker stack budget");
+
 static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     MoeRoutedCtx *c = (MoeRoutedCtx *)vctx;
     uint32_t per = (c->num_active + nth - 1u) / nth;
@@ -1901,70 +1910,91 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     }
     if (max_hm == 0u) return;
     uint8_t *gu_tmp = NULL, *dn_tmp = NULL;
-    int8_t *sub_xq = (int8_t *)malloc((size_t)max_hm * ct_h * 64u);
-    float *sub_xs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
-    float *sub_bs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
-    float *gu_y = (float *)malloc((size_t)max_hm * gu_rows * sizeof(float));
-    float *mid_f = (float *)malloc((size_t)max_hm * c->ei * sizeof(float));
-    int8_t *mid_xq = (int8_t *)malloc((size_t)max_hm * ct_ei * 64u);
-    float *mid_xs = (float *)malloc((size_t)max_hm * ct_ei * sizeof(float));
-    float *mid_bs = (float *)malloc((size_t)max_hm * ct_ei * sizeof(float));
-    float *x_work = (float *)malloc((size_t)c->ei * sizeof(float));
-    if (!sub_xq || !sub_xs || !sub_bs ||
-        !gu_y || !mid_f || !mid_xq || !mid_xs || !mid_bs || !x_work) {
-        __atomic_store_n(&c->err_rc, ENOMEM, __ATOMIC_RELAXED);
-    } else {
-        for (uint32_t ai = a0; ai < a1; ai++) {
-            uint32_t eid = c->active_eids[ai], h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
-            uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
-            uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
-            int hit;
-            ExpertSlot *slot = moe_cache_claim(c, gu, dn, &hit);
-            uint8_t *gu_w, *dn_w;
-            if (slot) {
-                ExpertCache *a = c->b_gu->cache;
-                gu_w = (uint8_t *)a + a->payload + (size_t)(slot - a->slots) * a->stride;
-                dn_w = gu_w + a->dn_start;
-            } else {
-                if (c->b_gu->paged && !gu_tmp) gu_tmp = moe_weight_scratch((size_t)c->gu_one);
-                if (c->b_dn->paged && !dn_tmp) dn_tmp = moe_weight_scratch((size_t)c->dn_one);
-                gu_w = c->b_gu->paged ? gu_tmp : c->b_gu->ptr + gu;
-                dn_w = c->b_dn->paged ? dn_tmp : c->b_dn->ptr + dn;
-            }
-            int rc = gu_w && dn_w ? 0 : ENOMEM;
-            if (!rc && !hit && c->b_gu->paged) rc = moe_read_expert(c->b_gu, gu, gu_w, (size_t)c->gu_one);
-            if (!rc && !hit && c->b_dn->paged) rc = moe_read_expert(c->b_dn, dn, dn_w, (size_t)c->dn_one);
-            if (rc) {
-                if (slot) moe_cache_release(slot, 0);
-                __atomic_store_n(&c->err_rc, rc, __ATOMIC_RELAXED);
-                break;
-            }
+    MoeLocalScratch local;
+    float *gu_y = local.f;
+    int8_t *mid_xq = local.q;
+    void *heap = NULL;
+    size_t gather = max_hm > 1 ? max_hm : 0;
+    if (gather || c->ei > MOE_LOCAL_EI) {
+        /* FFI bounds both channel counts by 16384. Compute the combined
+           float and byte regions in uint64_t before narrowing any offsets. */
+        uint64_t nf = (uint64_t)max_hm * (3u * c->ei + 2u * ct_ei) + (uint64_t)gather * 2u * ct_h;
+        uint64_t nq = (uint64_t)max_hm * c->ei + (uint64_t)gather * c->h_dim;
+        if (nq > PTRDIFF_MAX || nf > (PTRDIFF_MAX - nq) / sizeof(float)) {
+            __atomic_store_n(&c->err_rc, EOVERFLOW, __ATOMIC_RELAXED);
+            return;
+        }
+        heap = malloc((size_t)(nf * sizeof(float) + nq));
+        if (!heap) {
+            __atomic_store_n(&c->err_rc, ENOMEM, __ATOMIC_RELAXED);
+            return;
+        }
+        gu_y = (float *)heap;
+        mid_xq = (int8_t *)(gu_y + nf);
+    }
+    float *mid_f = gu_y + (size_t)max_hm * gu_rows;
+    float *mid_xs = mid_f + (size_t)max_hm * c->ei;
+    float *mid_bs = mid_xs + (size_t)max_hm * ct_ei;
+    float *sub_xs = mid_bs + (size_t)max_hm * ct_ei;
+    float *sub_bs = sub_xs + gather * ct_h;
+    int8_t *sub_xq = mid_xq + (size_t)max_hm * c->ei;
+    for (uint32_t ai = a0; ai < a1; ai++) {
+        uint32_t eid = c->active_eids[ai], h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
+        uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
+        uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
+        int hit;
+        ExpertSlot *slot = moe_cache_claim(c, gu, dn, &hit);
+        uint8_t *gu_w, *dn_w;
+        if (slot) {
+            ExpertCache *a = c->b_gu->cache;
+            gu_w = (uint8_t *)a + a->payload + (size_t)(slot - a->slots) * a->stride;
+            dn_w = gu_w + a->dn_start;
+        } else {
+            if (c->b_gu->paged && !gu_tmp) gu_tmp = moe_weight_scratch((size_t)c->gu_one);
+            if (c->b_dn->paged && !dn_tmp) dn_tmp = moe_weight_scratch((size_t)c->dn_one);
+            gu_w = c->b_gu->paged ? gu_tmp : c->b_gu->ptr + gu;
+            dn_w = c->b_dn->paged ? dn_tmp : c->b_dn->ptr + dn;
+        }
+        int rc = gu_w && dn_w ? 0 : ENOMEM;
+        if (!rc && !hit && c->b_gu->paged) rc = moe_read_expert(c->b_gu, gu, gu_w, (size_t)c->gu_one);
+        if (!rc && !hit && c->b_dn->paged) rc = moe_read_expert(c->b_dn, dn, dn_w, (size_t)c->dn_one);
+        if (rc) {
+            if (slot) moe_cache_release(slot, 0);
+            __atomic_store_n(&c->err_rc, rc, __ATOMIC_RELAXED);
+            break;
+        }
 
+        HostGemmCtx g_gu = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, gu_rows, c->h_dim, ct_h,
+                             gu_w, NULL, sub_xs, sub_bs, sub_xq, gu_y };
+        if (hm == 1) {
+            /* The quantized input is immutable until all workers join. */
+            size_t tile = (size_t)c->hit_m[h0] * ct_h;
+            g_gu.xq_all = c->xq_in + tile * 64u;
+            g_gu.xs_all = c->xs_in + tile;
+            g_gu.bias_all = c->bias_in + tile;
+        } else {
             for (uint32_t k = 0; k < hm; k++) {
                 uint32_t m = c->hit_m[h0 + k];
-                memcpy(sub_xq + (size_t)k * ct_h * 64u, c->xq_in + (size_t)m * ct_h * 64u, (size_t)ct_h * 64u);
+                memcpy(sub_xq + (size_t)k * c->h_dim, c->xq_in + (size_t)m * c->h_dim, c->h_dim);
                 memcpy(sub_xs + (size_t)k * ct_h, c->xs_in + (size_t)m * ct_h, (size_t)ct_h * sizeof(float));
                 memcpy(sub_bs + (size_t)k * ct_h, c->bias_in + (size_t)m * ct_h, (size_t)ct_h * sizeof(float));
             }
-            HostGemmCtx g_gu = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, gu_rows, c->h_dim, ct_h,
-                                 gu_w, NULL, sub_xs, sub_bs, sub_xq, gu_y };
-            host_gemm_par(&g_gu, 0u, 1u);
-            for (uint32_t k = 0; k < hm; k++) {
-                const float *gy = gu_y + (size_t)k * gu_rows;
-                float *mf = mid_f + (size_t)k * c->ei;
-                for (uint32_t i = 0; i < c->ei; i++) {
-                    float g = gy[i]; mf[i] = (g / (1.f + expf(-g))) * gy[c->ei + i];
-                }
-            }
-            quant_act_tiles(mid_f, hm, c->ei, c->do_fwht, c->offset, mid_xq, mid_xs, mid_bs, x_work);
-            HostGemmCtx g_dn = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, c->h_dim, c->ei, ct_ei,
-                                 dn_w, NULL, mid_xs, mid_bs, mid_xq, c->hit_dn_out + (size_t)h0 * c->h_dim };
-            host_gemm_par(&g_dn, 0u, 1u);
-            if (slot) moe_cache_release(slot, 1);
         }
+        host_gemm_par(&g_gu, 0u, 1u);
+        for (uint32_t k = 0; k < hm; k++) {
+            const float *gy = gu_y + (size_t)k * gu_rows;
+            float *mf = mid_f + (size_t)k * c->ei;
+            for (uint32_t i = 0; i < c->ei; i++) {
+                float g = gy[i]; mf[i] = (g / (1.f + expf(-g))) * gy[c->ei + i];
+            }
+        }
+        quant_act_tiles(mid_f, hm, c->ei, c->do_fwht, c->offset, mid_xq, mid_xs, mid_bs, gu_y);
+        HostGemmCtx g_dn = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, c->h_dim, c->ei, ct_ei,
+                             dn_w, NULL, mid_xs, mid_bs, mid_xq, c->hit_dn_out + (size_t)h0 * c->h_dim };
+        host_gemm_par(&g_dn, 0u, 1u);
+        if (slot) moe_cache_release(slot, 1);
     }
-    free(gu_tmp); free(dn_tmp); free(sub_xq); free(sub_xs); free(sub_bs);
-    free(gu_y); free(mid_f); free(mid_xq); free(mid_xs); free(mid_bs); free(x_work);
+    free(gu_tmp); free(dn_tmp); free(heap);
 }
 
 LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj) {

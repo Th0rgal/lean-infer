@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2082 lines, fnv1a64=0x7f287547c264740e
+`c/linfer_host_shim.c`, 2112 lines, fnv1a64=0x070dee3ecfd70308
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -126,6 +126,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, argmax / double-precision
   log-sum-exp NLL, 4-stream Hyper-Connection RMSNorm/gate/inject, dilated causal depthwise Conv1d,
   and single-quantize parallel active-expert MoE routing/SwiGLU/combine across `par_run`.
+  `moe_routed_par` borrows the quantized token row on singleton hits and reuses
+  private activation storage within each worker. See the [MoE scratch card](SPEC_CARDS/MOE_SCRATCH.md)
+  for bounds, allocation and lifetime assumptions.
   `linfer_logits_eval` rejects a batch containing any nonfinite logit or
   out-of-vocabulary scoring target. Workers signal invalid rows with reserved
   values and the caller checks each one after the join. See the
@@ -179,6 +182,11 @@ resident output parity, forced contention, eviction, read failure and cleanup.
 
 `tests/cdsp_replay.sh` builds an isolated host fixture for the scalar CDSP skeleton.
 See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside the runtime.
+
+`tests/moe_scratch.c`, 134 lines, fnv1a64=0xb8d7f1f771c453ce
+
+`tests/moe_scratch.sh` checks worker allocations, input gathering and output
+parity in a standalone Linux executable.
 
 ## Axiom-audit modules
 
