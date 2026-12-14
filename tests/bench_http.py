@@ -1,0 +1,162 @@
+"""Small loopback HTTP fixtures. Run from repository root with python3 -B tests/bench_http.py."""
+import copy
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import bench
+
+
+def response(engine):
+    result = {"usage": {"prompt_tokens": 128, "completion_tokens": 129, "total_tokens": 257},
+              "choices": [{"message": {"content": "sentence"}, "finish_reason": "stop"}],
+              "model": "qwen4-35b-a3b-linfer"}
+    if engine == "linfer":
+        result["linfer_telemetry"] = dict(prefill_ms=80, decode_ms=256100, mtp_steps=128,
+                                           mtp_accepted=0, decode_tok_s=0.4)
+    else:
+        result["timings"] = dict(prompt_ms=80, predicted_ms=256100, prompt_n=128, predicted_n=129)
+    return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        assert self.path == "/health"
+        self.send(dict(status="ok", model_ready="loopback" not in sys.argv, tokenizer_ready=True,
+                       prefix_cache_entries=0, cdsp_ready=False))
+
+    def do_POST(self):
+        assert self.path == "/v1/chat/completions"
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert payload["max_tokens"] == 129 and not payload["stream"]
+        assert not payload["cache_prompt"] and payload["temperature"] == 0
+        assert payload["messages"][0]["content"] == "Test ā"
+        self.send(response("linfer" if "--mtp-width" in sys.argv else "llama.cpp"))
+
+
+def manifest(engine):
+    return dict(engine=engine, revision="a"*40, hardware="mock", quantization="test",
+                checkpoint_sha256="b"*64, tokenizer_sha256=bench.digest(__file__),
+                engram_source_sha256="c"*64,
+                artifacts=dict(model=__file__, tokenizer=__file__, engram=__file__),
+                binary=sys.executable, args=[], model_id="qwen4-35b-a3b-linfer",
+                prompt_ids_sha256="c"*64, build_flags="-O3", width=1, timeout_s=5,
+                cpus=[min(os.sched_getaffinity(0))], budget_mib=1024, residency="CPU",
+                track="synthetic", context=512, pp=128, tg=128, warmups=1, repetitions=3,
+                quality=dict(ppl=5.1, protocol_sha256="d"*64, receipt_sha256="e"*64))
+
+
+class Bench(unittest.TestCase):
+    def test_artifact_digest(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"x" * (4 << 20) + b"tail")
+            f.flush()
+            self.assertEqual(bench.artifact_digest(f.name), bench.digest(f.name))
+
+    def collect(self, engine, expected=0, **overrides):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            # Direct argv execution, as for the real server.
+            server = directory / "fixture"
+            server.write_text(f"#!/bin/sh\nexec '{sys.executable}' -B '{__file__}' --fixture \"$@\"\n")
+            server.chmod(0o700)
+            prompt = directory / "prompt"
+            prompt.write_text("Test ā")
+            cfg = manifest(engine)
+            cfg.update(prompt=str(prompt), binary=str(server), **overrides)
+            spec = directory / "config.json"
+            spec.write_text(json.dumps(cfg))
+            outfile = directory / "receipt.json"
+            result = subprocess.run([sys.executable, "-B", ROOT / "scripts/bench.py", "run",
+                                     spec, outfile], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return json.loads(outfile.read_text())
+
+    def test_servers(self):
+        a = self.collect("llama.cpp")
+        b = self.collect("linfer")
+        self.assertGreater(bench.compare(a, b)["median_request_speedup"], 0)
+        self.assertEqual(b["summary"]["decode_tok_s"]["median"], 128000/256100)
+        self.assertEqual(b["summary"]["prefill_tok_s"]["median"], 1600)
+        self.assertEqual(len(b["warmups"]), 1)
+        self.assertEqual(len(b["servers"]), 1)
+        self.assertEqual(len(b["samples"]), 3)
+        for key in ("width", "pp", "tg", "budget_mib", "track", "prompt_ids_sha256",
+                    "checkpoint_sha256", "tokenizer_sha256", "residency", "hardware"):
+            mutated = copy.deepcopy(b)
+            mutated["config"][key] = {"width": 2, "pp": 127, "tg": 127, "budget_mib": 512,
+                                      "track": "simulation", "hardware": "other",
+                                      "residency": "other"}.get(key, "f"*64)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench.compare(a, mutated)
+        for mutate in (lambda r: r.update(complete=False), lambda r: r["samples"].pop(),
+                       lambda r: r["samples"][0].update(output_sha256="f"*64),
+                       lambda r: r["config"].pop("quality"),
+                       lambda r: r["config"]["quality"].update(protocol_sha256="0"*64),
+                       lambda r: r["config"]["quality"].update(ppl=5.25),
+                       lambda r: r["config"]["quality"].update(ppl=5.2)):
+            mutated = copy.deepcopy(b)
+            mutate(mutated)
+            with self.assertRaises(ValueError):
+                bench.compare(a, mutated)
+
+    def test_restart(self):
+        r = self.collect("linfer", warmups=0, repetitions=2)
+        self.assertEqual(len(r["servers"]), 2)
+        self.assertEqual(len(r["warmups"]), 0)
+
+    def test_failures_preserved(self):
+        for overrides in (dict(args=["loopback"]), dict(tg=129), dict(pp=126), dict(width=0),
+                          dict(context=250), dict(args=["--host=127.0.0.1"])):
+            with self.subTest(overrides=overrides):
+                r = self.collect("linfer", expected=1, **overrides)
+                self.assertFalse(r["complete"])
+                self.assertIn("failure", r)
+
+    def test_explicit_mtp(self):
+        cfg = manifest("llama.cpp")
+        cfg["width"] = 4
+        with self.assertRaises(ValueError):
+            bench.validate(cfg)
+        cfg["mtp_args"] = ["--draft", "3"]
+        bench.validate(cfg)
+        self.assertEqual(bench.command(cfg, 8080)[-2:], cfg["mtp_args"])
+
+    def test_bad_timing(self):
+        cfg = manifest("llama.cpp")
+        result = response("llama.cpp")
+        del result["timings"]
+        self.assertIsNone(bench.parse(cfg, result)["decode_ms"])
+        for name, value in [("prompt_n", 1), ("predicted_n", 128), ("cache_n", 1),
+                            ("predicted_ms", 0), ("predicted_ms", float("inf"))]:
+            data = response("llama.cpp")
+            data["timings"][name] = value
+            with self.assertRaises(ValueError):
+                bench.parse(cfg, data)
+        cfg = manifest("linfer")
+        for name, value in [("mtp_accepted", 1), ("mtp_steps", 3), ("decode_ms", 0)]:
+            data = response("linfer")
+            data["linfer_telemetry"][name] = value
+            with self.assertRaises(ValueError):
+                bench.parse(cfg, data)
+
+
+if __name__ == "__main__":
+    if "--fixture" in sys.argv:
+        HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port")+1])), Handler).serve_forever()
+    else:
+        unittest.main()
