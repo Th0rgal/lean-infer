@@ -222,3 +222,14 @@ about the Float-free integer models in `LeanInfer/Pack/SwizzleMath.lean`. The fo
   parity gate (`cosine >= 0.9995`, verified on Qwen4 Layer 0) and host ASan+UBSan differential tests;
   the full-model WikiText-2 perplexity gate (`< 5.25`) and 40-layer Razr throughput gates remain
   tracked in `ROADMAP.md`.
+
+## Optional CUDA projection probe
+
+`cuda/projection.cu`, 81 lines, fnv1a64=0xdd753cc878fcee05
+`tests/cuda_projection.c`, 53 lines, fnv1a64=0x99fdb8182b2288d8
+
+The standalone probe trusts Clang NVPTX, the CUDA driver JIT, caller-provided
+buffer sizes and the launch geometry in [CUDA_PROJECTION](SPEC_CARDS/CUDA_PROJECTION.md).
+Its C fixture uses the host shim as the numerical oracle. The default engine
+does not load either file. Host differential tests cover lane arithmetic and
+addressing. PTX compilation alone leaves GPU execution and parity unverified.
