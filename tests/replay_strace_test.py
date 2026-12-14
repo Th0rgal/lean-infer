@@ -81,6 +81,25 @@ class TraceTest(unittest.TestCase):
         log.insert(0, log[0].replace(PATH, "/capture/engram"))
         self.assertEqual(self.extract(log), self.expected)
 
+    def test_unrelated_results(self):
+        for result in ['"", 4096, 0) = 0', '0x1234, 4096, 0) = -1 EIO (Input/output error)']:
+            extra = f'3 pread64(42</other>, {result}\n'
+            self.assertEqual(self.extract([extra] + lines()), self.expected)
+            with self.assertRaises(ValueError):
+                self.extract([extra.replace("/other", PATH)] + lines())
+        self.response["linfer_telemetry"]["mtp_accepted"] = False
+        with self.assertRaises(ValueError):
+            self.extract(lines())
+
+    def test_cli_rejects_nonproduction_shape(self):
+        run = subprocess.run([sys.executable, "-B", convert.__file__, self.model,
+                              "unused.log", "unused.json", "--mtp-width", "1"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("error:", run.stderr)
+        self.assertNotIn("unused.log", run.stderr.split("error:")[-1])
+        self.assertEqual(run.stdout, "")
+
     def test_invalid_sequences(self):
         log = lines()
         for bad in [log[:-1], log[:-2], log[1:], log[:1] + log, log + log,

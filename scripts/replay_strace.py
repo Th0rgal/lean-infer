@@ -94,12 +94,15 @@ def model_reads(lines, model_path):
                 pending[tid] = (num, call[:-len(" <unfinished ...>")])
                 continue
             index = num
+        descriptor = re.match(r'pread64\(\d+<([^>]+)>, ', call)
+        require(descriptor, f"line {num}: expected annotated fd with -yy")
+        if descriptor[1] != model_path:
+            continue
         fields = re.fullmatch(r'pread64\(\d+<([^>]+)>, ""\.\.\., (\d+), (\d+)\)\s+= (\d+)', call)
         require(fields, f"line {num}: expected complete pread64 with -s 0 -yy")
-        path, count, off, result = fields.groups()
-        if path == model_path:
-            require(int(count) > 0 and result == count, f"line {num}: short model read")
-            yield index, tid, int(off), int(count)
+        _, count, off, result = fields.groups()
+        require(int(count) > 0 and result == count, f"line {num}: short model read")
+        yield index, tid, int(off), int(count)
     require(not pending, "unfinished syscall at EOF")
 
 
@@ -143,7 +146,8 @@ def decode(groups, response, layers=40, experts=256, top_k=8):
     prompt, emitted = usage["prompt_tokens"], usage["completion_tokens"]
     steps = stats["mtp_steps"]
     require(all(type(x) is int and x > 0 for x in (prompt, emitted, steps)) and
-            steps in (emitted - 1, emitted) and stats["mtp_accepted"] == 0,
+            steps in (emitted - 1, emitted) and
+            type(stats["mtp_accepted"]) is int and stats["mtp_accepted"] == 0,
             "expected one nonempty width-one response")
     groups = iter(groups)
     routes = []

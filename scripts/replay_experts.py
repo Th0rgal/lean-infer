@@ -102,6 +102,8 @@ def offline_misses(future, capacity):
 class Cache:
     """LRU with an optional protected segment for reused expert pairs."""
     def __init__(self, capacity, protected=0):
+        if not (0 <= protected < capacity or capacity == protected == 0):
+            raise ValueError("nonempty cache needs at least one probationary slot")
         self.capacity = capacity
         self.protected = protected
         self.hot = OrderedDict()

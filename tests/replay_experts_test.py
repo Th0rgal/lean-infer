@@ -35,6 +35,11 @@ class ReplayTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.trace = Path(tmp.name) / "trace.csv"
 
+    def test_invalid_cache_segments(self):
+        for args in [(1, 1), (2, 3), (0, 1), (-1, 0), (1, -1)]:
+            with self.assertRaises(ValueError):
+                sim.Cache(*args)
+
     def test_exact_cold_floor(self):
         for stream in itertools.product(range(3), repeat=6):
             future = sim.future_uses(stream)
