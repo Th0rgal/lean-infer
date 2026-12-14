@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 1954 lines, fnv1a64=0xb053fa19465ad6f1
+`c/linfer_host_shim.c`, 1967 lines, fnv1a64=0x65ffe72527dc36ad
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -124,6 +124,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, argmax / double-precision
   log-sum-exp NLL, 4-stream Hyper-Connection RMSNorm/gate/inject, dilated causal depthwise Conv1d,
   and single-quantize parallel active-expert MoE routing/SwiGLU/combine across `par_run`.
+  `linfer_logits_eval` rejects a batch containing any nonfinite logit or
+  out-of-vocabulary scoring target. Workers signal invalid rows with reserved
+  values and the caller checks each one after the join. See the
+  [host scoring card](SPEC_CARDS/LOGITS_EVAL.md).
   `linfer_bank_cache_set` configures a paged gate/up bank's optional expert pair cache
   while idle. One anonymous mapping charges header, slots, alignment and OS page rounding
   to its byte budget. Existing worker scratch is separate. Both paged projections are
@@ -149,6 +153,11 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 - **Not tested:** Full 40-layer Qwen4 WikiText-2 PPL `< 5.25` and folded-Razr Wave 3–5 throughput gates.
 
 ## Standalone host test fixture
+
+`tests/logits_eval.c`, 43 lines, fnv1a64=0x2aff3783e51a9704
+
+`tests/logits_eval.sh` exercises the scoring worker on Linux with synthetic rows,
+including nonfinite inputs, extreme finite offsets and invalid targets.
 
 `tests/arm_dot.c`, 83 lines, fnv1a64=0x9ab7f71670e18550
 

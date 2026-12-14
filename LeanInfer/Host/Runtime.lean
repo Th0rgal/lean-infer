@@ -1249,6 +1249,12 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     mtpSteps      := steps
     mtpAccepted   := acceptedExtra })
 
+private def checkedPpl (nllSum : Float) (count : Nat) : IO Float := do
+  if count == 0 then throw (IO.userError "evalPerplexity scored no tokens")
+  let ppl := Float.exp (nllSum / Float.ofNat count)
+  if !ppl.isFinite || ppl < 1.0 then throw (IO.userError "evalPerplexity invalid perplexity")
+  return ppl
+
 /-- Exact teacher-forced cross-entropy perplexity `exp(-1/N ∑ log P(tok_{t+1} | tok_{≤t}))`.
     When `tokenIds.size >= win` and `win >= 64`, evaluates standard `llama-perplexity` non-overlapping
     `win`-token windows, prefilling the first `win / 2` context tokens without projecting logits and
@@ -1260,6 +1266,8 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
   if tokenIds.size < 2 then
     throw (IO.userError "evalPerplexity requires at least 2 tokens")
   let d := rt.dims
+  if tokenIds.any (· ≥ d.vocabSize) then
+    throw (IO.userError "evalPerplexity token outside vocabulary")
   let win := max contextWindow 2
   let step := max chunkSz 1
   if let some dir := traceDir then
@@ -1299,11 +1307,12 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
         scoredCount := scoredCount + chunk.size
         pos := stop
       if nChunks ≥ 2 then
-        let curPpl := Float.exp (nllSum / Float.ofNat (max scoredCount 1))
+        let curPpl ← checkedPpl nllSum scoredCount
         IO.eprintln s!"[evalPerplexity] [{ci + 1}/{nChunks}] scored={scoredCount} ppl={curPpl}"
+    let result ← checkedPpl nllSum scoredCount
     if let some dir := traceDir then
       appendTrace (dir / "complete") s!"{scoredCount}\n".toUTF8
-    return Float.exp (nllSum / Float.ofNat (max scoredCount 1))
+    return result
   else
     let totalPred := tokenIds.size - 1
     let mut nllSum : Float := 0.0
@@ -1326,7 +1335,7 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
           scoredCount := scoredCount + chunk.size
           pos := stop
       winStart := winStart + win - 1
-    return Float.exp (nllSum / Float.ofNat (max scoredCount 1))
+    checkedPpl nllSum scoredCount
 
 /-! ## Live 11-Run `receipts.json` Auto-Tuning Sweep (`TuneCampaign`) -/
 
