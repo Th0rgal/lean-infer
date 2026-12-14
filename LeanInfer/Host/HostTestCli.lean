@@ -465,6 +465,18 @@ private def synthHqPageShard : ByteArray := Id.run do
     plus `blk.40` `mtp.*`, Bank 0 `pinnedRpcmem` + Bank 1 `pagedOdirectRing`) and run end-to-end checks. -/
 def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
   let mut results : Array Bool := #[]
+  let targets := ByteArray.mk (Array.replicate 8 0)
+  let tied := floatsToByteArray #[1.0e30, 1.0e30, -1.0e30, -1.0e30]
+  let nll ← logitsEval 2 2 1 tied targets
+  let greedy ← logitsEval 2 2 0 tied ByteArray.empty
+  results := results.push (← check "equal logits retain log(2) loss under large shifts and select first ID" (
+    ((Float.ofBits (readU64LE nll 0)) - 2.0 * Float.log 2.0).abs < 1.0e-12 && greedy == targets))
+  let invalid := writeU32LE tied 12 0x7FC00000
+  let badScore ← fails (logitsEval 2 2 1 invalid targets)
+  let badGreedy ← fails (logitsEval 2 2 0 invalid ByteArray.empty)
+  let badTarget ← fails (logitsEval 2 2 1 tied (writeU32LE targets 4 2))
+  results := results.push (← check "logits FFI rejects nonfinite rows and invalid targets" (
+    badScore && badGreedy && badTarget))
   for n in [2048, 2049, 2051, 2052, 2053, 2055, 2056] do
     let scores := (Array.range (n / 4)).map Float.ofNat
     let selected := Qwen4Runtime.qsaSelectedGroups scores 512
@@ -638,6 +650,9 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let traceOk ← IO.FS.withTempDir fun tmp => do
         let out := tmp / "capture"
         let partialRejected ← fails (rtPre.evalPerplexity (ids.push 1) 8 64 (some out))
+        let badInput ← fails (rtPre.evalPerplexity (ids.set! 0 64) 8 64 (some out))
+        let badTargetId ← fails (rtPre.evalPerplexity (ids.set! 63 (2^32)) 8 64 (some out))
+        unless badInput && badTargetId do return false
         let traced ← rtPre.evalPerplexity ids 8 64 (some out)
         let duplicateRejected ← fails (rtPre.evalPerplexity ids 8 64 (some out))
         let positions ← IO.FS.readBinFile (out / "targets.u32")

@@ -1492,22 +1492,23 @@ static void logits_eval_par(const void *vctx, uint32_t tid, uint32_t nth) {
     uint32_t m0 = tid * per, m1 = (m0 + per < c->m_tok) ? (m0 + per) : c->m_tok;
     for (uint32_t m = m0; m < m1; m++) {
         const float *row = c->logits + (size_t)m * c->vocab;
+        /* Disjoint workers publish row-local failure sentinels. Neither is a
+           valid result and the caller checks every row before returning. */
+        uint32_t best = 0u;
+        float peak = row[0];
+        for (uint32_t v = 0u; v < c->vocab; v++) {
+            if (!isfinite(row[v])) { best = UINT32_MAX; break; }
+            if (row[v] > peak) { best = v; peak = row[v]; }
+        }
         if (c->mode == 0u) {
-            uint32_t best_i = 0u; float best_v = row[0];
-            for (uint32_t v = 1u; v < c->vocab; v++) {
-                float x = row[v];
-                if (x > best_v || (!(best_v == best_v) && (x == x))) { best_v = x; best_i = v; }
-            }
-            c->argmax_out[m] = best_i;
+            c->argmax_out[m] = best;
+        } else if (best == UINT32_MAX || c->targets[m] >= c->vocab) {
+            c->nll_out[m] = -1.0;
         } else {
-            double mx = -1.0e300;
-            for (uint32_t v = 0u; v < c->vocab; v++) if ((double)row[v] > mx) mx = (double)row[v];
+            double mx = (double)peak;
             double lse = 0.0;
             for (uint32_t v = 0u; v < c->vocab; v++) lse += exp((double)row[v] - mx);
-            if (!(lse > 0.0)) lse = 1.0e-300;
-            uint32_t tgt = c->targets[m];
-            double tl = (tgt < c->vocab) ? (double)row[tgt] : (mx - 50.0);
-            c->nll_out[m] = (mx + log(lse)) - tl;
+            c->nll_out[m] = (mx - (double)row[c->targets[m]]) + log(lse);
         }
     }
 }
@@ -1526,6 +1527,12 @@ LEAN_EXPORT lean_obj_res linfer_logits_eval(uint32_t m_tok, uint32_t vocab, uint
         LogitsEvalCtx ctx = { m_tok, vocab, 0u, (const float *)lean_sarray_cptr(logits_obj),
                               NULL, (uint32_t *)lean_sarray_cptr(ba), NULL };
         par_run(m_tok, logits_eval_par, &ctx);
+        for (uint32_t m = 0; m < m_tok; m++) {
+            if (ctx.argmax_out[m] >= vocab) {
+                lean_dec_ref(ba);
+                return linfer_err("logits_eval nonfinite logit", EDOM);
+            }
+        }
         return lean_io_result_mk_ok(ba);
     } else {
         double *nlls = (double *)calloc(m_tok, sizeof(double));
@@ -1534,7 +1541,13 @@ LEAN_EXPORT lean_obj_res linfer_logits_eval(uint32_t m_tok, uint32_t vocab, uint
                               (const uint32_t *)lean_sarray_cptr(tgt_obj), NULL, nlls };
         par_run(m_tok, logits_eval_par, &ctx);
         double total = 0.0;
-        for (uint32_t m = 0; m < m_tok; m++) total += nlls[m];
+        for (uint32_t m = 0; m < m_tok; m++) {
+            if (!isfinite(nlls[m]) || nlls[m] < 0.0) {
+                free(nlls);
+                return linfer_err("logits_eval invalid target or nonfinite score", EDOM);
+            }
+            total += nlls[m];
+        }
         free(nlls);
         lean_object *ba = lean_alloc_sarray(1, 8u, 8u);
         memcpy(lean_sarray_cptr(ba), &total, 8u);
