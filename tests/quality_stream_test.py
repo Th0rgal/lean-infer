@@ -1,4 +1,5 @@
 """Optional parity tests for the pinned PyTorch/Transformers reference stack."""
+import csv
 import json
 import struct
 import sys
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
 from safetensors.torch import load_file, save_file
 import quality_stream as qs
+from replay_experts import load_routes
 
 
 def tiny_config():
@@ -90,9 +92,11 @@ class StreamTest(unittest.TestCase):
     def test_independent_windows_match_official_forward(self):
         tokens = torch.randint(0, 64, (1024,)).tolist()
         plan = list(qs.windows(1024, 512))
-        qs.stream(self.model.config, self.weights, "cpu", tokens, plan, self.root)
+        qs.stream(self.model.config, self.weights, "cpu", tokens, plan, self.root, routes=True)
         recorded = [[], []]
+        routes = [[], []]
         for i, layer in enumerate(self.model.model.layers):
+            layer.mlp.gate.register_forward_hook(lambda m, x, y, i=i: routes[i].append(y[2]))
             layer.register_forward_hook(lambda m, x, y, i=i: recorded[i].append(y))
         logits = []
         for start in [0, 512]:
@@ -101,8 +105,24 @@ class StreamTest(unittest.TestCase):
         for name, tensors in [("layer-000", recorded[0]), ("layer-001", recorded[1]), ("logits", logits)]:
             expected = torch.cat(tensors, dim=1).float().cpu().contiguous().numpy().astype("<f4")
             self.assertTrue((self.root / (name + ".f32")).read_bytes() == expected.tobytes(), name)
+        with (self.root / "routes.csv").open() as f:
+            observed = [tuple(map(int, row.values())) for row in csv.DictReader(f)]
+        self.assertEqual(observed, [(window * 511 + pos, layer, int(routes[layer][window][pos, rank]),
+                                     window, pos, rank)
+                                    for window in range(2) for pos in range(511)
+                                    for layer in range(2) for rank in range(2)])
+        requests = load_routes(self.root / "routes.csv", 2, 4, 2)
+        self.assertEqual(list(requests), [4 * r[1] + r[2] for r in observed])
         targets = struct.unpack("<510I", (self.root / "targets.u32").read_bytes())
         self.assertEqual(targets, tuple(range(257, 512)) + tuple(range(769, 1024)))
+
+    def test_invalid_routes(self):
+        plan = [(0, 0, 1)]
+        cfg = SimpleNamespace(num_hidden_layers=1, num_experts=4, num_experts_per_tok=2)
+        for data in ([], [torch.tensor([[0]])], [torch.tensor([[1, 1]])],
+                     [torch.tensor([[2, 4]])], [torch.tensor([[1., 2.]])]):
+            with tempfile.TemporaryDirectory() as out, self.assertRaises(ValueError):
+                qs.write_routes(Path(out), data, cfg, plan)
 
     def test_sparse_embedding(self):
         prefix = qs.PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
