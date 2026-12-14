@@ -7,6 +7,7 @@
 #error Assertions required
 #endif
 #if defined(LINFER_ARM_DOT)
+static int i8mm;
 static uint32_t seed = 42;
 static uint8_t sample_byte(void) {
     seed = seed * 1664525u + 1013904223u;
@@ -48,7 +49,10 @@ static void compare(uint32_t bits, uint32_t m, uint32_t rows, uint32_t ct, int r
         uint64_t times[2];
         for (int trial = 0; trial < 2; ++trial) {
             int fast = trial ^ (r & 1);
-            g_use_dot = fast;
+            g_use_dot = i8mm || fast;
+#ifdef LINFER_ARM_I8MM
+            g_use_i8mm = i8mm && fast;
+#endif
             c.y_out = y[fast];
             memset(c.y_out, fast ? 0x5a : 0xa5, out);
             uint64_t start = nanos();
@@ -57,8 +61,9 @@ static void compare(uint32_t bits, uint32_t m, uint32_t rows, uint32_t ct, int r
         }
         assert(!memcmp(y[0], y[1], out));
         if (r) printf("{\"bits\":%u,\"tokens\":%u,\"rows\":%u,\"cols\":%u,"
-                     "\"round\":%d,\"neon_ns\":%llu,\"sdot_ns\":%llu}\n",
-                     bits,m,rows,ct*64,r,(unsigned long long)times[0],(unsigned long long)times[1]);
+                     "\"round\":%d,\"%s_ns\":%llu,\"%s_ns\":%llu}\n",
+                     bits,m,rows,ct*64,r,i8mm ? "sdot" : "neon",(unsigned long long)times[0],
+                     i8mm ? "usdot" : "sdot",(unsigned long long)times[1]);
     }
     free(w); free(x); free(sc); free(b); free(y[0]); free(y[1]);
 }
@@ -68,6 +73,9 @@ int main(int argc, char **argv) {
     pthread_once(&g_gemm_once, gemm_init_once);
     if (!g_use_dot) return 77;
     assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--bench")));
+#ifdef LINFER_ARM_I8MM
+    int available = g_use_i8mm;
+#endif
     for (unsigned bits = 2; bits <= 8; bits = bits < 4 ? bits+1 : bits*2) {
         for (unsigned m = 1; m <= 18; m++) compare(bits,m,67,3,0);
         if (argc == 2) {
@@ -75,6 +83,17 @@ int main(int argc, char **argv) {
             compare(bits,16,1024,32,21);
         }
     }
+#ifdef LINFER_ARM_I8MM
+    if (available) {
+        i8mm = 1;
+        for (unsigned m = 1; m <= 18; m++) compare(8,m,67,3,0);
+        if (argc == 2) {
+            compare(8,1,1024,32,21);
+            compare(8,16,1024,32,21);
+        }
+        fprintf(stderr,"ARM I8MM parity PASS\n");
+    }
+#endif
     fprintf(stderr,"ARM dot parity PASS\n");
     return 0;
 #else

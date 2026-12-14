@@ -1,6 +1,6 @@
 # ARM64 dot products for packed projections
 
-Base `23b210e05613d73cf98395aa7306755f67516fd0`. Applies to the GEMM dispatcher in
+Base `07351a1e3a09257399b56a36ce930edcafd32949`. Applies to the GEMM dispatcher in
 `c/linfer_host_shim.c`, the reduction proof in `LeanInfer/Proofs/SwizzleProofs.lean`,
 the audit in `LeanInfer/Proofs/AxiomAudit.lean` and the native test in `tests/arm_dot.c`.
 
@@ -52,3 +52,23 @@ warmup pair. The two paths alternate order. Use the same CPU affinity
 and record host identity, compiler flags and competing load with the data.
 These single-thread timings cover a resident 1024 × 2048 projection.
 They exclude routed expert reads, activation preparation and full inference.
+
+## I8MM unsigned-by-signed dot product
+
+Linux and Android builds with HWCAP2_I8MM headers and a supported compiler
+check AT_HWCAP2 before selecting USDOT for HQ8. Other builds keep the
+SDOT or NEON paths. The I8MM extension supplies the mixed-sign instruction.
+This kernel uses four sixteen-byte USDOT operations per group and does
+not perform an eight-by-eight matrix multiply.
+
+The same unpacked unsigned levels feed both paths. USDOT directly computes
+the byte times signed activation products in `hq8_split_product`. Each
+32-bit lane has magnitude at most 16 × 255 × 128 = 522,240. The same
+`sdot64_reduction` theorem and horizontal sum bound apply. The actual
+instruction and feature selection remain part of the trusted native code.
+
+The native harness first forces the NEON and SDOT paths. When both features
+are detected it runs additional SDOT versus USDOT checks on identical inputs,
+including all token counts from 1 to 18. Paired benchmark records with
+`usdot_ns` compare against `sdot_ns` within those records. Compare pairs
+from the same process, since CPU frequency and load may vary.

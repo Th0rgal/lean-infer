@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2112 lines, fnv1a64=0x070dee3ecfd70308
+`c/linfer_host_shim.c`, 2165 lines, fnv1a64=0x90025b69bc6baf06
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -120,6 +120,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   On ARM64 Linux and Android the hardware capability bit ASIMDDP enables a separate SDOT
   path for HQ2, HQ3, HQ4 and HQ8. Other ARM64 platforms require compile-time dot-product support.
   This path expands bit planes or nibbles in registers and accumulates signed 32-bit lanes.
+  Where Linux reports I8MM the HQ8 specialization can multiply unsigned levels directly with USDOT.
   `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
   `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
   never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
@@ -164,7 +165,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `tests/logits_eval.sh` exercises the scoring worker on Linux with synthetic rows,
 including nonfinite inputs, extreme finite offsets and invalid targets.
 
-`tests/arm_dot.c`, 83 lines, fnv1a64=0x9ae49ed5ea82770f
+`tests/arm_dot.c`, 102 lines, fnv1a64=0x5128569cf3d1e6c6
 
 `tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The test binary never links into the runtime.
 
