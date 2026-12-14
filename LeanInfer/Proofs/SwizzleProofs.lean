@@ -581,4 +581,22 @@ theorem fwhtInnerProductInvariant_holds (k : Nat) (w x : HVec k) :
     LeanInfer.Spec.FwhtInnerProductInvariant k w x :=
   fwht_dot w x
 
+/-- Four SDOT instructions accumulate four groups per lane. Reducing the
+    four lane totals counts each of the 64 integer products exactly once. -/
+theorem sdot64_reduction (product : Nat → Int) :
+    sumFin 4 (fun lane => sumFin 4 (fun block => sumFin 4 (fun k =>
+      product (16 * block.val + (4 * lane.val + k.val))))) =
+    sumFin 64 (fun k => product k.val) := by
+  let group := fun (block lane : Fin 4) =>
+    sumFin 4 (fun k => product (16 * block.val + (4 * lane.val + k.val)))
+  have transpose (f : Fin 4 → Fin 4 → Int) :
+      sumFin 4 (fun j => sumFin 4 (fun i => f i j)) =
+      sumFin 4 (fun i => sumFin 4 (fun j => f i j)) := by
+    simp only [sumFin, Int.zero_add]
+    ac_rfl
+  refine (transpose group).trans ?_
+  refine Eq.trans ?_ (sumFin_grid 4 16 product).symm
+  refine sumFin_congr _ _ (fun block => ?_)
+  exact (sumFin_grid 4 4 (fun i => product (16 * block.val + i))).symm
+
 end LeanInfer.Proofs

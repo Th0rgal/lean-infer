@@ -1,0 +1,41 @@
+# ARM64 dot products for packed projections
+
+Base `ca20c89d743f9b5c0262dbdf4885dbab535344e0`. Applies to the GEMM dispatcher in
+`c/linfer_host_shim.c`, the reduction proof in `LeanInfer/Proofs/SwizzleProofs.lean`,
+the audit in `LeanInfer/Proofs/AxiomAudit.lean` and the native test in `tests/arm_dot.c`.
+
+## Contract
+
+Linux and Android AArch64 builds with supported compilers select SDOT only
+when ASIMDDP is present at run time. Other AArch64 systems use SDOT only
+when the compiler target requires it. Dispatch is initialized once, before
+the pool uses the kernel. The baseline NEON path remains available.
+HQ8 retains the existing split representation. Floating-point tensors
+and accelerator calls do not use this specialization.
+
+An HQ2 or HQ3 group stores eight bytes per plane. A pair of plane bytes
+gives sixteen weights in increasing column order. Each bit contributes its
+unsigned power of two. HQ4 pairs use low nibble first. In all three cases
+the resulting unsigned level is in [0,15] and has identical signed int8
+value. SDOT multiplies these levels by signed int8 activations. Each lane
+sums 16 products, bounded in absolute value by 30,720. The horizontal sum
+is bounded by 122,880 and fits signed int32. Scaling, bias, order of
+accumulation over groups, Hadamard handling and the public ABI stay unchanged.
+
+## Evidence and limits
+
+`sdot64_reduction` proves that the four-lane sum of four blocks of four
+integer products per lane equals the sequential sum of all 64 products.
+The C unpacking, ISA selection, compiled instructions and floating-point
+behavior remain trusted and covered by tests. See [TRUSTED.md](../TRUSTED.md).
+
+Run `bash tests/arm_dot.sh` on a Linux ARM64 host with dot-product support
+and Lean headers. An unsupported machine exits 77. The fixture compares
+every output byte against the existing dispatcher with SDOT disabled,
+including 1–18 tokens, 67 rows across three shards, high and low levels,
+activation extrema and the HQ8 fallback. It also checks the timed cases.
+Use `bash tests/arm_dot.sh --bench` to print paired JSON lines after one
+warmup pair. The two paths alternate order. Use the same CPU affinity
+and record host identity, compiler flags and competing load with the data.
+These single-thread timings cover a resident 1024 × 2048 projection.
+They exclude routed expert reads, activation preparation and full inference.
