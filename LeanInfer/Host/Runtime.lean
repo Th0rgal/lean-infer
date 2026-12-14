@@ -830,6 +830,36 @@ private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let outBa ← runGemmBa rt s!"{pfx}.out" mTokens coreBa
   return (outBa, { convHist := newHist, recState := nextRecBa })
 
+/-- Rank complete compression groups. The partial tail has a separate
+    allowance and never consumes a ranked group. Prefer earlier groups on ties. -/
+def qsaSelectedGroups (scores : Array Float) (maxBlocks : Nat) : Array Bool := Id.run do
+  let ranked := (Array.range scores.size).qsort fun i j =>
+    scores[i]! > scores[j]! || (scores[i]! == scores[j]! && i < j)
+  let mut chosen := Array.replicate scores.size false
+  for i in [:min maxBlocks scores.size] do
+    chosen := chosen.set! ranked[i]! true
+  return chosen
+
+/-- A causal row includes all visible positions after the last complete group. -/
+def qsaVisible (chosen : Array Bool) (groupSize curLen p : Nat) : Bool :=
+  if p >= curLen then false
+  else if p >= chosen.size * groupSize then true
+  else chosen[p / groupSize]!
+
+theorem qsaFutureHidden (chosen : Array Bool) (groupSize curLen p : Nat)
+    (future : curLen ≤ p) : qsaVisible chosen groupSize curLen p = false := by
+  simp [qsaVisible, future]
+
+theorem qsaTailVisible (chosen : Array Bool) (groupSize curLen p : Nat)
+    (tail : chosen.size * groupSize ≤ p) (past : p < curLen) :
+    qsaVisible chosen groupSize curLen p = true := by
+  simp [qsaVisible, tail, Nat.not_le.mpr past]
+
+theorem qsaCompleteGroup (chosen : Array Bool) (groupSize curLen p : Nat)
+    (complete : p < chosen.size * groupSize) (past : p < curLen) :
+    qsaVisible chosen groupSize curLen p = chosen[p / groupSize]! := by
+  simp [qsaVisible, Nat.not_le.mpr complete, Nat.not_le.mpr past]
+
 /-- Qwen Sparse Attention + MQA Block-4 Indexer (`modeling_qwen4_moe.py:1291-1488`). -/
 private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Nat)
     (xBa : ByteArray) (st : QsaLayerState) : IO (ByteArray × QsaLayerState) := do
@@ -909,20 +939,9 @@ private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Na
           for i in [:d.idxHeadDim] do dot := dot + qh[i]! * kc[i]!
           if dot > 0.0 then ssum := ssum + dot
         scWork := scWork.push ssum
-      let keepB := if maxBlocks > 1 then maxBlocks - 1 else 1
-      let mut chosen : Array Bool := Array.replicate fullBlocks false
-      for _ in [:min keepB fullBlocks] do
-        let mut bestI := 0
-        let mut bestV := -1.0e30
-        for bi in [:fullBlocks] do
-          if scWork[bi]! > bestV then bestV := scWork[bi]!; bestI := bi
-        chosen := chosen.set! bestI true
-        scWork := scWork.set! bestI (-2.0e30)
+      let chosen := qsaSelectedGroups scWork maxBlocks
       for p in [:totKv] do
-        let vis :=
-          if p >= curLen then false
-          else if p >= fullBlocks * d.idxCompress then true
-          else chosen[p / d.idxCompress]!
+        let vis := qsaVisible chosen d.idxCompress curLen p
         maskBytes := maskBytes.push (if vis then 1 else 0)
 
   let attnBa ← qsaAttend mTokens.toUInt32 d.numQHeads.toUInt32 d.numKvHeads.toUInt32

@@ -465,6 +465,15 @@ private def synthHqPageShard : ByteArray := Id.run do
     plus `blk.40` `mtp.*`, Bank 0 `pinnedRpcmem` + Bank 1 `pagedOdirectRing`) and run end-to-end checks. -/
 def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
   let mut results : Array Bool := #[]
+  for n in [2048, 2049, 2051, 2052, 2053, 2055, 2056] do
+    let scores := (Array.range (n / 4)).map Float.ofNat
+    let selected := Qwen4Runtime.qsaSelectedGroups scores 512
+    let first := (n / 4 - 512) * 4
+    let visible := (Array.range (n + 4)).filter (Qwen4Runtime.qsaVisible selected 4 n)
+    results := results.push (← check s!"QSA complete groups plus causal tail at {n}" (
+      visible == (Array.range n).extract first n))
+  results := results.push (← check "QSA ties prefer lower IDs" (
+    Qwen4Runtime.qsaSelectedGroups #[1, 0, 3, 1] 2 == #[true, false, true, false]))
   -- Geometry: V=64, H=64, hc=2 (hcW=128), hcLow=64, exp=2 (topK=2, ei=64), sh=64
   -- Layer 0 DeltaNet: nk=1, nv=2, hd=64 (qkv=256, z=128, a=2, b=2, conv=[256,4], out=[64,128])
   -- Layer 1 QSA+PLE: nq=2, nkv=1, ahd=64 (q=256, k=64, v=64, o=[64,128], iqk=[128,64])
