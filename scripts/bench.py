@@ -2,8 +2,9 @@
 """Measure a dedicated local chat server. See BENCHMARKS.md for the protocol."""
 import argparse
 from datetime import datetime, timezone
+import errno
 import hashlib
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import json
 import math
 import mmap
@@ -42,7 +43,12 @@ def digest(path):
 def artifact_digest(path):
     """Avoid filling the page cache with weights before a memory-constrained run."""
     h = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP):
+            raise OSError(exc.errno, "artifact filesystem requires O_DIRECT support", path) from exc
+        raise
     try:
         size = os.fstat(fd).st_size
         require(size > 0, "empty artifact")
@@ -82,6 +88,12 @@ def validate(cfg):
             and cpus == sorted(set(cpus)), "need sorted, unique CPU IDs")
     for args in (cfg["args"], cfg.get("mtp_args", [])):
         require(isinstance(args, list) and all(isinstance(a, str) and a for a in args), "args")
+    for field in ("binary", "prompt"):
+        require(isinstance(cfg[field], str) and cfg[field].strip(), field)
+    if "prompt_ids_sha256" in cfg:
+        require(re.fullmatch("[0-9a-f]{64}", cfg["prompt_ids_sha256"]), "invalid prompt digest")
+    require(isinstance(cfg["artifacts"], dict) and
+            all(isinstance(v, str) and v.strip() for v in cfg["artifacts"].values()), "invalid artifacts")
     require(cfg["artifacts"].get("model"), "missing model")
     require(bool(cfg.get("mtp_args")) == (cfg["engine"] == "llama.cpp" and cfg["width"] > 1),
             "only llama.cpp at width > 1 requires mtp_args")
@@ -90,6 +102,7 @@ def validate(cfg):
                 "linfer requires tokenizer and Engram")
     if cfg.get("quality") is not None:
         q = cfg["quality"]
+        require(q["ppl_ceiling_exclusive"] == 5.25, "Qwen4 release protocol requires PPL < 5.25")
         require(positive(q["ppl"]) and q["ppl"] >= 1, "invalid PPL")
         for field in ("protocol_sha256", "receipt_sha256"):
             require(re.fullmatch("[0-9a-f]{64}", q[field]), field)
@@ -131,21 +144,26 @@ def request(port, path, timeout, body=None):
         connection.close()
 
 
+def validate_health(cfg, health):
+    require(isinstance(health, dict), "invalid health")
+    require(health.get("status") == "ok", "server not ready")
+    if cfg["engine"] == "linfer":
+        require(health["model_ready"] is True and health["tokenizer_ready"] is True,
+                "loopback or missing tokenizer")
+        require(natural(health["prefix_cache_entries"]) and health["prefix_cache_entries"] == 0, "prefix cache enabled")
+        require(health["cdsp_ready"] is False, "unexpected CDSP path")
+
+
 def ready(server, cfg, port):
     deadline = time.monotonic() + cfg["timeout_s"]
     while time.monotonic() < deadline:
         require(server.poll() is None, "server exited during startup")
         try:
             health = request(port, "/health", min(5, cfg["timeout_s"]))
-        except (ConnectionRefusedError, TimeoutError):
+        except (ConnectionError, TimeoutError, HTTPException):
             health = None
         if health is not None:
-            require(health.get("status") == "ok", "server not ready")
-            if cfg["engine"] == "linfer":
-                require(health["model_ready"] is True and health["tokenizer_ready"] is True,
-                        "loopback or missing tokenizer")
-                require(health["prefix_cache_entries"] == 0, "prefix cache enabled")
-                require(health["cdsp_ready"] is False, "unexpected CDSP path")
+            validate_health(cfg, health)
             return health
         time.sleep(0.25)
     raise TimeoutError("server startup timed out")
@@ -171,24 +189,31 @@ def parse(cfg, data):
     pp, count = usage["prompt_tokens"], usage["completion_tokens"]
     require(natural(pp) and pp == cfg["pp"], f"expected pp{cfg['pp']}, observed {pp}")
     require(natural(count) and count == cfg["tg"] + 1, f"early stop or truncated output ({count})")
-    require(usage["total_tokens"] == pp + count, "inconsistent token totals")
-    cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    require(natural(usage["total_tokens"]) and usage["total_tokens"] == pp + count, "inconsistent token totals")
+    details = usage.get("prompt_tokens_details")
+    require(details is None or isinstance(details, dict), "invalid prompt details")
+    cached = (details or {}).get("cached_tokens", 0)
     require(natural(cached) and cached == 0, "prompt cache hit")
     require(len(data["choices"]) == 1, "expected one completion")
     choice = data["choices"][0]
     require(choice["finish_reason"] in ("stop", "length"), "failed completion")
+    require(isinstance(choice["message"], dict) and
+            all(choice["message"].get(k) in (None, "") for k in ("reasoning_content", "reasoning")),
+            "unexpected reasoning tokens")
     content = choice["message"]["content"]
     require(isinstance(content, str) and content, "empty completion")
     timing = {"prefill_ms": None, "decode_ms": None, "mtp_steps": None, "mtp_accepted": None}
     if cfg["engine"] == "linfer":
         timing = {k: data["linfer_telemetry"][k] for k in timing}
         steps, accepted = timing["mtp_steps"], timing["mtp_accepted"]
-        # The last MTP step may have verified one more token than requested.
+        # Runtime.lean clamps w to min(effWidth, rem + 1), including the final step.
         require(natural(steps) and 1 <= steps <= cfg["tg"] and natural(accepted)
                 and accepted <= steps * (cfg["width"] - 1)
                 and cfg["tg"] <= steps + accepted <= cfg["tg"] + 1, "invalid MTP counters")
     elif data.get("timings") is not None:
         t = data["timings"]
+        require(isinstance(t, dict) and all(natural(x) for x in
+                (t["prompt_n"], t["predicted_n"], t.get("cache_n", 0))), "invalid timing counts")
         require(t["prompt_n"] == pp and t.get("cache_n", 0) == 0, "prompt reuse or timing mismatch")
         require(t["predicted_n"] == count, "llama.cpp prediction count mismatch")
         timing.update(prefill_ms=t["prompt_ms"], decode_ms=t["predicted_ms"])
@@ -220,7 +245,9 @@ def run(cfg, receipt, save):
     command(cfg, 0)  # Reject reserved flags before copying argv into the receipt.
     require(hasattr(os, "sched_getaffinity") and hasattr(os, "O_DIRECT")
             and set(cfg["cpus"]) <= os.sched_getaffinity(0), "need Linux and available CPUs")
-    prompt = Path(cfg["prompt"]).read_text(encoding="utf-8")
+    prompt = Path(cfg["prompt"]).read_bytes().decode("utf-8")
+    require(not any(k.startswith(("LLAMA_ARG_", "GGML_")) for k in os.environ),
+            "unset LLAMA_ARG_* and GGML_* overrides")
     require(prompt.strip(), "empty prompt")
     payload = dict(model=cfg["model_id"], max_tokens=cfg["tg"] + 1, stream=False,
                    temperature=0, cache_prompt=False, enable_thinking=False,
@@ -294,13 +321,27 @@ def compare(base, candidate):
     for r in (base, candidate):
         cfg = r["config"]
         validate(cfg)
-        require(r["complete"] is True and r["schema"] == 1, "incomplete or incompatible receipt")
+        require(r["complete"] is True and natural(r["schema"]) and r["schema"] == 1, "incomplete or incompatible receipt")
         require(cfg["repetitions"] >= 3, "at least three samples required")
         require(cfg.get("quality") and cfg.get("prompt_ids_sha256"), "missing quality or token evidence")
         require(re.fullmatch("[0-9a-f]{64}", cfg["prompt_ids_sha256"]), "invalid token digest")
+        require(set(r["artifacts"]) == set(cfg["artifacts"]), "artifact list changed")
+        for value in [r["binary_sha256"], r["harness_sha256"], r["prompt_sha256"],
+                      r["request_sha256"], *r["artifacts"].values()]:
+            require(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), "invalid digest")
+        if "tokenizer" in r["artifacts"] or cfg["engine"] == "linfer":
+            require(r["artifacts"]["tokenizer"] == cfg["tokenizer_sha256"], "tokenizer mismatch")
+        require(len(r["servers"]) == (1 if cfg["warmups"] else cfg["repetitions"]), "server count")
+        for server in r["servers"]:
+            validate_health(cfg, server["health"])
+            require(server["affinity"] == cfg["cpus"] and all(map(natural, server["affinity"])),
+                    "affinity mismatch")
         require(len(r["warmups"]) == cfg["warmups"], "incomplete warmups")
         for sample in r["warmups"] + r["samples"]:
-            require(sample["prompt_tokens"] == cfg["pp"] and sample["completion_tokens"] == cfg["tg"] + 1,
+            require(isinstance(sample["output_sha256"], str) and
+                    re.fullmatch("[0-9a-f]{64}", sample["output_sha256"]), "invalid output digest")
+            require(natural(sample["prompt_tokens"]) and natural(sample["completion_tokens"])
+                    and sample["prompt_tokens"] == cfg["pp"] and sample["completion_tokens"] == cfg["tg"] + 1,
                     "inconsistent token counts")
             require(positive(sample["prefill_ms"]) and positive(sample["decode_ms"]),
                     "server timing evidence required")
@@ -312,7 +353,7 @@ def compare(base, candidate):
         require(a[key] == b[key], f"mismatched {key}")
     require(a["quality"]["protocol_sha256"] == b["quality"]["protocol_sha256"],
             "mismatched quality protocol")
-    require(b["quality"]["ppl"] < 5.25 and b["quality"]["ppl"] <= a["quality"]["ppl"],
+    require(b["quality"]["ppl"] < b["quality"]["ppl_ceiling_exclusive"] and b["quality"]["ppl"] <= a["quality"]["ppl"],
             "quality target or baseline missed")
     outputs = {x["output_sha256"] for r in (base, candidate) for x in r["samples"]}
     require(len(outputs) == 1, "different generated text, review raw runs separately")

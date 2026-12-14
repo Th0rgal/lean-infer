@@ -90,6 +90,9 @@ go to stderr. Keep them separately and inspect any fallback messages.
   to at least 20 for meaningful latency tails.
 - Use zero warmups for a new process per sample. This measures the first
   inference after server startup. OS and drive caches can survive restarts.
+  Treat these as process restarts only. Report cold storage separately with
+  independently verified cache state for each sample. Unset all GGML_* and
+  LLAMA_ARG_* overrides. Nonempty reasoning fields invalidate a sample.
   Positive warmups run in the same process as the timed repetitions.
   Prefix caching is disabled in Lean and the request sets `cache_prompt=false`.
   Check the effective server policy separately.
@@ -118,7 +121,7 @@ go to stderr. Keep them separately and inspect any fallback messages.
 
 For each manifest add `prompt_ids_sha256` computed **independently for each
 engine** from the rendered input IDs (little-endian uint32) and a `quality`
-object with numeric `ppl`, `protocol_sha256` and `receipt_sha256`. Use the
+object with `ppl_ceiling_exclusive` set to 5.25 for this Qwen4 release, numeric `ppl`, `protocol_sha256` and `receipt_sha256`. Use the
 same pinned corpus, scoring windows, tokenization and evaluation protocol.
 Keep both raw quality receipts tied to their respective artifact hashes.
 The comparison refuses absent evidence, mismatched controls, different output

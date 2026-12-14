@@ -1,5 +1,6 @@
 """Small loopback HTTP fixtures. Run from repository root with python3 -B tests/bench_http.py."""
 import copy
+import errno
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -36,6 +37,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/health"
+        if not hasattr(self.server, "polled"):
+            self.server.polled = True
+            self.send_error(503)
+            return
         self.send(dict(status="ok", model_ready="loopback" not in sys.argv, tokenizer_ready=True,
                        prefix_cache_entries=0, cdsp_ready=False))
 
@@ -53,11 +58,11 @@ def manifest(engine):
                 checkpoint_sha256="b"*64, tokenizer_sha256=bench.digest(__file__),
                 engram_source_sha256="c"*64,
                 artifacts=dict(model=__file__, tokenizer=__file__, engram=__file__),
-                binary=sys.executable, args=[], model_id="qwen4-35b-a3b-linfer",
+                binary=sys.executable, prompt="sample", args=[], model_id="qwen4-35b-a3b-linfer",
                 prompt_ids_sha256="c"*64, build_flags="-O3", width=1, timeout_s=5,
                 cpus=[min(os.sched_getaffinity(0))], budget_mib=1024, residency="CPU",
                 track="synthetic", context=512, pp=128, tg=128, warmups=1, repetitions=3,
-                quality=dict(ppl=5.1, protocol_sha256="d"*64, receipt_sha256="e"*64))
+                quality=dict(ppl_ceiling_exclusive=5.25, ppl=5.1, protocol_sha256="d"*64, receipt_sha256="e"*64))
 
 
 class Bench(unittest.TestCase):
@@ -65,7 +70,28 @@ class Bench(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as f:
             f.write(b"x" * (4 << 20) + b"tail")
             f.flush()
-            self.assertEqual(bench.artifact_digest(f.name), bench.digest(f.name))
+            try:
+                self.assertEqual(bench.artifact_digest(f.name), bench.digest(f.name))
+            except OSError as exc:
+                if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP):
+                    self.skipTest("temporary directory lacks O_DIRECT")
+                raise
+
+    def test_usage(self):
+        cfg = manifest("linfer")
+        cfg["width"] = 4
+        data = response("linfer")
+        data["usage"]["prompt_tokens_details"] = None
+        data["linfer_telemetry"].update(mtp_steps=64, mtp_accepted=65)
+        self.assertEqual(bench.parse(cfg, data)["mtp_accepted"], 65)
+        for details in ({"cached_tokens": 1}, [], {"cached_tokens": False}):
+            data["usage"]["prompt_tokens_details"] = details
+            with self.assertRaises(ValueError):
+                bench.parse(cfg, data)
+        data["usage"]["prompt_tokens_details"] = None
+        data["choices"][0]["message"]["reasoning_content"] = "hidden"
+        with self.assertRaises(ValueError):
+            bench.parse(cfg, data)
 
     def collect(self, engine, expected=0, **overrides):
         with tempfile.TemporaryDirectory() as folder:
@@ -89,6 +115,13 @@ class Bench(unittest.TestCase):
     def test_servers(self):
         a = self.collect("llama.cpp")
         b = self.collect("linfer")
+        with tempfile.TemporaryDirectory() as d:
+            paths = [Path(d) / name for name in ("a", "b")]
+            for path, obj in zip(paths, (a, b)):
+                path.write_text(json.dumps(obj))
+            out = subprocess.check_output([sys.executable, "-B", ROOT / "scripts/bench.py",
+                                           "compare", *paths])
+            self.assertEqual(json.loads(out), bench.compare(a, b))
         self.assertGreater(bench.compare(a, b)["median_request_speedup"], 0)
         self.assertEqual(b["summary"]["decode_tok_s"]["median"], 128000/256100)
         self.assertEqual(b["summary"]["prefill_tok_s"]["median"], 1600)
@@ -104,6 +137,11 @@ class Bench(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 bench.compare(a, mutated)
         for mutate in (lambda r: r.update(complete=False), lambda r: r["samples"].pop(),
+                       lambda r: r["servers"][0]["health"].update(cdsp_ready=True),
+                       lambda r: r["servers"][0].update(affinity=[]),
+                       lambda r: r["samples"][0].update(output_sha256=""),
+                       lambda r: r["samples"][0].update(decode_ms=None),
+                       lambda r: r.update(binary_sha256="", schema=True),
                        lambda r: r["samples"][0].update(output_sha256="f"*64),
                        lambda r: r["config"].pop("quality"),
                        lambda r: r["config"]["quality"].update(protocol_sha256="0"*64),
