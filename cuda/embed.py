@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE_SHA256 = "6f7530f0d378cd50a08699dd7e0b1d3ddc71c0857769b65fab52099a0e7b8d63"
+SOURCE_SHA256 = "43540ac6d377c07c6b24139a8e4ab4ef94e32791745927ce5c47fbc766357faf"
 
 
 def embed(directory):
@@ -20,7 +20,8 @@ def embed(directory):
                 f"--cuda-path={empty}", "--cuda-gpu-arch=sm_75", "-nocudainc", "-nocudalib", "-ffp-contract=off",
                 "-Wall", "-Wextra", "-Werror", "-O3", "-S", "-", "-o", "-"]
         ptx = subprocess.check_output(argv, input=source)
-    if b".entry linfer_projection(" not in ptx or b"\0" in ptx:
+    if (b".entry linfer_projection(" not in ptx or
+            b".entry linfer_grouped_projection(" not in ptx or b"\0" in ptx):
         raise ValueError("unexpected PTX output")
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "linfer_cuda_ptx.h").open("x", encoding="ascii") as output:
