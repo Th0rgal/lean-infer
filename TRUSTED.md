@@ -68,8 +68,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2165 lines, fnv1a64=0x90025b69bc6baf06
-`LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
+`c/linfer_host_shim.c`, 2168 lines, fnv1a64=0x41bf4d9eaab8848b
+`LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xe65dbe0f07e11a69
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -131,7 +131,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   private activation storage within each worker. See the [MoE scratch card](SPEC_CARDS/MOE_SCRATCH.md)
   for bounds, allocation and lifetime assumptions.
   `linfer_logits_eval` rejects a batch containing any nonfinite logit or
-  out-of-vocabulary scoring target. Workers signal invalid rows with reserved
+  out-of-vocabulary scoring target. Trace mode 2 returns the same FP64 sum
+  as scoring mode 1 plus the validated row losses in order. Workers signal invalid rows with reserved
   values and the caller checks each one after the join. See the
   [host scoring card](SPEC_CARDS/LOGITS_EVAL.md).
   `linfer_bank_cache_set` configures a paged gate/up bank's optional expert pair cache

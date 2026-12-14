@@ -47,6 +47,10 @@ class Protocol(unittest.TestCase):
         self.assertAlmostEqual(q.nll([10001, 10000], 1)[0], math.log(1 + math.e))
         self.assertEqual(q.nll([-10001, -10001], 1), (math.log(2), 0))
 
+    def test_one_based_rank_breaks_ties_by_token_id(self):
+        row = [0, 3, 2, 3, 0]
+        self.assertEqual([q.rank(row, i) for i in range(len(row))], [4, 1, 3, 2, 5])
+
 
 class Differential(unittest.TestCase):
     def setUp(self):
@@ -97,6 +101,59 @@ class Differential(unittest.TestCase):
         self.assertGreater(r["candidate"]["ppl"], 2)
         self.assertAlmostEqual(r["candidate"]["ppl"], math.exp(
             (61 * math.log(2) + math.log(1 + math.exp(10))) / 62))
+
+    def test_native_disagreement_and_scored_id_alignment(self):
+        ids = q.read_tokens(self.tokens, 2)
+        plan = list(q.windows(len(ids), 64))
+        write(self.cand / "logits.f32", "f", [0, 0] * 31 + [0, 1] + [0, 0] * 30)
+        ref, cand = q.scores([self.ref, self.cand], ids, plan, 2, ranks=True)
+        losses = [math.log(2)] * 62
+        losses[31] = math.log1p(math.e)
+        scored = [ids[pos] for pos in self.targets]
+        write(self.cand / "nll.f64", "d", losses)
+        write(self.cand / "scored_ids.u32", "I", scored)
+        result = q.compare_native(self.cand, ids, plan, ref, cand)
+        self.assertEqual(result["target_positions"], self.targets)
+        self.assertEqual(result["target_ids"], scored)
+        self.assertEqual(result["first_target_rank_disagreement"], 97)
+        self.assertEqual(result["target_rank_disagreements"], 1)
+        self.assertEqual(result["first_top1_disagreement"], 97)
+        self.assertEqual(cand["target_rank"][31], 2)
+        self.assertLess(cand["native_max_abs_nll_error"], 1e-12)
+        self.assertIn("nll.f64", cand["sha256"])
+        self.assertIn("scored_ids.u32", cand["sha256"])
+        # A row permutation can preserve total NLL while corrupting target alignment.
+        for value in (float("nan"), float("inf"), -1, losses[0], losses[31] + 1e-8):
+            write(self.cand / "nll.f64", "d", losses[:31] + [value, losses[31]] + losses[33:])
+            with self.assertRaisesRegex(ValueError, "target 97 ID 0: native NLL"):
+                q.compare_native(self.cand, ids, plan, ref, cand)
+        write(self.cand / "nll.f64", "d", losses)
+        write(self.cand / "scored_ids.u32", "I", scored[:31] + [1] + scored[32:])
+        with self.assertRaisesRegex(ValueError, "target 97: native scored ID 1"):
+            q.compare_native(self.cand, ids, plan, ref, cand)
+        for name in ("nll.f64", "scored_ids.u32"):
+            path = self.cand / name
+            data = path.read_bytes()
+            for corrupted in (data[:-1], data + b"x"):
+                path.write_bytes(corrupted)
+                with self.assertRaisesRegex(ValueError, "expected 62 values"):
+                    q.compare_native(self.cand, ids, plan, ref, cand)
+            path.write_bytes(data)
+
+    def test_native_requires_pinned_inputs(self):
+        self.args.native_scores = True
+        with self.assertRaisesRegex(ValueError, "eight 512-token"):
+            q.evaluate(self.args)
+        self.args.window, self.args.vocab = 512, 248320
+        write(self.tokens, "I", [1, 0] * 2048)
+        with self.assertRaisesRegex(ValueError, "unexpected WikiText-2 token prefix"):
+            q.evaluate(self.args)
+
+    def test_position_error_locates_first_shift_after_reset(self):
+        wrong = self.targets[:31] + [v - 1 for v in self.targets[31:]]
+        write(self.cand / "targets.u32", "I", wrong)
+        with self.assertRaisesRegex(ValueError, "targets.u32: row 31 has 96, expected 97"):
+            q.evaluate(self.args)
 
     def test_nonfinite_truncated_or_misaligned(self):
         for name, kind, values in [

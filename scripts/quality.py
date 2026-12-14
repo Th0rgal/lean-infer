@@ -7,6 +7,7 @@ import json
 import math
 import operator
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -85,14 +86,57 @@ def trace(root, ids, plan, vocab, hashes):
     if (root / "complete").read_bytes() != f"{len(targets)}\n".encode():
         raise ValueError(f"{root}: invalid completion marker")
     for name, expected in (("tokens.u32", ids), ("targets.u32", targets)):
+        if (root / name).stat().st_size != len(expected) * 4:
+            raise ValueError(f"{root / name}: expected {len(expected)} values")
         data = (root / name).read_bytes()
         hashes[name] = hashlib.sha256(data).hexdigest()
-        if list(unpack(data, "I")) != list(expected):
-            raise ValueError(f"{root / name}: token or target position mismatch")
+        for i, (actual, wanted) in enumerate(zip(unpack(data, "I"), expected, strict=True)):
+            if actual != wanted:
+                raise ValueError(f"{root / name}: row {i} has {actual}, expected {wanted}")
     return rows(root / "logits.f32", len(targets), vocab, hashes)
 
 
-def scores(roots, ids, plan, vocab):
+def rank(row, target):
+    """One-based model rank. Break tied logits in ascending vocabulary order."""
+    score = row[target]
+    return 1 + sum(x > score or (x == score and i < target) for i, x in enumerate(row))
+
+
+def check_native(root, ids, targets, report):
+    """Compare the exact target bytes and native worker losses with independent replay."""
+    def read(name, size):
+        path = root / name
+        if path.stat().st_size != len(targets) * size:
+            raise ValueError(f"{path}: expected {len(targets)} values")
+        data = path.read_bytes()
+        report["sha256"][name] = hashlib.sha256(data).hexdigest()
+        return data
+
+    scored = unpack(read("scored_ids.u32", 4), "I")
+    native = [x for x, in struct.iter_unpack("<d", read("nll.f64", 8))]
+    errors = []
+    for pos, actual, value, expected in zip(targets, scored, native, report["nll"], strict=True):
+        if actual != ids[pos]:
+            raise ValueError(f"target {pos}: native scored ID {actual}, expected {ids[pos]}")
+        if not math.isfinite(value) or value < 0 or abs(value - expected) > 1e-9:
+            raise ValueError(f"target {pos} ID {actual}: native NLL {value}, replay {expected}")
+        errors.append(abs(value - expected))
+    report.update(native_nll=native, native_max_abs_nll_error=max(errors),
+                  native_worst_target=targets[errors.index(max(errors))])
+
+
+def compare_native(root, ids, plan, ref, cand):
+    targets = positions(plan)
+    check_native(root, ids, targets, cand)
+    result = dict(target_positions=targets, target_ids=[ids[p] for p in targets])
+    for key in ("top1", "target_rank"):
+        differences = [p for p, x, y in zip(targets, ref[key], cand[key], strict=True) if x != y]
+        result[f"first_{key}_disagreement"] = differences[0] if differences else None
+        result[f"{key}_disagreements"] = len(differences)
+    return result
+
+
+def scores(roots, ids, plan, vocab, ranks=False):
     reports = [dict(sha256={}, nll=[], top1=[]) for _ in roots]
     streams = [trace(root, ids, plan, vocab, report["sha256"])
                for root, report in zip(roots, reports)]
@@ -102,6 +146,8 @@ def scores(roots, ids, plan, vocab):
             loss, token = nll(row, ids[pos])
             report["nll"].append(loss)
             report["top1"].append(token)
+            if ranks:
+                report.setdefault("target_rank", []).append(rank(row, ids[pos]))
         if len(batch) == 2:
             delta = list(map(operator.sub, *batch))
             peak = max(map(abs, delta))
@@ -176,13 +222,22 @@ def compare_log(path, report, width):
 
 def evaluate(args):
     ids = read_tokens(args.tokens, args.vocab)
+    native = getattr(args, "native_scores", False)
+    if native:
+        from quality_corpus import PREFIX
+        if not args.candidate or args.vocab != 248320 or args.window != 512 or len(ids) != 4096:
+            raise ValueError("--native-scores needs a candidate and eight 512-token Qwen4 windows")
+        if hashlib.sha256(struct.pack("<4096I", *ids)).hexdigest() != PREFIX:
+            raise ValueError("unexpected WikiText-2 token prefix")
     plan = list(windows(len(ids), args.window))
     roots = [args.reference] + ([args.candidate] if args.candidate else [])
-    reports = scores(roots, ids, plan, args.vocab)
+    reports = scores(roots, ids, plan, args.vocab, ranks=native)
     ref = reports[0]
     result = dict(protocol="linfer-ppl-v1", window=args.window, vocab=args.vocab, reference=ref)
     if args.candidate:
         cand = reports[1]
+        if native:
+            result.update(compare_native(args.candidate, ids, plan, ref, cand))
         delta = [y - x for x, y in zip(ref["nll"], cand["nll"], strict=True)]
         matches = [x == y for x, y in zip(ref["top1"], cand["top1"], strict=True)]
         worst = max(range(len(delta)), key=lambda i: abs(delta[i]))
@@ -204,6 +259,8 @@ def main():
     parser.add_argument("tokens", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--native-scores", action="store_true",
+                        help="verify pinned WikiText-2 native targets and losses, report per-target ranks")
     parser.add_argument("--log", type=Path, help="linfer-serve --ppl-eval stdout and stderr")
     parser.add_argument("--window", type=int, default=512)
     parser.add_argument("--vocab", type=int, default=248320)

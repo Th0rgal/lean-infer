@@ -1628,11 +1628,11 @@ static void logits_eval_par(const void *vctx, uint32_t tid, uint32_t nth) {
 LEAN_EXPORT lean_obj_res linfer_logits_eval(uint32_t m_tok, uint32_t vocab, uint32_t mode, b_lean_obj_arg logits_obj, b_lean_obj_arg tgt_obj) {
     if (!lean_is_sarray(logits_obj) || !lean_is_sarray(tgt_obj))
         return linfer_err("logits_eval arg is not ByteArray", EINVAL);
-    if (!m_tok || m_tok > 4096u || vocab < 2u || vocab > 1000000u || mode > 1u)
+    if (!m_tok || m_tok > 4096u || vocab < 2u || vocab > 1000000u || mode > 2u)
         return linfer_err("logits_eval shape rejected", EINVAL);
     if (lean_sarray_size(logits_obj) != (uint64_t)m_tok * vocab * 4ULL)
         return linfer_err("logits_eval byte size mismatch", EINVAL);
-    if (mode == 1u && lean_sarray_size(tgt_obj) != (uint64_t)m_tok * 4ULL)
+    if (mode != 0u && lean_sarray_size(tgt_obj) != (uint64_t)m_tok * 4ULL)
         return linfer_err("logits_eval targets byte size mismatch", EINVAL);
     if (mode == 0u) {
         lean_object *ba = lean_alloc_sarray(1, (size_t)m_tok * 4u, (size_t)m_tok * 4u);
@@ -1660,9 +1660,12 @@ LEAN_EXPORT lean_obj_res linfer_logits_eval(uint32_t m_tok, uint32_t vocab, uint
             }
             total += nlls[m];
         }
-        free(nlls);
-        lean_object *ba = lean_alloc_sarray(1, 8u, 8u);
+        /* Diagnostic mode adds the validated rows used in this same reduction. */
+        size_t bytes = 8u + (mode == 2u ? (size_t)m_tok * 8u : 0u);
+        lean_object *ba = lean_alloc_sarray(1, bytes, bytes);
         memcpy(lean_sarray_cptr(ba), &total, 8u);
+        if (mode == 2u) memcpy(lean_sarray_cptr(ba) + 8u, nlls, bytes - 8u);
+        free(nlls);
         return lean_io_result_mk_ok(ba);
     }
 }
