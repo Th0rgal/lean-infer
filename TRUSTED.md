@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2023 lines, fnv1a64=0x888b3828fe56d40e
+`c/linfer_host_shim.c`, 2054 lines, fnv1a64=0x4a39aca1b5374984
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -110,7 +110,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   uncached descriptor for on-demand reads). `linfer_bank_read_f32`,
   `linfer_bank_embed_row`, and `linfer_bank_gemm` validate `uint64_t` slice bounds against `byte_len`,
   use `memcpy`/byte loads (zero strict-aliasing UB), dispatch zero-copy `rpcmem` super-tile GEMVs
-  (`>= 4M` weights, 65536-row strips) to CDSP Method 2 when `cdsp_h64 != 0`, and otherwise execute
+  (at least 4,194,304 weights and up to two tokens) to CDSP Method 2 with an active session.
+  With `LINFER_CDSP_BATCH=1`, eligible larger batches use the same path. Each command
+  fits up to eight tokens and 65,536 floats per shared window. Other cases execute
   `HQ2_HAD`/`HQ3_HAD`/`HQ4`/`HQ8`/`BF16`/`F32` `M`-token batched GEMMs on a persistent `<= 16`-thread
   POSIX worker pool (`par_run`, startup-barrier synchronized) with hoisted `g_byte_expand[256]` 64-weight
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/

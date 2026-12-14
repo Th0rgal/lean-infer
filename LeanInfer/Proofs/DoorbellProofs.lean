@@ -344,4 +344,18 @@ theorem layerRange_over_numLayers_rejected :
       { doorbellCmdOk with layerStart := doorbellCfgOk.numLayers, layerCount := 1 } = none := by
   decide
 
+/-- A batch chosen under the input limit and the corresponding largest
+    tile-aligned output strip both fit their separate 256 KiB windows. -/
+theorem rpc_batch_windows (cols batch : Nat)
+    (positive : 0 < batch) (width : batch ≤ 8) (fits : batch ≤ 65536 / cols) :
+    let strip := (65536 / batch / 64) * 64
+    batch * cols ≤ 65536 ∧ 64 ≤ strip ∧ strip % 64 = 0 ∧ strip * batch ≤ 65536 := by
+  dsimp only
+  have bound : 64 ≤ 65536 / batch :=
+    (Nat.le_div_iff_mul_le positive).mpr (by omega)
+  refine ⟨Nat.le_trans (Nat.mul_le_mul_right cols fits) (Nat.div_mul_le_self _ _),
+    by omega, by omega, ?_⟩
+  exact Nat.le_trans (Nat.mul_le_mul_right batch (Nat.div_mul_le_self _ _))
+    (Nat.div_mul_le_self _ _)
+
 end LeanInfer.Proofs

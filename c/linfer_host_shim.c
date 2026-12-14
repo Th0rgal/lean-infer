@@ -383,16 +383,26 @@ static void bridge_free(void *ptr) {
 
 /* One preposted Method 2 command per strip. The DSP acknowledges before return. */
 static int rpc_strip(uint64_t h, uint8_t *weights, uint32_t aligned_bytes, uint32_t off,
-                     const uint32_t meta[4], const float *x, float *y) {
+                     const uint32_t meta[4], uint32_t batch, uint32_t cols, uint32_t rows,
+                     uint32_t copy_rows, const float *x, float *y) {
+    if (!batch || batch > 8 || !cols || cols > meta[2] || !copy_rows ||
+        copy_rows > rows || copy_rows > meta[1] ||
+        meta[1] > BR_VECTOR / sizeof(float) / batch ||
+        meta[2] > BR_VECTOR / sizeof(float) / batch) return -EINVAL;
     uint8_t *base = weights - BR_CTRL;
     DoorbellState *db = (DoorbellState *)base;
     pthread_mutex_lock(&rpc_mu);
     uint32_t seq = db->done_seq + 1;
     db->magic = 0x4C494E46u;
-    db->cmd = 1;
+    db->cmd = batch == 1 ? 1 : 2;
+    db->pad[0] = batch; db->pad[1] = 0;
     db->fmt = meta[0]; db->rows = meta[1]; db->cols = meta[2]; db->had_block = meta[3];
     db->w_off = off; db->x_off = aligned_bytes; db->y_off = aligned_bytes + BR_VECTOR;
-    memcpy(weights + db->x_off, x, meta[2] * sizeof(float));
+    for (uint32_t m = 0; m < batch; ++m) {
+        uint8_t *dst = weights + aligned_bytes + m * meta[2] * sizeof(float);
+        memcpy(dst, x + (size_t)m * cols, cols * sizeof(float));
+        memset(dst + cols * sizeof(float), 0, (meta[2] - cols) * sizeof(float));
+    }
     __atomic_store_n(&db->seq, seq, __ATOMIC_RELEASE);
     int rc = -EINVAL;
 #if defined(__GLIBC__) && defined(__linux__)
@@ -408,9 +418,45 @@ static int rpc_strip(uint64_t h, uint8_t *weights, uint32_t aligned_bytes, uint3
     rc = bridge_step(g_invoke, h, base, aligned_bytes + BR_EXTRA);
     if (!rc && __atomic_load_n(&db->done_seq, __ATOMIC_ACQUIRE) != seq) rc = -EIO;
     if (!rc) rc = (int)db->rc;
-    if (!rc) memcpy(y, weights + aligned_bytes + BR_VECTOR, meta[1] * sizeof(float));
+    if (!rc) {
+        for (uint32_t m = 0; m < batch; ++m) {
+            const uint8_t *src = weights + aligned_bytes + BR_VECTOR + m * meta[1] * sizeof(float);
+            memcpy(y + (size_t)m * rows, src, copy_rows * sizeof(float));
+        }
+    }
     pthread_mutex_unlock(&rpc_mu);
     return rc;
+}
+
+/* Caller holds a bank lease and checked the full weight and activation spans.
+   Keep the existing rpcmem layout, including both 256 KiB vector windows. */
+static int rpc_projection(uint64_t h, uint8_t *weights, uint32_t aligned_bytes, uint32_t offset,
+                          uint32_t fmt, uint32_t had, uint32_t tokens, uint32_t rows, uint32_t cols,
+                          uint32_t max_batch, const float *x, float *y) {
+    if (!tokens || tokens > 4096u || !rows || rows > 300000u || !cols || cols > 65536u ||
+        aligned_bytes > BR_LIMIT - BR_EXTRA) return -EINVAL;
+    uint32_t pc = (cols + 63u) & ~63u, pr = (rows + 63u) & ~63u;
+    if (!max_batch || max_batch > 8u || fmt > 3u) return -EINVAL;
+    uint32_t limit = (BR_VECTOR / sizeof(float)) / pc;
+    if (limit > max_batch) limit = max_batch;
+    uint32_t bits = fmt == 0 ? 8u : 5u - fmt;
+    uint32_t tile_row = (pc / 64u) * (512u * bits + 128u);
+    if ((uint64_t)offset + (uint64_t)(pr / 64u) * tile_row > aligned_bytes) return -EINVAL;
+    for (uint32_t m = 0; m < tokens; ) {
+        uint32_t mb = tokens - m < limit ? tokens - m : limit;
+        uint32_t strip = ((BR_VECTOR / sizeof(float)) / mb) & ~63u;
+        for (uint32_t r = 0; r < pr; r += strip) {
+            uint32_t sr = pr - r < strip ? pr - r : strip;
+            uint32_t meta[4] = { fmt, sr, pc, had };
+            uint32_t count = rows - r < sr ? rows - r : sr;
+            int rc = rpc_strip(h, weights, aligned_bytes, offset + (r / 64u) * tile_row,
+                               meta, mb, cols, rows, count, x + (size_t)m * cols,
+                               y + (size_t)m * rows + r);
+            if (rc) return rc;
+        }
+        m += mb;
+    }
+    return 0;
 }
 
 static lean_obj_res cdsp_miss(void) {
@@ -1246,34 +1292,19 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     float *y_out = (float *)lean_sarray_cptr(y_ba);
     const float *x_in = (const float *)lean_sarray_cptr(x_obj);
 
-    if (cdsp_h64 != 0 && b->is_rpcmem && fmt_tag <= 3u && m_tokens <= 2u &&
+    if (cdsp_h64 != 0 && b->is_rpcmem && fmt_tag <= 3u &&
         (uint64_t)rows * cols >= 4194304ULL && cdsp_bind() == 0) {
-        float *x_pad = (float *)calloc(pad_cols, sizeof(float));
-        float *y_strip = (float *)calloc(65536u, sizeof(float));
-        if (!x_pad || !y_strip) {
-            free(x_pad); free(y_strip); free(tmp_w); bank_release(b); lean_dec_ref(y_ba);
-            return linfer_err("cdsp scratch alloc failed", ENOMEM);
+        const char *opt = getenv("LINFER_CDSP_BATCH");
+        int batched = opt && !strcmp(opt, "1");
+        if (batched || m_tokens <= 2u) {
+            int rc = rpc_projection(cdsp_h64, b->ptr, (uint32_t)((b->byte_len + 4095u) & ~4095ULL),
+                                    (uint32_t)in_bank_off, cdsp_fmt,
+                                    had_block == 64u && fmt_tag <= 2u ? 64u : 0u,
+                                    m_tokens, rows, cols, batched ? 8u : 1u, x_in, y_out);
+            free(tmp_w); bank_release(b);
+            if (rc) { lean_dec_ref(y_ba); return cdsp_rc(rc); }
+            return lean_io_result_mk_ok(y_ba);
         }
-        for (uint32_t m = 0; m < m_tokens; m++) {
-            memset(x_pad, 0, (size_t)pad_cols * 4u);
-            memcpy(x_pad, x_in + (size_t)m * cols, (size_t)cols * 4u);
-            for (uint32_t r0 = 0; r0 < pad_rows; r0 += 65536u) {
-                uint32_t sr = (pad_rows - r0 < 65536u) ? (pad_rows - r0) : 65536u;
-                uint32_t meta[4] = { cdsp_fmt, sr, pad_cols, (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u };
-                uint32_t aligned_bytes = (uint32_t)((b->byte_len + 4095u) & ~4095ULL);
-                uint32_t off = (uint32_t)(in_bank_off + (uint64_t)(r0 >> 6) * ct * tst);
-                int rc = rpc_strip(cdsp_h64, b->ptr, aligned_bytes, off, meta, x_pad, y_strip);
-                if (rc != 0) {
-                    free(x_pad); free(y_strip); free(tmp_w); bank_release(b); lean_dec_ref(y_ba);
-                    return cdsp_rc(rc);
-                }
-                uint32_t copy_r = (r0 + sr <= rows) ? sr : ((rows > r0) ? (rows - r0) : 0u);
-                if (copy_r > 0u) memcpy(y_out + (size_t)m * rows + r0, y_strip, (size_t)copy_r * 4u);
-            }
-        }
-        free(x_pad); free(y_strip); free(tmp_w);
-        bank_release(b);
-        return lean_io_result_mk_ok(y_ba);
     }
 
     int8_t *xq_all = NULL; float *xs_all = NULL, *bias_all = NULL, *x_work = NULL;

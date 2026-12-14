@@ -57,11 +57,50 @@ int main(void) {
         }
         for (int k = 1; k <= 2; ++k) {
             memset(w, k == 1 ? 0x99 : 0xaa, 2048);
-            assert(!rpc_strip(h, w, 4096, 0, meta, x, y));
+            assert(!rpc_strip(h, w, 4096, 0, meta, 1, 64, 64, 64, x, y));
             for (int i = 0; i < 64; ++i) assert(fabsf(y[i] - k*64.f) < 0.1f);
         }
         meta[0] = 9;
-        assert(rpc_strip(h, w, 4096, 0, meta, x, y) == -1);
+        assert(rpc_strip(h, w, 4096, 0, meta, 1, 64, 64, 64, x, y) == -1);
+        g_rpcmem_free(base);
+        /* Nonzero tensor offset, two strips at width eight, partial columns
+           and rows, a single-token tail, and repeated use of both windows. */
+        enum { bytes = 4096 + 129 * 2176 + 1920, nr = 8195, nc = 63 };
+        base = g_rpcmem_alloc(25, 1, BR_EXTRA + bytes);
+        assert(base);
+        w = base + BR_CTRL;
+        for (int t = 0; t < 129; ++t) {
+            uint8_t *tile = w + 4096 + t * 2176;
+            memset(tile, 0x99 + 0x11 * (t % 3), 2048);
+            for (int j = 0; j < 64; ++j) ((uint16_t *)(tile + 2048))[j] = 0x3c00;
+        }
+        float *input = malloc(512 * nc * sizeof(float));
+        float *output = malloc((17 * nr + 1) * sizeof(float));
+        assert(input && output);
+        for (int t = 0; t < 512; ++t)
+            for (int j = 0; j < nc; ++j) input[t*nc+j] = (float)(t % 7 + 1);
+        DoorbellState *db = (DoorbellState *)base;
+        assert(rpc_projection(h, w, bytes, 4096, 1, 0, 17, nr, nc, 9, input, output) == -EINVAL);
+        assert(rpc_projection(h, w, bytes, 8192, 1, 0, 17, nr, nc, 8, input, output) == -EINVAL);
+        assert(!db->seq);
+        for (int width = 1; width <= 8; width *= 8) {
+            memset(output, 0xff, 17 * nr * sizeof(float));
+            output[17 * nr] = -1;
+            uint32_t seq = db->done_seq;
+            assert(!rpc_projection(h, w, bytes, 4096, 1, 0, 17, nr, nc, width, input, output));
+            assert(db->done_seq - seq == (width == 1 ? 17u : 5u));
+            assert(output[17 * nr] == -1);
+            for (int t = 0; t < 17; ++t)
+                for (int r = 0; r < nr; ++r)
+                    assert(fabsf(output[t*nr+r] - (1+r/64%3)*nc*(t%7+1)) < .1f);
+        }
+        uint32_t seq = db->done_seq;
+        assert(!rpc_projection(h, w, bytes, 4096, 1, 0, 512, 64, nc, 8, input, output));
+        assert(db->done_seq - seq == 64 && db->cmd == 2 && db->pad[0] == 8);
+        for (int t = 0; t < 512; ++t)
+            for (int r = 0; r < 64; ++r)
+                assert(fabsf(output[t*64+r] - nc*(t%7+1)) < .1f);
+        free(input); free(output);
         g_rpcmem_free(base);
         assert(!g_close(h));
     }
