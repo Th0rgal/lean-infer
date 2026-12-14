@@ -896,10 +896,12 @@ static inline uint8x16_t expand_plane(const uint8_t *p, uint8_t mask) {
     return vandq_u8(vtstq_u8(pair, bit), vdupq_n_u8(mask));
 }
 
+#if !defined(__ARM_FEATURE_DOTPROD)
 #if defined(__clang__)
 __attribute__((target("dotprod")))
 #else
-__attribute__((target("arch=armv8-a+dotprod")))
+__attribute__((target("+dotprod")))
+#endif
 #endif
 static void host_gemm_dot(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
     uint32_t ct = c->col_tiles;
@@ -973,7 +975,7 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (g_use_avx2) { host_gemm_quant_range_avx2(c, r0, r1); return; }
 #elif defined(LINFER_ARM_DOT)
-    if (g_use_dot && c->bits <= 4) { host_gemm_dot(c, r0, r1); return; }
+    if (g_use_dot && c->bits >= 2 && c->bits <= 4) { host_gemm_dot(c, r0, r1); return; }
 #endif
     uint32_t ct = c->col_tiles, tst = c->total_st, gb = c->gb, pb = c->pb, bits = c->bits;
     uint8_t u64[64] __attribute__((aligned(16)));
