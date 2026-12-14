@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2168 lines, fnv1a64=0x41bf4d9eaab8848b
+`c/linfer_host_shim.c`, 2178 lines, fnv1a64=0xc499bb8a7be95e9a
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xe65dbe0f07e11a69
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -166,9 +166,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `tests/logits_eval.sh` exercises the scoring worker on Linux with synthetic rows,
 including nonfinite inputs, extreme finite offsets and invalid targets.
 
-`tests/arm_dot.c`, 102 lines, fnv1a64=0x5128569cf3d1e6c6
+`tests/arm_dot.c`, 162 lines, fnv1a64=0xe530c41c7c2546f3
 
-`tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The test binary never links into the runtime.
+`tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The fixture also checks the HQ2 and HQ3 final-group read bounds against a guard page.
+`tests/arm_plane.py` compares the same fixture against pinned SDOT source under a test-only macro. The test binary never links into the runtime.
 
 `tests/expert_read.c`, 187 lines, fnv1a64=0xbc86e1aa985464c7
 

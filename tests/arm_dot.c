@@ -7,11 +7,44 @@
 #error Assertions required
 #endif
 #if defined(LINFER_ARM_DOT)
+#ifdef LINFER_COMPARE_PLANES
+#include "baseline.inc"
+static int reverse;
+#else
 static int i8mm;
+#endif
 static uint32_t seed = 42;
 static uint8_t sample_byte(void) {
     seed = seed * 1664525u + 1013904223u;
     return (uint8_t)(seed >> 24);
+}
+/* The last group must not read any byte in the next page. */
+static void check_planes(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    assert(page >= 24);
+    uint8_t *map = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(map != MAP_FAILED && mprotect(map + page, page, PROT_NONE) == 0);
+    for (unsigned bits = 2; bits <= 3; ++bits) {
+        uint8_t *p = map + page - 8 * bits;
+        for (unsigned test = 0; test < 256; ++test) {
+            if (test < 64 * bits) {
+                memset(p, 0, 8 * bits);
+                p[test / 8] = 1u << (test % 8);
+            } else {
+                for (unsigned i = 0; i < 8 * bits; ++i) p[i] = sample_byte();
+            }
+            uint8x16x4_t levels = hq23_unpack(p, bits);
+            uint8_t out[64];
+            vst1q_u8_x4(out, levels);
+            for (unsigned i = 0; i < 64; ++i) {
+                unsigned expected = 0;
+                for (unsigned b = 0; b < bits; ++b)
+                    expected |= ((p[8*b+i/8] >> (i%8)) & 1u) << b;
+                assert(out[i] == expected);
+            }
+        }
+    }
+    assert(munmap(map, 2 * page) == 0);
 }
 static uint64_t nanos(void) {
     struct timespec t;
@@ -48,22 +81,35 @@ static void compare(uint32_t bits, uint32_t m, uint32_t rows, uint32_t ct, int r
     for (int r = 0; r <= rounds; ++r) {
         uint64_t times[2];
         for (int trial = 0; trial < 2; ++trial) {
+#ifdef LINFER_COMPARE_PLANES
+            int fast = trial ^ (r & 1) ^ reverse;
+#else
             int fast = trial ^ (r & 1);
             g_use_dot = i8mm || fast;
 #ifdef LINFER_ARM_I8MM
             g_use_i8mm = i8mm && fast;
 #endif
+#endif
             c.y_out = y[fast];
             memset(c.y_out, fast ? 0x5a : 0xa5, out);
             uint64_t start = nanos();
+#ifdef LINFER_COMPARE_PLANES
+            (fast ? host_gemm_dot : baseline_host_gemm_dot)(&c, 0, rows);
+#else
             for (unsigned shard = 0; shard < 3; shard++) host_gemm_par(&c, shard, 3);
+#endif
             times[fast] = nanos() - start;
         }
         assert(!memcmp(y[0], y[1], out));
         if (r) printf("{\"bits\":%u,\"tokens\":%u,\"rows\":%u,\"cols\":%u,"
                      "\"round\":%d,\"%s_ns\":%llu,\"%s_ns\":%llu}\n",
+#ifdef LINFER_COMPARE_PLANES
+                     bits,m,rows,ct*64,r,"baseline",(unsigned long long)times[0],
+                     "candidate",(unsigned long long)times[1]);
+#else
                      bits,m,rows,ct*64,r,i8mm ? "sdot" : "neon",(unsigned long long)times[0],
                      i8mm ? "usdot" : "sdot",(unsigned long long)times[1]);
+#endif
     }
     free(w); free(x); free(sc); free(b); free(y[0]); free(y[1]);
 }
@@ -72,6 +118,19 @@ int main(int argc, char **argv) {
 #if defined(LINFER_ARM_DOT)
     pthread_once(&g_gemm_once, gemm_init_once);
     if (!g_use_dot) return 77;
+    check_planes();
+    seed = 42;
+#ifdef LINFER_COMPARE_PLANES
+    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--reverse")));
+    reverse = argc == 2;
+    for (unsigned bits = 2; bits <= 4; ++bits) {
+        for (unsigned m = 1; m <= 18; m++) compare(bits,m,67,3,0);
+        for (unsigned m = 1; m <= 16; m *= 16) {
+            compare(bits,m,1024,32,21);
+            compare(bits,m,2048,8,21);
+        }
+    }
+#else
     assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--bench")));
 #ifdef LINFER_ARM_I8MM
     int available = g_use_i8mm;
@@ -93,6 +152,7 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr,"ARM I8MM parity PASS\n");
     }
+#endif
 #endif
     fprintf(stderr,"ARM dot parity PASS\n");
     return 0;

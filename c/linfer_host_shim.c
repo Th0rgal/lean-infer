@@ -1054,11 +1054,25 @@ static inline int32_t dot64_u7_i8_neon(const uint8_t *u, const int8_t *x) {
 #endif
 
 #if defined(LINFER_ARM_DOT)
-/* One pair of bytes per bit plane, expanded in increasing column order. */
-static inline uint8x16_t expand_plane(const uint8_t *p, uint8_t mask) {
+/* One table lookup replicates two plane bytes into eight lanes each. */
+static inline uint8x16_t expand_plane(uint8x16_t table, uint8x16_t idx, uint8_t mask) {
     const uint8x16_t bit = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
-    uint8x16_t pair = vcombine_u8(vdup_n_u8(p[0]), vdup_n_u8(p[1]));
-    return vandq_u8(vtstq_u8(pair, bit), vdupq_n_u8(mask));
+    return vandq_u8(vtstq_u8(vqtbl1q_u8(table, idx), bit), vdupq_n_u8(mask));
+}
+
+static inline uint8x16x4_t hq23_unpack(const uint8_t *gp, uint32_t bits) {
+    uint8x16_t pair = vld1q_u8(gp);
+    uint8x16_t tail = bits == 3 ? vcombine_u8(vld1_u8(gp + 16), vdup_n_u8(0)) : vdupq_n_u8(0);
+    uint8x16x4_t levels;
+    const uint8x16_t order = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1};
+    for (int i = 0; i < 4; ++i) {
+        uint8x16_t idx = vaddq_u8(order, vdupq_n_u8(2 * i));
+        uint8x16_t hi = vaddq_u8(idx, vdupq_n_u8(8));
+        uint8x16_t v = vorrq_u8(expand_plane(pair, idx, 1), expand_plane(pair, hi, 2));
+        if (bits == 3) v = vorrq_u8(v, expand_plane(tail, idx, 4));
+        levels.val[i] = v;
+    }
+    return levels;
 }
 
 static inline uint8x16x4_t hq8_unpack(const uint8_t *gp) {
@@ -1185,12 +1199,8 @@ static void host_gemm_dot(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
                         w[2*i+1] = vreinterpretq_s8_u8(vzip2q_u8(lo, hi));
                     }
                 } else {
-                    for (int i = 0; i < 4; ++i) {
-                        const uint8_t *p = gp + 2 * i;
-                        uint8x16_t v = vorrq_u8(expand_plane(p, 1), expand_plane(p + 8, 2));
-                        if (c->bits == 3) v = vorrq_u8(v, expand_plane(p + 16, 4));
-                        w[i] = vreinterpretq_s8_u8(v);
-                    }
+                    uint8x16x4_t levels = hq23_unpack(gp, c->bits);
+                    for (int i = 0; i < 4; ++i) w[i] = vreinterpretq_s8_u8(levels.val[i]);
                 }
                 for (uint32_t m = 0; m < mb; ++m) {
                     size_t idx = (size_t)(m0 + m) * ct + cg;
