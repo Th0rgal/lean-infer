@@ -155,8 +155,13 @@ metrics separately and produces no speedup or release verdict.
    `-00001-of-00002.gguf` and `-00002-of-00002.gguf` suffixes.
 3. Start with the Lean manifest above as `linfer.json`, with width 1,
    the canonical alias and track `arm64-cpu` or `x86_64-cpu`. Only
-   `--paged-moe`, `--preload-limit-mib` and `--expert-cache-mib` are accepted
-   in `args`. Use `expected_binary_sha256` to enforce a specific Lean binary.
+   `--paged-moe`, `--page-expert-banks`, `--preload-limit-mib` and `--expert-cache-mib`
+   are accepted in `args`. The two paging flags are mutually exclusive.
+   For a controlled residency comparison use `["--preload-limit-mib", "3072",
+   "--expert-cache-mib", "1024"]`, then repeat with `"--page-expert-banks"` added.
+   This flag requires a cap. Check logged bank charges and actual cache reservations
+   before attributing a speed change to residency. Use `expected_binary_sha256`
+   to enforce a specific Lean binary.
 4. Prepare `reference-case.json` with independently verified source identities.
    All paths are relative to the invocation directory. Example fields follow.
 

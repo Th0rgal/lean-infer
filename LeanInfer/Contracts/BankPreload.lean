@@ -1,5 +1,10 @@
 namespace LeanInfer.Contracts
 
+/-- Force paging only for nonempty banks whose members all satisfy the supplied
+    classifier. Membership and tensor roles come from the validated manifest. -/
+def expertOnlyBank {α : Type} (tensors : List α) (member routed : α → Bool) : Bool :=
+  tensors.any member && tensors.all fun t => !member t || routed t
+
 /-- Return the new resident payload charge in MiB, or page this bank.
 The charge is in whole MiB. An explicit cap requires a live memory sample. -/
 def admitBank? (usedMiB charge : Nat) (available limit : Option Nat) : Option Nat :=

@@ -31,6 +31,8 @@ Use `linfer-serve --model MODEL --engram ENGRAM --preload-limit-mib 2048` to cap
 
 Omit the flag for the original automatic policy. Combining it with `--paged-moe` retains forced paging and applies the cap to any remaining candidates. Monitor actual device memory separately because activations, FastRPC scratch and other processes are outside the [bank budget](SPEC_CARDS/BANK_PRELOAD.md).
 
+For packs with dense weights in several banks, try `--page-expert-banks --preload-limit-mib 3072 --expert-cache-mib 1024`. This forces paging for nonempty banks containing only routed expert projections, including MTP. Dense and mixed banks keep the usual admission checks in manifest order. The cache uses only the remaining budget and sampled headroom. The new mode requires an explicit cap and excludes `--paged-moe`, which also pages any bank above ID zero and any bank tagged for paged I/O.
+
 ## Modular Lake Targets
 
 | Target | Default | Purpose |

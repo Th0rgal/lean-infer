@@ -70,6 +70,15 @@ Path(sys.argv[-1]).write_bytes(struct.pack("<128I", *ids))
         with self.assertRaisesRegex(ValueError, "incompatible receipt"):
             bench.compare(a, b)
 
+    def test_expert_paging_options(self):
+        opts = ["--preload-limit-mib", "3072", "--expert-cache-mib", "1024"]
+        flag = "--page-expert-banks"
+        for args in ([flag, *opts], [*opts, flag], ["--paged-moe", *opts], opts):
+            cpu.prepare(dict(self.cfg, args=args), self.ref)
+        for args in ([flag], [flag, "--paged-moe", *opts], [flag, *opts, flag], [flag+"=1", *opts]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                cpu.prepare(dict(self.cfg, args=args), self.ref)
+
     def test_reference_pin(self):
         for mutation in (dict(stage="objects"), dict(tree="f"*40), dict(complete=False),
                          dict(source_verified=False), dict(configure=["-DGGML_CUDA=ON"]),

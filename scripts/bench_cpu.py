@@ -53,13 +53,17 @@ def prepare(cfg, ref):
     require(arch and cfg["track"] == arch + "-cpu", "CPU track does not match host")
     args = iter(cfg["args"])
     seen = set()
+    paging = ("--paged-moe", "--page-expert-banks")
     for flag in args:
-        require(flag not in seen and flag in ("--paged-moe", "--preload-limit-mib", "--expert-cache-mib"),
+        require(flag not in seen and flag in (*paging, "--preload-limit-mib", "--expert-cache-mib"),
                 "unexpected or repeated linfer CPU option")
         seen.add(flag)
-        if flag != "--paged-moe":
+        if flag not in paging:
             value = next(args, "")
             require(value.isascii() and value.isdigit(), "invalid memory limit")
+    if "--page-expert-banks" in seen:
+        require("--paged-moe" not in seen and "--preload-limit-mib" in seen,
+                "--page-expert-banks requires --preload-limit-mib and excludes --paged-moe")
 
     receipt = Path(ref["reference"])
     raw = receipt.read_bytes()
