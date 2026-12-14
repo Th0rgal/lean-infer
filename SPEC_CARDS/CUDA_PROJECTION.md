@@ -67,3 +67,73 @@ runner poisons outputs before launch and counts launches after successful
 synchronization. Require exit status zero, `complete=true`, `cuda_completed=16`
 and matching host and GPU hashes on all 16 cases for hardware parity. A
 successful offline receipt always reports zero completed CUDA launches.
+
+## Optional C driver adapter
+
+The adapter in `cuda/driver.h` targets 64-bit little-endian Linux. It has no
+server integration in this change. Its build-time generator `cuda/embed.py`
+compiles the source bytes matching SHA-256
+`6f7530f0d378cd50a08699dd7e0b1d3ddc71c0857769b65fab52099a0e7b8d63`.
+Use a fresh private include directory and trusted toolchain and driver paths.
+
+```sh
+python3 cuda/embed.py build/cuda-include
+# Compile the calling C translation unit with the following options.
+# -DLINFER_ENABLE_CUDA -Ibuild/cuda-include -ldl
+python3 -B tests/cuda_driver.py
+```
+
+Record the generated PTX digest alongside the executable hash. No PTX file
+or kernel name is chosen at runtime. The adapter opens `libcuda.so.1` only
+on explicit initialization. The application must reserve driver context,
+JIT, module and allocator overhead separately from the device slab.
+
+### Ownership and call sequence
+
+1. Zero-initialize one `LinferCuda` per model. The caller serializes every
+   operation, including the interval between a lookup and the corresponding
+   projection. `linfer_cuda_open(&c, budget)` creates a private context on
+   visible device 0, loads the embedded projection and allocates one device
+   slab. The budget in bytes must be a multiple of four and at least 1228,
+   the size of one HQ2 tile plus scratch for one row, group and token.
+2. Hold an immutable bank lease with a nonzero generation-tagged ID. Validate
+   the bank range and the host buffer sizes against the contract above.
+   `linfer_cuda_cached(&c, bank, off, bytes, rows, groups, tokens)` returns
+   nonzero only if the packed bytes at bank-relative offset `off` remain
+   resident with room for this call's scratch. On a hit the caller may skip
+   the read and pass a null weight pointer.
+3. Call `linfer_cuda_project(&c, bank, off, w, bytes, xq, xs, bias, y, bits,
+   rows, groups, tokens)`. The adapter requires the exact packed weight byte
+   count. It pushes its own context for dispatch and pops it before returning.
+   Successful calls synchronize and copy the output to the host. A larger
+   batch or new weight can evict recently appended entries. At most 2048
+   entries occupy the low end of the slab. The high end holds
+   `tokens × (72 × groups + 4 × rows)` bytes of scratch. No device allocation
+   occurs in the projection path.
+4. Call `linfer_cuda_invalidate(&c, bank)` before reusing a bank identity,
+   even on generation wrap. This removes its keys. Internal gaps become
+   available again as the tail shrinks. Close the model with
+   `linfer_cuda_close(&c)`. Destruction of the private CUDA context releases
+   its module and slab. Check the close result before discarding the handle.
+
+Open, project and close return zero or a positive errno. Invalid arguments
+return `EINVAL`, reopening a live session returns `EBUSY`, and unavailable
+drivers or symbols return `ENODEV` or `ENOSYS`. A projection that cannot fit
+returns `ENOSPC` before any dispatch. Missing weights on a cache miss return
+`ENOENT`. On driver failure, discard output, retain the first `error_op` and
+`error_code` and close the failed session before reuse. No CPU fallback occurs
+inside this adapter. Counters survive close until the next open. `stats` counts
+successful weight uploads and cache hits, successful transfers by byte type,
+submitted launches and completions through successful output copy.
+
+### Evidence
+
+`tests/cuda_driver.py` compares the embedded PTX digest with the offline probe
+and pipes the same 16 native fixtures to `tests/cuda_driver.c`. The loader in
+the test resolves symbols in the executable itself. The mock consumes the
+launch arguments, checks bounds and uses serial lane math. Repeating an
+identical projection with a null weight pointer must reproduce the native
+output with one upload and one hit. A changed bank generation misses. Tests
+cover exact-fit and insufficient budgets, invalidation, eviction and injected
+module, allocation, copy, launch and synchronization failures. These tests do
+not verify the actual CUDA ABI, JIT, context lifetime or kernel execution.
