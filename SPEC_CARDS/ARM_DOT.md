@@ -1,6 +1,6 @@
 # ARM64 dot products for packed projections
 
-Base `ca20c89d743f9b5c0262dbdf4885dbab535344e0`. Applies to the GEMM dispatcher in
+Base `23b210e05613d73cf98395aa7306755f67516fd0`. Applies to the GEMM dispatcher in
 `c/linfer_host_shim.c`, the reduction proof in `LeanInfer/Proofs/SwizzleProofs.lean`,
 the audit in `LeanInfer/Proofs/AxiomAudit.lean` and the native test in `tests/arm_dot.c`.
 
@@ -22,7 +22,20 @@ sums 16 products, bounded in absolute value by 30,720. The horizontal sum
 is bounded by 122,880 and fits signed int32. Scaling, bias, order of
 accumulation over groups, Hadamard handling and the public ABI stay unchanged.
 
+HQ8 collects two columns of eight plane bytes in each vector. In each
+64-bit lane, three masked exchanges transpose the eight-by-eight bit
+matrix. The column byte is split into its low seven bits and either 0 or
+64 for the high bit. Two signed dot products and a doubling of the second
+recover the unsigned dot. The reconstructed group sum has magnitude at
+most 64 × 255 × 128 = 2,088,960, within int32 and exactly representable in
+float32. The original activation bias is applied after reconstruction.
+
 ## Evidence and limits
+
+`hq8_transpose_basis` checks each of 64 individual basis bits under the three
+mask exchanges. `hq8_split_product` proves the scalar split identity for all
+byte values and signed integer activations. These lemmas do not verify the
+SIMD lookup or arbitrary combinations of bits in the compiled implementation.
 
 `sdot64_reduction` proves that the four-lane sum of four blocks of four
 integer products per lane equals the sequential sum of all 64 products.
@@ -33,7 +46,7 @@ Run `bash tests/arm_dot.sh` on a Linux ARM64 host with dot-product support
 and Lean headers. An unsupported machine exits 77. The fixture compares
 every output byte against the existing dispatcher with SDOT disabled,
 including 1–18 tokens, 67 rows across three shards, high and low levels,
-activation extrema and the HQ8 fallback. It also checks the timed cases.
+activation extrema and HQ8 bit-plane transposition. It also checks the timed cases.
 Use `bash tests/arm_dot.sh --bench` to print paired JSON lines after one
 warmup pair. The two paths alternate order. Use the same CPU affinity
 and record host identity, compiler flags and competing load with the data.

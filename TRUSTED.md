@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 1954 lines, fnv1a64=0xb053fa19465ad6f1
+`c/linfer_host_shim.c`, 2010 lines, fnv1a64=0x2d3141aa4e7650c8
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -116,7 +116,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
   `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
   On ARM64 Linux and Android the hardware capability bit ASIMDDP enables a separate SDOT
-  path for HQ2, HQ3 and HQ4. Other ARM64 platforms require compile-time dot-product support.
+  path for HQ2, HQ3, HQ4 and HQ8. Other ARM64 platforms require compile-time dot-product support.
   This path expands bit planes or nibbles in registers and accumulates signed 32-bit lanes.
   `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
   `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
@@ -150,7 +150,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Standalone host test fixture
 
-`tests/arm_dot.c`, 83 lines, fnv1a64=0x9ab7f71670e18550
+`tests/arm_dot.c`, 83 lines, fnv1a64=0x9ae49ed5ea82770f
 
 `tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The test binary never links into the runtime.
 
@@ -167,7 +167,7 @@ resident output parity, forced contention, eviction, read failure and cleanup.
 ## Axiom-audit modules
 
 `LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
-`LeanInfer/Proofs/AxiomAudit.lean`, 138 lines, fnv1a64=0x33cb7ab1cd1ba33d
+`LeanInfer/Proofs/AxiomAudit.lean`, 140 lines, fnv1a64=0x39948d412645a8d5
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
   `LeanInfer.*` constant) and the hand-listed theorem audit.
