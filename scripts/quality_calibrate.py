@@ -73,6 +73,22 @@ class Routed:
         self.k = cfg.num_experts_per_tok
         self.counts = torch.zeros(cfg.num_experts, dtype=torch.long)
         self.sums = torch.zeros(cfg.num_experts, cfg.hidden_size, dtype=torch.float64)
+        self.down_counts = torch.zeros_like(self.counts)
+        self.down = torch.zeros(cfg.num_experts, cfg.moe_intermediate_size, dtype=torch.float64)
+
+    def record_down(self, experts, args):
+        # Replay the eager expert's gate/up in its original dtype and row order.
+        # Use the actual expert inputs rather than recomputing router decisions.
+        x, ids, _ = args
+        if ids.shape != (len(x), self.k) or ids.dtype != torch.long:
+            raise ValueError("unexpected expert inputs")
+        mask = torch.nn.functional.one_hot(ids, len(self.counts)).permute(2, 1, 0)
+        for e in ids.unique().tolist():
+            _, rows = torch.where(mask[e])
+            gate, up = torch.nn.functional.linear(x[rows], experts.gate_up_proj[e]).chunk(2, dim=-1)
+            inputs = squares(experts.act_fn(gate) * up)
+            self.down_counts[e] += len(inputs)
+            self.down[e] += inputs.sum(dim=0)
 
     def record(self, module, args, outputs):
         x2 = squares(args[0])
@@ -125,14 +141,19 @@ def calibrate(cfg, weights, device, tokens, width, path):
             prefix = f"{qs.PREFIX}layers.{i}."
             layer = qs.decoder(cfg, weights, device, i)
             routes = Routed(cfg)
-            with observe(layer, prefix, len(tokens), writer), layer.mlp.gate.register_forward_hook(routes.record):
+            with (observe(layer, prefix, len(tokens), writer),
+                  layer.mlp.gate.register_forward_hook(routes.record),
+                  layer.mlp.experts.register_forward_pre_hook(routes.record_down)):
                 for j, kwargs in enumerate(args):
                     states[j] = layer(states[j], **kwargs)
             if int(routes.counts.sum()) != len(tokens) * cfg.num_experts_per_tok:
                 raise ValueError("missing expert routes")
+            if not torch.equal(routes.down_counts, routes.counts):
+                raise ValueError("expert down-projection counts disagree with router")
             counts.append(routes.counts.tolist())
             for e, count in enumerate(counts[-1]):
                 writer.add(f"{prefix}mlp.experts.{e}.gate_up_proj", count, routes.sums[e])
+                writer.add(f"{prefix}mlp.experts.{e}.down_proj", count, routes.down[e])
             del routes, layer
             print(f"calibrated {i + 1}/{cfg.num_hidden_layers}", file=sys.stderr, flush=True)
 
@@ -142,8 +163,13 @@ def calibrate(cfg, weights, device, tokens, width, path):
         weights.assign(mixer, prefix, device)
         with observe(mixer, prefix, len(tokens), writer):
             head = torch.zeros(cfg.hidden_size, dtype=torch.float64)
+            rows = 0
             for x in states:
-                head += squares(mixer(x)).sum(dim=0)
+                x2 = squares(mixer(x))
+                rows += len(x2)
+                head += x2.sum(dim=0)
+            if rows != len(tokens):
+                raise ValueError("incomplete lm_head input rows")
             writer.add("lm_head.weight", len(tokens), head)
         writer.finish()
     return dict(entries=len(writer.names), expert_counts=counts)

@@ -72,12 +72,19 @@ class CalibrationTest(unittest.TestCase):
         for value in (float("inf"), float("nan"), -1, 1e100):
             with self.assertRaises(ValueError):
                 data.add("bad", 1, torch.tensor([value], dtype=torch.float64))
+        with self.assertRaises(ValueError):
+            data.add("unobserved", 0, torch.ones(3))
         data.add("empty", 0, torch.zeros(3))
         with self.assertRaises(ValueError):
             data.add("empty", 1, torch.ones(3))
 
     def test_invalid_routes(self):
         routes = cal.Routed(tiny_config())
+        for logits, weights, ids in [(float("nan"), 1., [0, 1]), (0., float("inf"), [0, 1]),
+                                     (0., 1., [0., 1.])]:
+            with self.assertRaises(ValueError):
+                routes.record(None, [torch.ones(1, 32)], (torch.full((1, 4), logits),
+                              torch.full((1, 2), weights), torch.tensor([ids])))
         for ids in ([0, 0], [1, 4], [-1, 2], [0]):
             with self.assertRaises(ValueError):
                 routes.record(None, [torch.ones(1, 32)], (torch.zeros(1, 4), torch.ones(1, 2), torch.tensor([ids])))
@@ -105,8 +112,18 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(len(entries), stats["entries"])
         for total in stats["expert_counts"]:
             self.assertEqual(sum(total), len(tokens) * cfg.num_experts_per_tok)
-        for start in [0, 32]:
-            model(torch.tensor([tokens[start:start+32]]), use_cache=False)
+        # Independently observe the actual F.linear calls on down-projection slices.
+        linear = torch.nn.functional.linear
+        slices = {w.data_ptr(): [] for w in layer.mlp.experts.down_proj}
+
+        def capture(x, weight, *args, **kwargs):
+            if weight.data_ptr() in slices:
+                slices[weight.data_ptr()].append(x)
+            return linear(x, weight, *args, **kwargs)
+
+        with patch.object(torch.nn.functional, "linear", capture):
+            for start in [0, 32]:
+                model(torch.tensor([tokens[start:start+32]]), use_cache=False)
         prefix = qs.PREFIX + "layers.0."
         for key, xs in [(prefix + "linear_attn.in_proj_qkv.weight", seen), ("lm_head.weight", hidden)]:
             count, sums = entries[key]
@@ -118,6 +135,14 @@ class CalibrationTest(unittest.TestCase):
             self.assertEqual(count, len(rows))
             self.assertEqual(count, stats["expert_counts"][0][e])
             self.assertTrue(torch.equal(sums, rows.double().square().sum(dim=0).float()))
+            n, down = entries[f"{prefix}mlp.experts.{e}.down_proj"]
+            self.assertEqual(n, count)
+            actual = slices[layer.mlp.experts.down_proj[e].data_ptr()]
+            self.assertEqual(sum(map(len, actual)), count)
+            expected = torch.zeros(cfg.moe_intermediate_size, dtype=torch.float64)
+            for x in actual:
+                expected += x.double().square().sum(0)
+            self.assertTrue(torch.equal(down, expected.float()))
 
 
 if __name__ == "__main__":
