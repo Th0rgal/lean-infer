@@ -664,6 +664,25 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
     let rtPre ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false
     try
       let (toksW1, statsW1) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+      let profile ← OpProfile.create
+      let diagnostic := { rtPre with profile? := some profile }
+      let (profiled, _) ← diagnostic.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
+      let snapshot ← profile.totals.get
+      let seen (name : String) (calls rows : Nat) := snapshot.entries.any fun r =>
+        r.name == name && r.calls == calls && r.rows == rows && r.totalNs >= r.maxNs
+      results := results.push (← check "operation profile preserves tokens and separates prefill from decode" (
+        rtPre.profile?.isNone && profiled == toksW1 && snapshot.dropped == 0 &&
+        seen "prefill.layer.0" 2 5 && seen "prefill.ple.b.1.ple" 2 5 &&
+        seen "prefill.recurrent.b.0.dn" 2 5 && seen "prefill.qsa.b.1.sa" 2 5 &&
+        seen "decode.routed.b.0.moe" 4 4 && seen "decode.hyper.b.1.ahc" 4 4 &&
+        seen "decode.gemm.lm_head" 4 4 && seen "prefill.gemm.lm_head" 1 1))
+      results := results.push (← check "operation report is separate and cannot overwrite a prior run" (←
+        IO.FS.withTempDir fun tmp => do
+          let output := tmp / "ops.json"
+          profile.writeNew output
+          let rejected ← fails (profile.writeNew output)
+          let text ← IO.FS.readFile output
+          return rejected && text == snapshot.toJson ++ "\n"))
       let (toksW4, statsW4) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
       results := results.push (← check "draft telemetry excludes anchors and counts rejected predictions" (
         statsW1.mtpDrafted == 0 && statsW4.mtpDrafted >= 3 &&
@@ -870,6 +889,14 @@ def runOn (dir path shortPath : System.FilePath) : IO Bool := do
   results := results ++ (← serveChecks)
   results := results ++ (← cdspChecks)
   results := results ++ (← tokenizerChecks)
+  let mut totals : OpTotals := {}
+  for i in [:4096] do
+    totals := totals.add (toString i) 1 2
+  totals := (((totals.add "overflow" 1 2).add "0" 3 4).add "0" 1 (2^63)).add "bad\"" 1 1
+  results := results.push (← check "operation profile caps distinct keys and retains existing aggregates" (
+    totals.dropped == 3 && totals.size == 4096 && totals.entries.length == 4096 &&
+    totals.entries.any fun r => r.name == "0" && r.calls == 2 && r.rows == 4 &&
+      r.totalNs == 6 && r.maxNs == 4))
   results := results ++ (← runtimeChecks dir)
   let passed := results.filter id |>.size
   IO.println s!"[linfer-host-test] {passed}/{results.size} checks passed"

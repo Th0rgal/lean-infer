@@ -5,7 +5,8 @@ import LeanInfer.Host.Serve
 
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
   [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH.linfer] [--engram PATH.hqpage]
-  [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]]
+  [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] [--op-profile NEW_FILE]
+  [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]]
   [--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]`
 
 Binds `127.0.0.1:8090` unless `--host` / `--port` say otherwise. When `--model` is supplied, opens
@@ -58,7 +59,7 @@ def defaultCdspUri : String :=
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] " ++
-  "[--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
+  "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
   "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
@@ -182,6 +183,25 @@ def main (args : List String) : IO UInt32 := do
   if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
     IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
 
+  let profileFlag := "--op-profile"
+  let profilePath? ← match optStringArg args profileFlag with
+    | .ok v => pure (v.map System.FilePath.mk)
+    | .error msg => IO.eprintln msg; return 1
+  if args.count profileFlag > 1 || args.any (·.startsWith (profileFlag ++ "=")) then
+    IO.eprintln "[linfer-serve] use --op-profile NEW_FILE once"; return 1
+  let profile? ← match profilePath? with
+    | none => pure none
+    | some path =>
+      if modelPath?.isNone || tuneOut?.isSome || (pplPath?.isNone && maxReq == 0) then
+        IO.eprintln "[linfer-serve] --op-profile requires --model and --ppl-eval or positive --max-requests, without --tune-out"
+        return 1
+      if path.toString.isEmpty || (← path.pathExists) then
+        IO.eprintln "[linfer-serve] --op-profile requires a new file"; return 1
+      pure (some (← OpProfile.create))
+  let saveProfile : IO Unit := do
+    if let some profile := profile? then
+      if let some path := profilePath? then profile.writeNew path
+
   let tok? ← match tokPath? with
     | some p =>
       try pure (some (← loadQwen4Tokenizer p))
@@ -203,7 +223,7 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"[linfer-serve] loading model={mp} engram={engramPath?.getD "none"} paged_moe={pagedMoe} cdsp_h64={h64}"
         let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB cacheMiB
         IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
-        pure (some rt)
+        pure (some { rt with profile? })
 
     try
       if let some pplPath := pplPath? then
@@ -220,6 +240,7 @@ def main (args : List String) : IO UInt32 := do
         let ppl ← rt.evalPerplexity evalIds 64 pplWin traceDir
         let t1 ← IO.monoMsNow
         IO.println s!"[linfer-serve] PPL={ppl} tokens={evalIds.size} window={pplWin} elapsed_ms={t1 - t0}"
+        saveProfile
         return 0
 
       if let some outJsonPath := tuneOut? then
@@ -245,6 +266,7 @@ def main (args : List String) : IO UInt32 := do
       let bound ← serveBound host port.toUInt16
         { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt? } maxReq
       IO.println s!"[linfer-serve] served on {bound}"
+      saveProfile
       return 0
     finally
       if let some rt := rt? then

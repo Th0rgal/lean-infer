@@ -7,6 +7,7 @@ import LeanInfer.Host.OdirectFfi
 import LeanInfer.Host.EngramIo
 import LeanInfer.Host.CdspFastrpc
 import LeanInfer.Host.Tokenizer
+import LeanInfer.Host.OpProfile
 
 /-!
 # End-to-End `.linfer` Qwen4-35B-A3B + 20B Engram + `blk.40` MTP Runtime
@@ -312,6 +313,7 @@ structure Qwen4Runtime where
   pleTables  : PleHashTables
   hasMtp     : Bool
   smallCache : Array (String × Array Float × ByteArray)
+  profile?   : Option OpProfile := none
 
 instance : Inhabited Qwen4Runtime where
   default := {
@@ -327,6 +329,18 @@ instance : Inhabited Qwen4Runtime where
   }
 
 namespace Qwen4Runtime
+
+private def profilePhase (rt : Qwen4Runtime) (phase : String) : Qwen4Runtime :=
+  match rt.profile? with
+  | none => rt
+  | some p => { rt with profile? := some { p with phase } }
+
+@[inline] private def tic (rt : Qwen4Runtime) : BaseIO Nat :=
+  if rt.profile?.isSome then IO.monoNanosNow else pure 0
+
+@[inline] private def toc (rt : Qwen4Runtime) (start rows : Nat) (kind : String)
+    (name : String := "") : BaseIO Unit := do
+  if let some p := rt.profile? then p.finish start rows kind name
 
 private def lookupBankHandle? (bankIds : Array (Nat × UInt64)) (bid : Nat) : Option UInt64 :=
   (bankIds.find? (fun p => p.1 == bid)).map (·.2)
@@ -639,9 +653,13 @@ private def runGemmEntryBa (rt : Qwen4Runtime) (t : LinferTensorEntry) (extraOff
 private def runGemmBa (rt : Qwen4Runtime) (name : String) (mTokens : Nat) (xBa : ByteArray) : IO ByteArray := do
   let some t := rt.tensorMap.get? name
     | throw (IO.userError s!"Qwen4Runtime: missing weight tensor `{name}`")
-  runGemmEntryBa rt t 0 t.rows mTokens xBa
+  let start ← rt.tic
+  let out ← runGemmEntryBa rt t 0 t.rows mTokens xBa
+  rt.toc start mTokens "gemm" name
+  return out
 
 private def embedTokensBa (rt : Qwen4Runtime) (tokIds : Array Nat) (repCount : Nat := 1) : IO ByteArray := do
+  let start ← rt.tic
   let some t := rt.tensorMap.get? "tok_embd"
     | throw (IO.userError "Qwen4Runtime: missing `tok_embd`")
   let some bh := lookupBankHandle? rt.bankIds t.bankId
@@ -654,6 +672,7 @@ private def embedTokensBa (rt : Qwen4Runtime) (tokIds : Array Nat) (repCount : N
       t.rows.toUInt32 t.cols.toUInt32 t.hadBlock.toUInt32 clamped.toUInt32
     for _ in [:repCount] do
       out := out ++ ba
+  rt.toc start tokIds.size "embedding"
   return out
 
 @[inline] private def sigmoidF (x : Float) : Float := 1.0 / (1.0 + Float.exp (-x))
@@ -706,6 +725,7 @@ private def applyHalfSplitRope (vec cosHalf sinHalf : Array Float) (ropeDim : Na
 private def forwardHyperConn (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
     (hyperBa : ByteArray) (useCombine : Bool) : IO (ByteArray × ByteArray) := do
   let d := rt.dims
+  let start ← rt.tic
   let normWBa ← getSmallBa rt s!"{pfx}.norm"
   let normedBa ← hyperOp 0 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
     d.rmsEps hyperBa normWBa ByteArray.empty
@@ -715,9 +735,8 @@ private def forwardHyperConn (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let upBa ← runGemmBa rt s!"{pfx}.up" mTokens downActBa
   let mixedBa ← hyperOp 1 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32
     0.0 normedBa upBa ByteArray.empty
-  if !useCombine then
-    return (mixedBa, ByteArray.empty)
-  let injBa ← runGemmBa rt s!"{pfx}.inj" mTokens normedBa
+  let injBa ← if useCombine then runGemmBa rt s!"{pfx}.inj" mTokens normedBa else pure ByteArray.empty
+  rt.toc start mTokens "hyper" pfx
   return (mixedBa, injBa)
 
 private def applyHyperInjectBa (d : Qwen4RuntimeDims) (mTokens : Nat) (hyperBa branchBa injBa : ByteArray) :
@@ -731,6 +750,7 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
   let d := rt.dims
   let mTokens := tokIds.size
   let hcW := d.hcCount * d.hiddenDim
+  let start ← rt.tic
   let some sh := rt.engram? | throw (IO.userError "Qwen4Runtime: missing Engram shard in PLE")
   let pleDim := (d.pleNgramSize - 1) * d.pleHeadsPerN * 128
   let mut p2 := st.prevTokens.getD 0 d.eosTokenId
@@ -747,8 +767,9 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
     embFlat := embFlat ++ flat.extract 0 d.hiddenDim
     p2 := p1
     p1 := cur
-  let embBa := floatsToByteArray embFlat
   let pfx := s!"b.{l}.ple"
+  rt.toc start mTokens "engram" pfx
+  let embBa := floatsToByteArray embFlat
   let kProjBa ← runGemmBa rt s!"{pfx}.k_proj" mTokens embBa
   let vProjFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.v_proj" mTokens embBa)
   let nKeyWBa ← getSmallBa rt s!"{pfx}.n_key"
@@ -786,12 +807,14 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
   let newHist := convAndHist.extract convBytes convAndHist.size
   let sum1 ← hyperOp 5 mTokens.toUInt32 1 hcW.toUInt32 0.0 hyperBa gvBa ByteArray.empty
   let outHyperBa ← hyperOp 5 mTokens.toUInt32 1 hcW.toUInt32 0.0 sum1 convOutBa ByteArray.empty
+  rt.toc start mTokens "ple" pfx
   return (outHyperBa, { prevTokens := #[p2, p1], convHist := newHist })
 
 /-- Gated DeltaNet (`Qwen4MoeTextGatedDeltaNet`, `modeling_qwen4_moe.py:384-644`). -/
 private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
     (xBa : ByteArray) (st : DeltaNetLayerState) : IO (ByteArray × DeltaNetLayerState) := do
   let d := rt.dims
+  let start ← rt.tic
   let keyDim := d.numKHeads * d.linHeadDim
   let valDim := d.numVHeads * d.linHeadDim
   let convDim := 2 * keyDim + valDim
@@ -810,12 +833,15 @@ private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let convOutBa := convAndHist.extract 0 convOutBytes
   let newHist := convAndHist.extract convOutBytes convAndHist.size
 
+  let core ← rt.tic
   let stepBa ← deltanetStep mTokens.toUInt32 d.numKHeads.toUInt32 d.numVHeads.toUInt32
     d.linHeadDim.toUInt32 d.rmsEps convOutBa aBa bBa zBa aLogBa dtBiasBa normWBa st.recState
+  rt.toc core mTokens "recurrent" pfx
   let coreBytes := mTokens * valDim * 4
   let coreBa := stepBa.extract 0 coreBytes
   let nextRecBa := stepBa.extract coreBytes stepBa.size
   let outBa ← runGemmBa rt s!"{pfx}.out" mTokens coreBa
+  rt.toc start mTokens "deltanet" pfx
   return (outBa, { convHist := newHist, recState := nextRecBa })
 
 /-- Rank complete compression groups. The partial tail has a separate
@@ -854,6 +880,7 @@ private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Na
   let d := rt.dims
   let hd := d.attnHeadDim
   let kvTot := d.numKvHeads * hd
+  let start ← rt.tic
   let qgBa ← runGemmBa rt s!"{pfx}.q" mTokens xBa
   let kFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.k" mTokens xBa)
   let vBa ← runGemmBa rt s!"{pfx}.v" mTokens xBa
@@ -932,10 +959,13 @@ private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Na
         let vis := qsaVisible chosen d.idxCompress curLen p
         maskBytes := maskBytes.push (if vis then 1 else 0)
 
+  let core ← rt.tic
   let attnBa ← qsaAttend mTokens.toUInt32 d.numQHeads.toUInt32 d.numKvHeads.toUInt32
     hd.toUInt32 d.ropeDim.toUInt32 totKv.toUInt32 d.rmsEps
     qgBa qNormBa (floatsToByteArray cosSinFlat) kCache vCache maskBytes
+  rt.toc core mTokens "attend" pfx
   let outBa ← runGemmBa rt s!"{pfx}.o" mTokens attnBa
+  rt.toc start mTokens "qsa" pfx
   return (outBa, { seqLen := totKv, kCache, vCache, idxTail, idxKComp })
 
 /-- Sparse Top-K MoE + Sigmoid-Gated Shared Expert (`modeling_qwen4_moe.py:664-744`). -/
@@ -945,6 +975,7 @@ private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let h := d.hiddenDim
   let si := d.sharedInterm
   let ei := d.moeInterm
+  let start ← rt.tic
   let shGBa ← runGemmBa rt s!"{pfx}.sh_g" mTokens xBa
   let shUBa ← runGemmBa rt s!"{pfx}.sh_u" mTokens xBa
   let shMidBa ← hyperOp 4 mTokens.toUInt32 1 si.toUInt32 0.0 shGBa shUBa ByteArray.empty
@@ -962,10 +993,14 @@ private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let fmtTag := quantFormatToTag tGu.fmt
   if tGu.fmt != tDn.fmt || tGu.hadBlock != tDn.hadBlock || fmtTag > 3 then
     throw (IO.userError s!"Qwen4Runtime: unsupported expert format mismatch in `{pfx}`")
-  moeRouted guBh tGu.inBankOffset.toUInt64 dnBh tDn.inBankOffset.toUInt64
+  let routed ← rt.tic
+  let out ← moeRouted guBh tGu.inBankOffset.toUInt64 dnBh tDn.inBankOffset.toUInt64
     fmtTag.toUInt32 tGu.hadBlock.toUInt32 mTokens.toUInt32 h.toUInt32
     d.numExperts.toUInt32 d.topK.toUInt32 ei.toUInt32
     xBa rLogitsBa shOutBa shGateBa
+  rt.toc routed mTokens "routed" pfx
+  rt.toc start mTokens "moe" pfx
+  return out
 
 /-! ## Full 40-Layer Forward Pass, `blk.40` MTP Speculative Decode, & WikiText-2 PPL -/
 
@@ -999,6 +1034,7 @@ private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Q
   let startPos := cache0.seqLen
 
   for l in [:d.numLayers] do
+    let layerStart ← rt.tic
     if d.pleLayerIdx? == some l then
       let (h1, p1) ← forwardPle rt l tokIds hyperBa pleSt engramWorkers
       hyperBa := h1
@@ -1018,6 +1054,7 @@ private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Q
     let (mlpInBa, mlpInjBa) ← forwardHyperConn rt s!"b.{l}.mhc" mTokens hyperBa true
     let mlpOutBa ← forwardMoe rt s!"b.{l}.moe" mTokens mlpInBa
     hyperBa ← applyHyperInjectBa d mTokens hyperBa mlpOutBa mlpInjBa
+    if let some p := rt.profile? then p.finish layerStart mTokens "layer" (toString l)
     if let some dir := traceDir then appendTrace (layerFile dir l) hyperBa
 
   let lastHyperBa := hyperBa.extract ((mTokens - 1) * hyperStepBytes) (mTokens * hyperStepBytes)
@@ -1054,6 +1091,7 @@ private def mtpWarmBatch (rt : Qwen4Runtime) (nextToks : Array Nat) (prevHypersB
   let hyperStepBytes := d.hcCount * h * 4
   let m := min nextToks.size (prevHypersBa.size / max hyperStepBytes 1)
   if m == 0 then return mtpQsa0
+  let start ← rt.tic
   let embBa ← embedTokensBa rt (nextToks.extract 0 m) 1
   let nEmbWBa ← getSmallBa rt "mtp.n_emb"
   let nHidWBa ← getSmallBa rt "mtp.n_hid"
@@ -1065,6 +1103,7 @@ private def mtpWarmBatch (rt : Qwen4Runtime) (nextToks : Array Nat) (prevHypersB
   let hyperBa ← hyperOp 5 m.toUInt32 d.hcCount.toUInt32 h.toUInt32 0.0 hidProjBa embProjBa ByteArray.empty
   let (attnInBa, _) ← forwardHyperConn rt "mtp.l.ahc" m hyperBa false
   let (_, mtpQsa1) ← forwardQsa rt "mtp.l.sa" mtpQsa0.seqLen m attnInBa mtpQsa0
+  rt.toc start m "mtp_warm"
   return mtpQsa1
 
 /-- One `blk.40` MTP (`mtp.*`) draft step (`mtp.go:75-100`). -/
@@ -1072,6 +1111,7 @@ def mtpDraftOne (rt : Qwen4Runtime) (pos curTok : Nat) (prevHyperBa : ByteArray)
     (mtpQsa0 : QsaLayerState) : IO (Nat × ByteArray × QsaLayerState) := do
   let d := rt.dims
   let h := d.hiddenDim
+  let start ← rt.tic
   let embBa ← embedTokensBa rt #[curTok] 1
   let nEmbWBa ← getSmallBa rt "mtp.n_emb"
   let nHidWBa ← getSmallBa rt "mtp.n_hid"
@@ -1089,6 +1129,7 @@ def mtpDraftOne (rt : Qwen4Runtime) (pos curTok : Nat) (prevHyperBa : ByteArray)
   let (sampleBa, _) ← forwardHyperConn rt "mtp.mix" 1 hyperBa false
   let logitsBa ← runGemmBa rt "lm_head" 1 sampleBa
   let bestIds ← argmaxBatchBa d.vocabSize 1 logitsBa
+  rt.toc start 1 "mtp_draft"
   return (bestIds[0]!, hyperBa, mtpQsa1)
 
 /-- Telemetry receipt for one `generateTokens` call. -/
@@ -1115,6 +1156,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     IO (List Nat × RuntimeGenStats) := do
   rt.trimExpertCaches
   let d := rt.dims
+  let rt := rt.profilePhase "prefill"
   let pIds : Array Nat := if promptIds.isEmpty then #[d.eosTokenId] else promptIds.map (·.toNat)
   let isStop (id : Nat) : Bool :=
     match tok? with
@@ -1163,6 +1205,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
   if publishTelemetry then
     telemetrySet 2 0 prevTelem.tokensGenerated.toUInt32
 
+  let rt := rt.profilePhase "decode"
   let firstIds ← argmaxBatchBa d.vocabSize 1 lastLogitsBa
   let firstTok := firstIds[0]!
   if isStop firstTok then
@@ -1210,6 +1253,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
         mQsa := qNext
         dTok := pred
       let savedCache := cache
+      let verifyStart ← rt.tic
       let (lgAllBa, hypAll, cFull) ← rt.forwardBatch draftChain cache (computeAllLogits := true) engramWorkers
       let targetPredsArr ← argmaxBatchBa d.vocabSize w lgAllBa
       let targetPreds := targetPredsArr.toList
@@ -1218,6 +1262,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
       let stepEmitted : List Nat := match verifyMtpDraft tree draftChain.toList targetPreds with
         | some r => r.emittedTokens
         | none => [targetPreds.headD d.eosTokenId]
+      rt.toc verifyStart w "mtp_verify"
       let nAcc := stepEmitted.length
       acceptedExtra := acceptedExtra + (nAcc - 1)
 
@@ -1227,11 +1272,13 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
         let mQsaFull ← rt.mtpWarmBatch (draftChain.extract 1 w) (hypAll.extract 0 ((w - 1) * hyperStepBytes)) mQsaFirstSnap
         cache := { cFull with mtpQsa := mQsaFull }
       else
+        let rollbackStart ← rt.tic
         let (hypRolled, cRolled) ← rt.forwardBackbone (draftChain.extract 0 nAcc) savedCache engramWorkers
         let mQsaRolled ←
           if nAcc ≤ 1 then pure mQsaFirstSnap
           else rt.mtpWarmBatch (draftChain.extract 1 nAcc) (hypRolled.extract 0 ((nAcc - 1) * hyperStepBytes)) mQsaFirstSnap
         cache := { cRolled with mtpQsa := mQsaRolled }
+        rt.toc rollbackStart nAcc "mtp_rollback"
 
       let mut hitStop := false
       for tok in stepEmitted do
@@ -1274,6 +1321,7 @@ private def checkedPpl (nllSum : Float) (count : Nat) : IO Float := do
     left context. For shorter sequences, scores all `tokenIds.size - 1` next-token transitions. -/
 def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 64)
     (contextWindow : Nat := 512) (traceDir : Option System.FilePath := none) : IO Float := do
+  let rt := rt.profilePhase "ppl"
   rt.trimExpertCaches
   if tokenIds.size < 2 then
     throw (IO.userError "evalPerplexity requires at least 2 tokens")
