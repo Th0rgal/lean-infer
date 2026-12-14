@@ -484,6 +484,18 @@ private def readMemAvailableMiB : IO (Option Nat) := do
     | none,   some b => some b
     | none,   none   => none
 
+private def routedPairNames (layers i : Nat) : String × String :=
+  let pfx := if i == layers then "mtp.l.moe" else s!"b.{i}.moe"
+  (pfx ++ ".exp_gu", pfx ++ ".exp_dn")
+
+/-- Classify by exact runtime lookup keys. A bank may hold just one side of a pair.
+    Shared experts, routers, unknown names and empty banks stay preload candidates. -/
+def routedExpertBank (layers bank : Nat) (tensors : List LinferTensorEntry) : Bool :=
+  let names := (List.range (layers + 1)).flatMap fun i =>
+    let (gu, dn) := routedPairNames layers i
+    [gu, dn]
+  expertOnlyBank tensors (·.bankId == bank) (fun t => names.contains t.name)
+
 /-- Cache shares are assigned only to paged pairs. Heterogeneous pair sizes
     within one bank fall back to ordinary reads on a size mismatch. -/
 private def enableExpertCaches (dims : Qwen4RuntimeDims) (tmap : TensorEntryMap)
@@ -494,9 +506,9 @@ private def enableExpertCaches (dims : Qwen4RuntimeDims) (tmap : TensorEntryMap)
   let count := dims.numExperts
   if count == 0 then return #[]
   for i in [:dims.numLayers + 1] do
-    let pfx := if i == dims.numLayers then "mtp.l.moe" else s!"b.{i}.moe"
-    let some gu := tmap.get? (pfx ++ ".exp_gu") | continue
-    let some dn := tmap.get? (pfx ++ ".exp_dn") | continue
+    let (guName, dnName) := routedPairNames dims.numLayers i
+    let some gu := tmap.get? guName | continue
+    let some dn := tmap.get? dnName | continue
     let some h := lookupBankHandle? paged gu.bankId | continue
     if (lookupBankHandle? paged dn.bankId).isNone || eligible.any (·.1 == gu.bankId) then continue
     if gu.byteLen % count != 0 || dn.byteLen % count != 0 then continue
@@ -527,7 +539,10 @@ private def trimExpertCaches (rt : Qwen4Runtime) : IO Unit := do
 /-- Open a `.linfer` v2 model. A PLE layer requires its matching `HQ_PAGE` Engram shard. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
     (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false)
-    (preloadLimitMiB : Option Nat := none) (expertCacheMiB : Nat := 0) : IO Qwen4Runtime := do
+    (preloadLimitMiB : Option Nat := none) (expertCacheMiB : Nat := 0)
+    (pageExpertBanks : Bool := false) : IO Qwen4Runtime := do
+  if pageExpertBanks && (pagedMoe || preloadLimitMiB.isNone) then
+    throw (IO.userError "expert-only paging requires a cumulative preload limit and excludes paged-moe")
   if expertCacheMiB > 0 && preloadLimitMiB.isNone then
     throw (IO.userError "expert cache requires a cumulative preload limit")
   let fd ← odirectOpen modelPath
@@ -583,7 +598,9 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     for b in manifest.banks do
       if b.hostFileOffset + b.totalBytes > fileSize then
         throw (IO.userError s!"Qwen4Runtime: bank {b.bankId} exceeds file size")
-      let forcePaged := pagedMoe && (b.residency == .pagedOdirectRing || b.bankId > 0)
+      let forceExpert := pageExpertBanks && routedExpertBank dims.numLayers b.bankId manifest.tensors
+      if forceExpert then IO.eprintln s!"[Qwen4Runtime] paging routed expert bank {b.bankId}"
+      let forcePaged := forceExpert || (pagedMoe && (b.residency == .pagedOdirectRing || b.bankId > 0))
       let mut usePaged : UInt32 := 1
       unless forcePaged do
         let available ← readMemAvailableMiB

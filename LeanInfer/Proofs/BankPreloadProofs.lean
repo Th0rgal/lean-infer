@@ -2,6 +2,28 @@ import LeanInfer.Contracts.BankPreload
 
 namespace LeanInfer.Contracts
 
+theorem expertOnlyBank_iff {α : Type} (ts : List α) (member routed : α → Bool) :
+    expertOnlyBank ts member routed = true ↔
+      (∃ t ∈ ts, member t = true) ∧ (∀ t ∈ ts, member t = true → routed t = true) := by
+  have classify (a b : Bool) : (a = false ∨ b = true) ↔ (a = true → b = true) := by
+    cases a <;> simp
+  simp [expertOnlyBank, classify]
+
+/-- Even one non-routed tensor disqualifies a bank, regardless of entry order. -/
+theorem mixed_bank_not_forced {α : Type} {ts : List α} {member routed : α → Bool}
+    {t : α} (ht : t ∈ ts) (hm : member t = true) (hn : routed t = false) :
+    expertOnlyBank ts member routed = false := by
+  cases h : expertOnlyBank ts member routed with
+  | false => rfl
+  | true =>
+    have hr := ((expertOnlyBank_iff ..).mp h).2 t ht hm
+    simp [hn] at hr
+
+theorem expertBudget_after_dense :
+    expertBudgetMiB 1935 1024 (some 3592) (some 3072) = 1024 ∧
+    expertBudgetMiB (1935 + 832) 1024 (some 3592) (some 3072) = 305 := by
+  decide
+
 theorem charge_covers (used bytes n : Nat) :
     used * (n + 1) + bytes ≤ (used + (bytes + n) / (n + 1)) * (n + 1) := by
   rw [Nat.add_mul]

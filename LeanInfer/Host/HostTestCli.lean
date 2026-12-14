@@ -634,6 +634,20 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       totalBytes := b1Buf.size, residency := .pagedOdirectRing }
   ]
   let manifest : LinferManifest := { flags := 0, dataOffset := dataOff, banks := banks, tensors := entries }
+  let pureExperts := Qwen4Runtime.routedExpertBank 2
+  let expertEntries := entries.filter (·.bankId == 1)
+  let mtp := expertEntries.filter (·.layerIdx == 2)
+  let bankZero := mtp.map fun t => { t with bankId := 0 }
+  results := results.push (← check "expert-only paging follows manifest membership including MTP and bank zero" (
+    expertEntries.length == 6 && mtp.length == 2 &&
+    pureExperts 1 entries && pureExperts 0 bankZero &&
+    !pureExperts 0 entries && !pureExperts 2 entries))
+  let mixed := entries.map fun t =>
+    if t.name == "b.0.moe.sh_g" then { t with bankId := 1 } else t
+  let extra := fun name => pureExperts 1 ({ (default : LinferTensorEntry) with name, bankId := 1 } :: expertEntries)
+  results := results.push (← check "mixed expert banks and lookalike names remain preload candidates" (
+    !pureExperts 1 mixed && !extra "mtp.l.moe.gate" &&
+    !extra "b.0.moe.exp_gu.bias" && !extra "b.2.moe.exp_dn"))
   let dirBytes := (encodeLinferDirectory? manifest).getD ByteArray.empty
   let fullImage := dirBytes ++ b0Buf ++ b1Buf
   results := results.push (← check "synthetic 2-layer .linfer passes sm8750HexagonV79 sound & CRC32 check" (
@@ -836,6 +850,15 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       finally
         rtCached.close
       results := results.push (← check "bounded expert reuse preserves greedy tokens" cacheOk)
+      let rtDense ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString)
+        (preloadLimitMiB := some 8) (expertCacheMiB := 2) (pageExpertBanks := true)
+      let denseTokens ← try
+        let (tp, _) ← rtDense.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
+        pure tp
+      finally
+        rtDense.close
+      results := results.push (← check "expert-only paging preserves width-four greedy tokens" (
+        denseTokens == toksW4))
       let rtZero ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false (some 0)
       let zeroTokens ← try
         let (tp, _) ← rtZero.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false

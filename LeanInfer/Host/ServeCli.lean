@@ -5,7 +5,7 @@ import LeanInfer.Host.Serve
 
 `linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N]
   [--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH.linfer] [--engram PATH.hqpage]
-  [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] [--op-profile NEW_FILE]
+  [--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] [--op-profile NEW_FILE]
   [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]]
   [--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]`
 
@@ -58,9 +58,11 @@ def defaultCdspUri : String :=
 
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
-  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--paged-moe] [--preload-limit-mib N [--expert-cache-mib N]] " ++
+  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] " ++
+  "[--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
+  "--page-expert-banks requires --preload-limit-mib N.\n" ++
   "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
@@ -133,6 +135,11 @@ def main (args : List String) : IO UInt32 := do
   if tuneOut?.isSome && pplPath?.isSome then
     IO.eprintln "[linfer-serve] choose one evaluation mode"; return 1
   let pagedMoe := args.contains "--paged-moe"
+  let pageFlag := "--page-expert-banks"
+  let pageExpertBanks := args.contains pageFlag
+  if args.count pageFlag > 1 || args.any (·.startsWith (pageFlag ++ "=")) then
+    IO.eprintln "[linfer-serve] use --page-expert-banks once without a value"
+    return 1
   let limitFlag := "--preload-limit-mib"
   if args.count limitFlag > 1 || args.any (·.startsWith (limitFlag ++ "=")) then
     IO.eprintln "[linfer-serve] use --preload-limit-mib N once"
@@ -140,6 +147,9 @@ def main (args : List String) : IO UInt32 := do
   let preloadLimitMiB ← match argNat? args limitFlag 0 with
     | .ok n => pure (if args.contains limitFlag then some n else none)
     | .error msg => IO.eprintln msg; return 1
+  if pageExpertBanks && (pagedMoe || preloadLimitMiB.isNone) then
+    IO.eprintln "[linfer-serve] --page-expert-banks requires --preload-limit-mib and excludes --paged-moe"
+    return 1
   let cacheFlag := "--expert-cache-mib"
   if args.count cacheFlag > 1 || args.any (·.startsWith (cacheFlag ++ "=")) then
     IO.eprintln "[linfer-serve] use --expert-cache-mib N once"
@@ -221,7 +231,7 @@ def main (args : List String) : IO UInt32 := do
       | some mp =>
         let h64 := match cdspHandle? with | some h => h.h64 | none => 0
         IO.println s!"[linfer-serve] loading model={mp} engram={engramPath?.getD "none"} paged_moe={pagedMoe} cdsp_h64={h64}"
-        let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB cacheMiB
+        let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB cacheMiB pageExpertBanks
         IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
         pure (some { rt with profile? })
 
