@@ -102,7 +102,11 @@ go to stderr. Keep them separately and inspect any fallback messages.
   satisfy the requested length. Keep early-stop failures in the experiment log.
 - Lean supplies `linfer_telemetry`. The client recomputes phase rates from
   counts and milliseconds. It preserves MTP steps and extra accepted tokens.
-  The final verification can accept an extra token beyond the requested cap.
+  In LeanInfer/Host/Runtime.lean the final verification sets
+  `w := min effWidth (rem + 1)` and counts accepted drafts before the
+  `emitted.size < maxNewTokens` guard. The surplus verification consumes
+  time but delivers no token. Effective decode counts only tokens delivered
+  after prefill. The response must still contain exactly tg + 1 tokens.
   The server does not report draft attempts or rollback time here.
 - The llama.cpp adapter expects `usage` and, for phase timing, `timings` with
   `prompt_n`, `predicted_n`, `prompt_ms` and `predicted_ms`. Confirm that
@@ -126,7 +130,9 @@ same pinned corpus, scoring windows, tokenization and evaluation protocol.
 Keep both raw quality receipts tied to their respective artifact hashes.
 The comparison refuses absent evidence, mismatched controls, different output
 text hashes, incomplete series, fewer than three measured repetitions, and a
-candidate PPL of 5.25 or higher or worse than the baseline.
+PPL of 5.25 or higher for either model or a candidate worse than the baseline.
+This release comparison is specific to the Qwen4 target. Use raw receipts
+for exploratory workloads that miss the quality gate.
 
 The operator supplies token digests, quality data, checkpoint identity, build
 metadata, backend, residency and memory constraints. The driver cannot
@@ -135,7 +141,10 @@ or enforce the memory budget. Use governed resource limits and confirm actual
 hardware placement, Engram/MTP availability and worker affinities independently.
 A request speedup is conditional on those checks. The output hash is for the
 assistant content only. Different quantizations may produce different text.
-Keep those runs separate.
+Keep those runs separate. Affinity is sampled on the main thread. Run
+on an isolated host since another process could bind the selected port before
+the server does. The p95 of phase milliseconds measures slow requests. The
+p95 of rates measures fast requests.
 
 Report CUDA, ARM64 CPU, constrained CPU and simulated accelerator results on
 separate tracks. This client supplies no hardware counters for GPU memory,

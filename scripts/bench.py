@@ -19,6 +19,13 @@ import sys
 import time
 
 
+def strict_json(data):
+    value = json.loads(data)
+    # Reject NaN, infinities and numeric overflow (e.g. 1e999) before receipt mutation.
+    json.dumps(value, allow_nan=False)
+    return value
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -137,7 +144,7 @@ def request(port, path, timeout, body=None):
         if response.status == 503 and path == "/health":
             return None
         require(response.status == 200, f"{path} returned {response.status}")
-        data = json.loads(response.read())
+        data = strict_json(response.read())
         require(isinstance(data, dict) and "error" not in data, "invalid server response")
         return data
     finally:
@@ -183,6 +190,14 @@ def stats(pid):
     return out
 
 
+def validate_mtp(cfg, timing):
+    steps, accepted = timing["mtp_steps"], timing["mtp_accepted"]
+    # Runtime.lean clamps w to min(effWidth, rem + 1), including the final step.
+    require(natural(steps) and 1 <= steps <= cfg["tg"] and natural(accepted)
+            and accepted <= steps * (cfg["width"] - 1)
+            and cfg["tg"] <= steps + accepted <= cfg["tg"] + 1, "invalid MTP counters")
+
+
 def parse(cfg, data):
     require(data["model"] == cfg["model_id"], "model mismatch")
     usage = data["usage"]
@@ -205,11 +220,7 @@ def parse(cfg, data):
     timing = {"prefill_ms": None, "decode_ms": None, "mtp_steps": None, "mtp_accepted": None}
     if cfg["engine"] == "linfer":
         timing = {k: data["linfer_telemetry"][k] for k in timing}
-        steps, accepted = timing["mtp_steps"], timing["mtp_accepted"]
-        # Runtime.lean clamps w to min(effWidth, rem + 1), including the final step.
-        require(natural(steps) and 1 <= steps <= cfg["tg"] and natural(accepted)
-                and accepted <= steps * (cfg["width"] - 1)
-                and cfg["tg"] <= steps + accepted <= cfg["tg"] + 1, "invalid MTP counters")
+        validate_mtp(cfg, timing)
     elif data.get("timings") is not None:
         t = data["timings"]
         require(isinstance(t, dict) and all(natural(x) for x in
@@ -309,6 +320,7 @@ def summary(receipt):
     for label, size in (("prefill", cfg["pp"]), ("decode", cfg["tg"])):
         durations = [s[label + "_ms"] for s in rows]
         if all(map(positive, durations)):
+            columns[label + "_ms"] = durations
             columns[label + "_tok_s"] = [1000 * size / t for t in durations]
     return {key: dict(median=statistics.median(v), p95=sorted(v)[math.ceil(.95 * len(v)) - 1],
                       variance=statistics.pvariance(v)) for key, v in columns.items()}
@@ -321,6 +333,7 @@ def compare(base, candidate):
     for r in (base, candidate):
         cfg = r["config"]
         validate(cfg)
+        command(cfg, 0)
         require(r["complete"] is True and natural(r["schema"]) and r["schema"] == 1, "incomplete or incompatible receipt")
         require(cfg["repetitions"] >= 3, "at least three samples required")
         require(cfg.get("quality") and cfg.get("prompt_ids_sha256"), "missing quality or token evidence")
@@ -333,6 +346,9 @@ def compare(base, candidate):
             require(r["artifacts"]["tokenizer"] == cfg["tokenizer_sha256"], "tokenizer mismatch")
         require(len(r["servers"]) == (1 if cfg["warmups"] else cfg["repetitions"]), "server count")
         for server in r["servers"]:
+            argv = server["command"]
+            port = int(argv[4])
+            require(0 < port < 65536 and argv == command(cfg, port), "command mismatch")
             validate_health(cfg, server["health"])
             require(server["affinity"] == cfg["cpus"] and all(map(natural, server["affinity"])),
                     "affinity mismatch")
@@ -343,6 +359,8 @@ def compare(base, candidate):
             require(natural(sample["prompt_tokens"]) and natural(sample["completion_tokens"])
                     and sample["prompt_tokens"] == cfg["pp"] and sample["completion_tokens"] == cfg["tg"] + 1,
                     "inconsistent token counts")
+            if cfg["engine"] == "linfer":
+                validate_mtp(cfg, sample)
             require(positive(sample["prefill_ms"]) and positive(sample["decode_ms"]),
                     "server timing evidence required")
         require(summary(r) == r["summary"], "inconsistent summary")
@@ -353,11 +371,13 @@ def compare(base, candidate):
         require(a[key] == b[key], f"mismatched {key}")
     require(a["quality"]["protocol_sha256"] == b["quality"]["protocol_sha256"],
             "mismatched quality protocol")
-    require(b["quality"]["ppl"] < b["quality"]["ppl_ceiling_exclusive"] and b["quality"]["ppl"] <= a["quality"]["ppl"],
+    require(a["quality"]["ppl"] < a["quality"]["ppl_ceiling_exclusive"] and
+            b["quality"]["ppl"] < b["quality"]["ppl_ceiling_exclusive"] and b["quality"]["ppl"] <= a["quality"]["ppl"],
             "quality target or baseline missed")
     outputs = {x["output_sha256"] for r in (base, candidate) for x in r["samples"]}
     require(len(outputs) == 1, "different generated text, review raw runs separately")
-    return {"median_request_speedup": (base["summary"]["elapsed_ms"]["median"] /
+    return {"tail_sample_warning": a["repetitions"] < 20,
+            "median_request_speedup": (base["summary"]["elapsed_ms"]["median"] /
                                       candidate["summary"]["elapsed_ms"]["median"]),
             "baseline_quantization": a["quantization"], "candidate_quantization": b["quantization"],
             "conditional_on": "operator-declared configuration, token IDs and quality evidence"}
@@ -374,9 +394,8 @@ def main():
     compare_parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
     if args.action == "compare":
-        result = compare(json.loads(args.base.read_bytes()), json.loads(args.candidate.read_bytes()))
+        result = compare(strict_json(args.base.read_bytes()), strict_json(args.candidate.read_bytes()))
     else:
-        cfg = json.loads(args.manifest.read_bytes())
         receipt = dict(schema=1, complete=False, start=utc())
         with args.receipt.open("x", encoding="utf-8") as file:
             def save():
@@ -387,7 +406,7 @@ def main():
                 file.flush()
 
             try:
-                run(cfg, receipt, save)
+                run(strict_json(args.manifest.read_bytes()), receipt, save)
             except Exception as error:
                 receipt.update(complete=False, failure=str(error), end=utc())
                 save()
@@ -399,5 +418,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, HTTPException, subprocess.SubprocessError) as exc:
         sys.exit(f"benchmark failed: {exc}")

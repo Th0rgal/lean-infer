@@ -47,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path == "/v1/chat/completions"
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert payload["max_tokens"] == 129 and not payload["stream"]
+        assert payload["max_tokens"] in (129, 130) and not payload["stream"]
         assert not payload["cache_prompt"] and payload["temperature"] == 0
         assert payload["messages"][0]["content"] == "Test ā"
         self.send(response("linfer" if "--mtp-width" in sys.argv else "llama.cpp"))
@@ -66,6 +66,14 @@ def manifest(engine):
 
 
 class Bench(unittest.TestCase):
+    def setUp(self):
+        try:
+            bench.artifact_digest(__file__)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP):
+                self.skipTest("repository filesystem lacks O_DIRECT")
+            raise
+
     def test_artifact_digest(self):
         with tempfile.NamedTemporaryFile() as f:
             f.write(b"x" * (4 << 20) + b"tail")
@@ -141,7 +149,10 @@ class Bench(unittest.TestCase):
                        lambda r: r["servers"][0].update(affinity=[]),
                        lambda r: r["samples"][0].update(output_sha256=""),
                        lambda r: r["samples"][0].update(decode_ms=None),
-                       lambda r: r.update(binary_sha256="", schema=True),
+                       lambda r: r.update(binary_sha256=""),
+                       lambda r: r.update(schema=True),
+                       lambda r: r["samples"][0].update(mtp_accepted=1),
+                       lambda r: r["servers"][0]["command"].append("--alias"),
                        lambda r: r["samples"][0].update(output_sha256="f"*64),
                        lambda r: r["config"].pop("quality"),
                        lambda r: r["config"]["quality"].update(protocol_sha256="0"*64),
@@ -164,6 +175,29 @@ class Bench(unittest.TestCase):
                 r = self.collect("linfer", expected=1, **overrides)
                 self.assertFalse(r["complete"])
                 self.assertIn("failure", r)
+                if overrides.get("tg") == 129:
+                    self.assertIn("early stop or truncated output", r["failure"])
+
+    def test_nonfinite_json(self):
+        for x in ("NaN", "Infinity", "-Infinity", "1e999"):
+            with self.assertRaises(ValueError):
+                bench.strict_json('{"field":' + x + '}')
+        receipt = self.collect("linfer", expected=1, timeout_s=float("nan"))
+        self.assertFalse(receipt["complete"])
+        self.assertIn("failure", receipt)
+
+    def test_verified_surplus_is_not_delivered(self):
+        cfg = manifest("linfer")
+        cfg["width"] = 4
+        data = response("linfer")
+        data["linfer_telemetry"].update(mtp_steps=64, mtp_accepted=65)
+        sample = bench.parse(cfg, data)
+        sample["elapsed_ms"] = 300000
+        report = bench.summary(dict(config=cfg, samples=[sample] * 3))
+        self.assertEqual(report["decode_tok_s"]["median"], 128000/256100)
+        data["usage"].update(completion_tokens=130, total_tokens=258)
+        with self.assertRaisesRegex(ValueError, "early stop or truncated"):
+            bench.parse(cfg, data)
 
     def test_explicit_mtp(self):
         cfg = manifest("llama.cpp")
