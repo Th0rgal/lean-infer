@@ -164,6 +164,11 @@ instrumentation. The fixture is locked for audit and is never linked into the ru
 `tests/expert_cache.sh` exercises the cache on Linux with real direct reads,
 resident output parity, forced contention, eviction, read failure and cleanup.
 
+`tests/cdsp_replay.c`, 315 lines, fnv1a64=0xff6e0fd0c3198bb7
+
+`tests/cdsp_replay.sh` builds an isolated host fixture for the scalar CDSP skeleton.
+See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside the runtime.
+
 ## Axiom-audit modules
 
 `LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
