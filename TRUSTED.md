@@ -249,20 +249,23 @@ about the Float-free integer models in `LeanInfer/Pack/SwizzleMath.lean`. The fo
 
 ## Optional CUDA projection probe
 
-`cuda/projection.cu`, 81 lines, fnv1a64=0xdd753cc878fcee05
+`cuda/projection.cu`, 118 lines, fnv1a64=0x15d551b6a179f198
 `tests/cuda_projection.c`, 53 lines, fnv1a64=0x99fdb8182b2288d8
+`tests/cuda_grouped.c`, 136 lines, fnv1a64=0x99090659e6e6d8a1
 
 The standalone probe trusts Clang NVPTX, the CUDA driver JIT, caller-provided
 buffer sizes and the launch geometry in [CUDA_PROJECTION](SPEC_CARDS/CUDA_PROJECTION.md).
-Its C fixture uses the host shim as the numerical oracle. The default engine
-does not load either file. Host differential tests cover lane arithmetic and
+The dense fixture uses the host shim as its numerical oracle. The grouped
+fixture decodes one code at a time for an independent scalar reference.
+The host must validate the full route list, pitched bank extent and scratch
+sizes before launch. Host differential tests cover lane arithmetic and
 addressing. PTX compilation alone leaves GPU execution and parity unverified.
 
 ## Optional Linux CUDA driver adapter
 
-`cuda/driver.h`, 199 lines, fnv1a64=0x32a5522f7fdec295
-`cuda/embed.py`, 37 lines, fnv1a64=0x1cac1d6ea9143fea
-`tests/cuda_driver.c`, 161 lines, fnv1a64=0x043707ca26f2c069
+`cuda/driver.h`, 238 lines, fnv1a64=0xfe4d461023b860cd
+`cuda/embed.py`, 38 lines, fnv1a64=0x3daf574bd1d17cb0
+`tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
 generator compiles the SHA-256-pinned projection into a private build include.

@@ -64,6 +64,29 @@ INLINE void projection_row(const unsigned char *w, const signed char *x,
     if (!lane) y[token * rows + row] = sum;
 }
 
+// Each hit selects one expert and one already quantized activation row.
+// The host must validate the entire descriptor list before dispatch.
+INLINE int grouped_projection_row(const unsigned char *w, const signed char *x,
+        const float *xs, const float *bias, float *y, const unsigned *routes,
+        unsigned bits, unsigned rows, unsigned groups, unsigned inputs, unsigned experts,
+        unsigned hits, unsigned long long pitch, unsigned long long bytes,
+        unsigned row, unsigned hit, unsigned lane) {
+    if (!w || !x || !xs || !bias || !y || !routes || row >= rows || hit >= hits || lane >= 32 ||
+        rows > 65536 || !groups || groups > 1024 || !inputs || inputs > 65535 ||
+        !experts || experts > 1024 || hits > 65535 ||
+        (bits != 2 && bits != 3 && bits != 4 && bits != 8)) return 0;
+    unsigned long long size = ((rows + 63) / 64) * groups * (512ULL * bits + 128);
+    // Validate the last expert's end without wrapping the pitch product.
+    if (pitch < size || bytes < size ||
+        (experts > 1 && pitch > (bytes - size) / (experts - 1))) return 0;
+    unsigned expert = routes[2 * hit], input = routes[2 * hit + 1];
+    if (expert >= experts || input >= inputs) return 0;
+    unsigned long long i = (unsigned long long)input * groups;
+    projection_row(w + expert * pitch, x + 64 * i, xs + i, bias + i,
+                   y + (unsigned long long)hit * rows, bits, rows, groups, row, 0, lane);
+    return 1;
+}
+
 #ifdef __CUDA_ARCH__
 extern "C" __attribute__((global)) void linfer_projection(
         const unsigned char *w, const signed char *x, const float *xs,
@@ -76,6 +99,20 @@ extern "C" __attribute__((global)) void linfer_projection(
         rows > 300000 || tokens > 4096 || groups > 1024 || !groups ||
         (bits != 2 && bits != 3 && bits != 4 && bits != 8)) return;
     projection_row(w, x, xs, bias, y, bits, rows, groups, row, token, tid & 31);
+}
+
+extern "C" __attribute__((global)) void linfer_grouped_projection(
+        const unsigned char *w, const signed char *x, const float *xs,
+        const float *bias, float *y, const unsigned *routes, unsigned bits,
+        unsigned rows, unsigned groups, unsigned inputs, unsigned experts,
+        unsigned hits, unsigned long long pitch, unsigned long long bytes) {
+    if (__nvvm_read_ptx_sreg_ntid_x() != 128 || __nvvm_read_ptx_sreg_ntid_y() != 1 ||
+        __nvvm_read_ptx_sreg_ntid_z() != 1 || __nvvm_read_ptx_sreg_ctaid_z() != 0 ||
+        __nvvm_read_ptx_sreg_ctaid_x() >= 16384) return;
+    unsigned tid = __nvvm_read_ptx_sreg_tid_x();
+    unsigned row = 4 * __nvvm_read_ptx_sreg_ctaid_x() + tid / 32;
+    grouped_projection_row(w, x, xs, bias, y, routes, bits, rows, groups, inputs, experts,
+                           hits, pitch, bytes, row, __nvvm_read_ptx_sreg_ctaid_y(), tid & 31);
 }
 #endif
 #undef INLINE
