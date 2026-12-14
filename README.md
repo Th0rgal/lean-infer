@@ -17,7 +17,9 @@ Full-model quality and folded-device performance require separate receipts. See 
 
 Build `linfer-hexagon-emit` and run `bash scripts/build-cdsp.sh` with a v79-capable LLVM installation. Set `CLANG` and `LLD` for explicit compiler paths. Install only `liblinfer_cdsp_skel.so` and `linfer-cdsp-bionic` from `.lake/build/cdsp`. The two link stubs are build inputs.
 
-On Android, a Bionic host opens `libcdsprpc.so` directly. Under glibc NixOS set `LINFER_CDSP_BIONIC` to the absolute helper path and expose Android's linker, vendor libraries and FastRPC devices. Set `ADSP_LIBRARY_PATH` to include the skeleton directory. Run `linfer-serve --cdsp` with the model, tokenizer and Engram paths. Check the probe in `/health` before recording any CDSP benchmark. A server may continue on CPU after a failed probe.
+On Android, a Bionic host opens `libcdsprpc.so` directly. Under glibc NixOS set `LINFER_CDSP_BIONIC` to the absolute helper path and expose Android's linker, vendor libraries and FastRPC devices. Set `ADSP_LIBRARY_PATH` to include the skeleton directory. Run `linfer-serve --cdsp` with the model, tokenizer and Engram paths. Check the probe in `/health` before recording any CDSP benchmark. By default, the server may continue on CPU after a failed probe.
+
+For off-device qualification, `LINFER_CDSP_EXPERTS=1` requires a live CDSP handle and sends both routed expert projections through Method 2. Host routing, SwiGLU and combine remain on CPU. This option supports paged and cached experts and logs command counts at session close. See [the expert transport card](SPEC_CARDS/CDSP_EXPERTS.md) for staging costs, mock evidence and limitations. Physical qualification is pending.
 
 ## Qwen4 Engram shard
 

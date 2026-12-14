@@ -109,8 +109,8 @@ opaque hyperOp (op mTokens hcCount dim : UInt32) (eps : Float) (aF32 bF32 cF32 :
 @[extern "linfer_causal_conv1d"]
 opaque causalConv1d (mTokens channels kernel dilation applySilu : UInt32) (histF32 xF32 weightF32 : @& ByteArray) : IO ByteArray
 
-/-- Softmax Top-K MoE router + single-pass activation quantization + parallel active-expert `exp_gu`/SwiGLU/`exp_dn` GEMMs + shared-expert combine. -/
+/-- Host routing, SwiGLU and combine with CPU projections or mandatory Method 2 projections for a nonzero expert handle. -/
 @[extern "linfer_moe_routed"]
-opaque moeRouted (guBankId guInBankOff dnBankId dnInBankOff : UInt64) (fmtTag hadBlock mTokens hiddenDim numExperts topK moeInterm : UInt32) (xF32 routerLogitsF32 shOutF32 shGateF32 : @& ByteArray) : IO ByteArray
+opaque moeRouted (guBankId guInBankOff dnBankId dnInBankOff : UInt64) (fmtTag hadBlock mTokens hiddenDim numExperts topK moeInterm : UInt32) (xF32 routerLogitsF32 shOutF32 shGateF32 : @& ByteArray) (expertCdsp : UInt64 := 0) : IO ByteArray
 
 end LeanInfer.Host

@@ -309,6 +309,7 @@ structure Qwen4Runtime where
   bankIds    : Array (Nat × UInt64)
   cachedBanks : Array (Nat × UInt64) := #[]
   cdspH64    : UInt64
+  expertCdsp : UInt64 := 0
   engram?    : Option EngramShard
   pleTables  : PleHashTables
   hasMtp     : Bool
@@ -530,6 +531,12 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     (preloadLimitMiB : Option Nat := none) (expertCacheMiB : Nat := 0) : IO Qwen4Runtime := do
   if expertCacheMiB > 0 && preloadLimitMiB.isNone then
     throw (IO.userError "expert cache requires a cumulative preload limit")
+  let expertCdsp ← match ← IO.getEnv "LINFER_CDSP_EXPERTS" with
+    | none | some "0" => pure (0 : UInt64)
+    | some "1" =>
+      if cdspH64 == 0 then throw (IO.userError "LINFER_CDSP_EXPERTS=1 requires a live CDSP handle")
+      pure cdspH64
+    | _ => throw (IO.userError "LINFER_CDSP_EXPERTS must be 0 or 1")
   let fd ← odirectOpen modelPath
   let (manifest, fileSize) ← try
     let fsz := (← odirectSize fd).toNat
@@ -620,6 +627,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       tensorMap := tmap
       bankIds := openedBanks
       cdspH64 := cdspH64
+      expertCdsp := expertCdsp
       engram? := openedEngram?
       pleTables := buildPleHashTables dims 0
       hasMtp := hasMtp
@@ -997,7 +1005,7 @@ private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let out ← moeRouted guBh tGu.inBankOffset.toUInt64 dnBh tDn.inBankOffset.toUInt64
     fmtTag.toUInt32 tGu.hadBlock.toUInt32 mTokens.toUInt32 h.toUInt32
     d.numExperts.toUInt32 d.topK.toUInt32 ei.toUInt32
-    xBa rLogitsBa shOutBa shGateBa
+    xBa rLogitsBa shOutBa shGateBa rt.expertCdsp
   rt.toc routed mTokens "routed" pfx
   rt.toc start mTokens "moe" pfx
   return out

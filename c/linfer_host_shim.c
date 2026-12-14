@@ -558,12 +558,6 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_gemv(uint64_t h64, uint32_t fmt, uint32_t r
     return lean_io_result_mk_ok(y);
 }
 
-LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
-    if (cdsp_bind() != 0) return cdsp_miss();
-    int rc = g_close(h64); if (rc) return cdsp_rc(rc);
-    return lean_io_result_mk_ok(lean_box(0));
-}
-
 /* === O_DIRECT VA-Bank Table & Super-Tile GEMM === */
 typedef struct ExpertCache ExpertCache;
 typedef struct {
@@ -2053,7 +2047,176 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     free(gu_tmp); free(dn_tmp); free(heap);
 }
 
-LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj) {
+/* Qwen4 routed experts. One serialized staging area per live FastRPC session.
+   The 4 MiB limit covers one HQ8 pair (3,244,032 bytes at H=2048, E=512). */
+enum { MOE_RPC_BYTES = 4 << 20, MOE_RPC_DIM = 4096, MOE_RPC_BATCH = 8 };
+typedef struct {
+    uint64_t handle, submitted[2], completed[2], pairs, hits, staged_bytes;
+    uint8_t *base;
+    void *io;
+    float *work;
+    int failed;
+} MoeRpc;
+static pthread_mutex_t moe_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+static MoeRpc moe_rpc;
+
+/* Called under moe_rpc_mu. Never acquire it from inside rpc_mu. */
+static void moe_rpc_drop(void) {
+    MoeRpc *s = &moe_rpc;
+    if (!s->handle) return;
+    fprintf(stderr, "[cdsp-experts] gu_submitted=%llu gu_completed=%llu dn_submitted=%llu "
+            "dn_completed=%llu pairs=%llu token_hits=%llu staged_bytes=%llu error=%d\n",
+            (unsigned long long)s->submitted[0], (unsigned long long)s->completed[0],
+            (unsigned long long)s->submitted[1], (unsigned long long)s->completed[1],
+            (unsigned long long)s->pairs, (unsigned long long)s->hits,
+            (unsigned long long)s->staged_bytes, s->failed);
+    if (s->base) g_rpcmem_free(s->base);
+    free(s->io);
+    free(s->work);
+    *s = (MoeRpc){0};
+}
+
+typedef struct {
+    uint8_t *weights;
+    uint32_t bytes, off;
+} MoeProjection;
+
+/* Use a bound rpcmem bank directly. A paged read targets leased cache RAM
+   or aligned private RAM, never a driver mapping. */
+static int moe_rpc_stage(const LinferBank *b, uint64_t off, uint64_t len, uint32_t dst,
+                         uint8_t *cached, int hit, MoeProjection *out) {
+    MoeRpc *s = &moe_rpc;
+    if (off > b->byte_len || len > b->byte_len - off) return EINVAL;
+    if (b->is_rpcmem) {
+        if (b->byte_len > BR_LIMIT - BR_EXTRA || b->paged) return EINVAL;
+        *out = (MoeProjection){b->ptr, (uint32_t)((b->byte_len + 4095u) & ~4095ULL), (uint32_t)off};
+        return 0;
+    }
+    if (dst > MOE_RPC_BYTES || len > MOE_RPC_BYTES - dst) return EINVAL;
+    if (!s->base) {
+        s->base = g_rpcmem_alloc(25, 1, MOE_RPC_BYTES + BR_EXTRA);
+        if (!s->base) return ENOMEM;
+        memset(s->base, 0, BR_CTRL);
+    }
+    uint8_t *src;
+    if (b->paged) {
+        if (!cached && !s->io) {
+            int rc = posix_memalign(&s->io, LINFER_PAGE, MOE_RPC_BYTES);
+            if (rc) return rc;
+        }
+        src = cached ? cached : s->io;
+        if (!hit) {
+            int rc = moe_read_expert(b, off, src, (size_t)len);
+            if (rc) return rc;
+        }
+    } else src = b->ptr + off;
+    *out = (MoeProjection){s->base + BR_CTRL, MOE_RPC_BYTES, dst};
+    memcpy(out->weights + dst, src, (size_t)len);
+    s->staged_bytes += len;
+    return 0;
+}
+
+/* E,H <= 4096 and batch <= 8 guarantee exactly one Method 2 command per
+   projection, including the 2E gate/up output. */
+static int moe_rpc_run(const MoeRoutedCtx *c, MoeProjection p, unsigned down,
+                       uint32_t batch, const float *x, float *y) {
+    MoeRpc *s = &moe_rpc;
+    s->submitted[down]++;
+    int rc = rpc_projection(s->handle, p.weights, p.bytes, p.off, c->cdsp_fmt,
+                            c->do_fwht ? 64u : 0u, batch, down ? c->h_dim : 2 * c->ei,
+                            down ? c->ei : c->h_dim, MOE_RPC_BATCH, x, y);
+    if (!rc) s->completed[down]++;
+    return rc;
+}
+
+static int moe_rpc_pair(const MoeRoutedCtx *c, const float *input, uint32_t eid) {
+    MoeRpc *s = &moe_rpc;
+    uint64_t gu = c->gu_off + eid * c->gu_one, dn = c->dn_off + eid * c->dn_one;
+    int hit;
+    ExpertSlot *slot = moe_cache_claim(c, gu, dn, &hit);
+    uint8_t *gu_cache = NULL, *dn_cache = NULL;
+    if (slot) {
+        ExpertCache *a = c->b_gu->cache;
+        gu_cache = (uint8_t *)a + a->payload + (size_t)(slot - a->slots) * a->stride;
+        dn_cache = gu_cache + a->dn_start;
+    }
+    MoeProjection up, down;
+    int rc = moe_rpc_stage(c->b_gu, gu, c->gu_one, 0, gu_cache, hit, &up);
+    if (!rc) rc = moe_rpc_stage(c->b_dn, dn, c->dn_one, (uint32_t)c->gu_one, dn_cache, hit, &down);
+    uint32_t h = c->h_dim, e = c->ei, end = c->hit_off[eid + 1];
+    float *x = s->work, *gate = x + MOE_RPC_BATCH * MOE_RPC_DIM;
+    for (uint32_t start = c->hit_off[eid]; !rc && start < end; ) {
+        uint32_t mb = end - start < MOE_RPC_BATCH ? end - start : MOE_RPC_BATCH;
+        const float *rows = input + (size_t)c->hit_m[start] * h;
+        if (mb > 1) {
+            for (uint32_t j = 0; j < mb; ++j)
+                memcpy(x + j * h, input + (size_t)c->hit_m[start + j] * h, h * sizeof(float));
+            rows = x;
+        }
+        rc = moe_rpc_run(c, up, 0, mb, rows, gate);
+        if (rc) break;
+        for (uint32_t j = 0; j < mb; ++j) {
+            const float *g = gate + j * 2 * e;
+            for (uint32_t i = 0; i < e; ++i)
+                x[j * e + i] = (g[i] / (1.f + expf(-g[i]))) * g[e + i];
+        }
+        rc = moe_rpc_run(c, down, 1, mb, x, c->hit_dn_out + (size_t)start * h);
+        if (!rc) s->hits += mb;
+        start += mb;
+    }
+    if (slot) moe_cache_release(slot, !rc);
+    if (!rc) s->pairs++;
+    return rc;
+}
+
+static int moe_routed_cdsp(uint64_t handle, const MoeRoutedCtx *c, const float *input) {
+    if (!handle || c->ei > MOE_RPC_DIM || c->h_dim > MOE_RPC_DIM ||
+        c->gu_one > MOE_RPC_BYTES || c->dn_one > MOE_RPC_BYTES - c->gu_one) return EINVAL;
+    if (cdsp_bind() || !g_rpcmem_alloc || !g_rpcmem_free || !g_invoke) return ENODEV;
+    pthread_mutex_lock(&moe_rpc_mu);
+    MoeRpc *s = &moe_rpc;
+    if (s->handle && s->handle != handle) {
+        pthread_mutex_unlock(&moe_rpc_mu);
+        return EBUSY;
+    }
+    if (!s->handle) {
+        s->handle = handle;
+        s->work = malloc(3 * MOE_RPC_BATCH * MOE_RPC_DIM * sizeof(float));
+        if (!s->work) s->failed = ENOMEM;
+    }
+    for (uint32_t i = 0; !s->failed && i < c->num_active; ++i)
+        s->failed = moe_rpc_pair(c, input, c->active_eids[i]);
+    int rc = s->failed;
+    pthread_mutex_unlock(&moe_rpc_mu);
+    return rc;
+}
+
+LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
+    if (cdsp_bind() != 0) return cdsp_miss();
+    pthread_mutex_lock(&moe_rpc_mu);
+#if defined(__GLIBC__) && defined(__linux__)
+    /* Preserve the sticky error and counters if the caller still owns a
+       mapped bank. Session close must be serialized with bank opens. */
+    if (g_close == bridge_close && moe_rpc.handle == h64 && h64) {
+        int busy = 0;
+        pthread_mutex_lock(&rpc_mu);
+        for (unsigned i = 0; i < BR_SLOTS; ++i)
+            if (maps[i] && maps[i] != moe_rpc.base) busy = 1;
+        pthread_mutex_unlock(&rpc_mu);
+        if (busy) {
+            pthread_mutex_unlock(&moe_rpc_mu);
+            return cdsp_rc(-EBUSY);
+        }
+    }
+#endif
+    if (moe_rpc.handle == h64) moe_rpc_drop();
+    int rc = g_close(h64);
+    pthread_mutex_unlock(&moe_rpc_mu);
+    if (rc) return cdsp_rc(rc);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj, uint64_t expert_cdsp) {
     if (!lean_is_sarray(x_obj) || !lean_is_sarray(rlog_obj) || !lean_is_sarray(sh_out_obj) || !lean_is_sarray(sh_gate_obj))
         return linfer_err("moe_routed arg is not ByteArray", EINVAL);
     if (fmt_tag > 3u || !m_tok || m_tok > 4096u || h_dim < 64u || h_dim > 16384u || (h_dim & 63u) ||
@@ -2086,10 +2249,10 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     uint32_t tot_hits = m_tok * top_k;
     uint32_t *hit_cnt = (uint32_t *)calloc((size_t)num_exp * 3u + 1u + tot_hits, sizeof(uint32_t));
     float *hit_w = (float *)malloc(((size_t)tot_hits + (size_t)tot_hits * h_dim + (size_t)m_tok * ct_h * 2u + h_dim + num_exp) * sizeof(float));
-    int8_t *xq_in = (int8_t *)malloc((size_t)m_tok * ct_h * 64u);
+    int8_t *xq_in = expert_cdsp ? NULL : (int8_t *)malloc((size_t)m_tok * ct_h * 64u);
     uint32_t *sel_e = (uint32_t *)malloc((size_t)tot_hits * sizeof(uint32_t));
     float *sel_w = (float *)malloc((size_t)tot_hits * sizeof(float));
-    if (!hit_cnt || !hit_w || !xq_in || !sel_e || !sel_w) {
+    if (!hit_cnt || !hit_w || (!expert_cdsp && !xq_in) || !sel_e || !sel_w) {
         free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
         if (b_dn != b_gu) bank_release(b_dn);
         bank_release(b_gu);
@@ -2101,7 +2264,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 
     const float *x_in = (const float *)lean_sarray_cptr(x_obj), *rlog = (const float *)lean_sarray_cptr(rlog_obj);
     const float *sh_o = (const float *)lean_sarray_cptr(sh_out_obj), *sh_g = (const float *)lean_sarray_cptr(sh_gate_obj);
-    quant_act_tiles(x_in, m_tok, h_dim, do_fwht, offset, xq_in, xs_in, bias_in, x_work);
+    if (!expert_cdsp) quant_act_tiles(x_in, m_tok, h_dim, do_fwht, offset, xq_in, xs_in, bias_in, x_work);
 
     for (uint32_t m = 0; m < m_tok; m++) {
         const float *rl = rlog + (size_t)m * num_exp;
@@ -2136,12 +2299,14 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     MoeRoutedCtx mctx = { b_gu, b_dn, gu_off, dn_off, gu_one, dn_one, fmt_tag, cdsp_fmt, bits, gb, pb, tst,
                           do_fwht, h_dim, ei, num_active, offset, active_eids, hit_off, hit_m,
                           xq_in, xs_in, bias_in, hit_dn_out, 0 };
-    par_run(num_active, moe_routed_par, &mctx);
+    if (expert_cdsp) mctx.err_rc = moe_routed_cdsp(expert_cdsp, &mctx, x_in);
+    else par_run(num_active, moe_routed_par, &mctx);
     if (b_dn != b_gu) bank_release(b_dn);
     bank_release(b_gu);
     if (mctx.err_rc != 0) {
         int err = mctx.err_rc;
         free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
+        if (expert_cdsp) return linfer_err("CDSP expert dispatch failed", err);
         return linfer_err("moe_routed expert read/alloc failed", err);
     }
 
