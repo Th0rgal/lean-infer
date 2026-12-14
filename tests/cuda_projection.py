@@ -37,8 +37,10 @@ def compile_tests(tmp, result):
     host = [os.getenv("CC", "cc"), "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-I", include,
             ORACLE, "-lm", "-ldl", "-pthread", "-o", str(tmp / "oracle")]
+    empty = tmp / "empty-sdk"
+    empty.mkdir()
     device = [os.getenv("CUDA_CLANG", "clang++"), "-x", "cuda", "--cuda-device-only",
-              "--cuda-gpu-arch=sm_75", "-nocudainc", "-nocudalib", "-ffp-contract=off",
+              f"--cuda-path={empty.resolve()}", "--cuda-gpu-arch=sm_75", "-nocudainc", "-nocudalib", "-ffp-contract=off",
               "-Wall", "-Wextra", "-Werror", "-O3", "-S", KERNEL, "-o", str(tmp / "kernel.ptx")]
     for name, cmd in (("host", host), ("device", device)):
         result[name] = dict(argv=cmd, compiler=subprocess.check_output([cmd[0], "--version"], text=True))
