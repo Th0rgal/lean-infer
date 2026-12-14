@@ -461,6 +461,16 @@ private def synthHqPageShard : ByteArray := Id.run do
     all := all ++ pg
   return all
 
+/-- Require the expected loader error. Close an unexpectedly accepted runtime. -/
+private def engramRejected (model : System.FilePath) (shard : Option String)
+    (message : String) : IO Bool := do
+  try
+    let rt ← Qwen4Runtime.openModel model.toString shard
+    rt.close
+    return false
+  catch e =>
+    return e.toString.contains message
+
 /-- Synthesize a 2-layer miniature Qwen4 `.linfer` v2 container (Layer 0 DeltaNet, Layer 1 QSA + PLE,
     plus `blk.40` `mtp.*`, Bank 0 `pinnedRpcmem` + Bank 1 `pagedOdirectRing`) and run end-to-end checks. -/
 def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
@@ -623,8 +633,34 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
   let linferPath := dir / "mini_qwen4.linfer"
   let hqPagePath := dir / "mini_engram.hqpage"
   try
-    IO.FS.writeBinFile linferPath fullImage
     IO.FS.writeBinFile hqPagePath synthHqPageShard
+    -- A valid directory with a production-width embedding and the same PLE anchor.
+    -- Loading must fail on the shard before opening banks or running a layer.
+    let emb := synthTensorPayload 1 .hq8Tile 64 2048
+    let wideBank := pad4k (b0Buf ++ emb)
+    let wideEntries := entries.map fun t =>
+      if t.name == "tok_embd" then
+        { t with cols := 2048, inBankOffset := b0Buf.size, byteLen := emb.size,
+                 payloadCrc32 := crc32Slice emb 0 emb.size }
+      else t
+    let wideBanks := banks.map fun b =>
+      if b.bankId == 0 then { b with totalBytes := wideBank.size }
+      else { b with hostFileOffset := dataOff + wideBank.size }
+    let wideManifest := { manifest with banks := wideBanks, tensors := wideEntries }
+    let wideDir := (encodeLinferDirectory? wideManifest).getD ByteArray.empty
+    IO.FS.writeBinFile linferPath (wideDir ++ wideBank ++ b1Buf)
+    results := results.push (← check "production-width PLE rejects omitted Engram" (←
+      engramRejected linferPath none "requires --engram"))
+    results := results.push (← check "production-width PLE rejects intact miniature shard" (←
+      engramRejected linferPath (some hqPagePath.toString) "does not fit the hook geometry"))
+    results := results.push (← check "production geometry requires layer-1 PLE" (
+      (LeanInfer.Models.qwen4EngramHookFor 40 2048 248320 256 none).toOption.isNone &&
+      (LeanInfer.Models.qwen4EngramHookFor 40 2048 248320 256 (some 0)).toOption.isNone &&
+      (LeanInfer.Models.qwen4EngramHookFor 40 2048 248320 256 (some 1)).toOption ==
+        some (some LeanInfer.Models.qwen4Engram20B)))
+    results := results.push (← check "unhooked miniature diagnostic remains shard-free" (
+      (LeanInfer.Models.qwen4EngramHookFor 2 64 64 2 none).toOption == some none))
+    IO.FS.writeBinFile linferPath fullImage
     let rtPre ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false
     try
       let (toksW1, statsW1) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false
@@ -634,6 +670,10 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
         statsW4.mtpAccepted <= statsW4.mtpDrafted && statsW4.mtpDrafted <= 3 * statsW4.mtpSteps &&
         (completionTextWithStatsJson "ok" statsW4).contains
           ("\"mtp_drafted\":" ++ toString statsW4.mtpDrafted ++ ",")))
+      results := results.push (← check "only the miniature model selects four hash heads" (
+        rtPre.pleTables.vocabSizes.size == 4 && rtPre.engram?.any (·.hook.numHashHeads == 4)))
+      results := results.push (← check "PLE forward rejects a detached shard" (←
+        fails ({ rtPre with engram? := none }.generateTokens #[1, 2] 1)))
       results := results.push (← check "blk.40 MTP width=4 matches width=1 greedy target exactly" (
         toksW1.length == 5 && toksW1 == toksW4))
       let (whole, _) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 1 none 5

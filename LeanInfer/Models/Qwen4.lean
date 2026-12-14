@@ -206,4 +206,19 @@ def qwen4EngramFileBytes : Nat :=
   let pages := (qwen4Engram20B.numRows + qwen4Engram20B.rowsPerPage - 1) / qwen4Engram20B.rowsPerPage
   pages * qwen4Engram20B.pageBytes
 
+/-- Select the hash geometry from the model, never from the shard length.
+    The two-layer host fixture uses primes 3, 5, 7 and 11, all within one page.
+    Smaller diagnostic models without a PLE layer need no shard. -/
+def qwen4EngramHookFor (layers hidden vocab experts : Nat) (anchor : Option Nat) :
+    Except String (Option EngramHookSpec) :=
+  if anchor = some qwen4Engram20B.anchorLayer then
+    if layers = 2 ∧ hidden = 64 ∧ vocab = 64 ∧ experts = 2 then
+      .ok (some { qwen4Engram20B with numRows := 60, numHashHeads := 4 })
+    else
+      .ok (some qwen4Engram20B)
+  else if anchor = none ∧ layers < 40 ∧ hidden < 2048 ∧ vocab < 248320 then
+    .ok none
+  else
+    .error "Qwen4Runtime: expected layer-1 PLE for the 20B Engram shard"
+
 end LeanInfer.Models

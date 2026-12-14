@@ -19,9 +19,13 @@ Build `linfer-hexagon-emit` and run `bash scripts/build-cdsp.sh` with a v79-capa
 
 On Android, a Bionic host opens `libcdsprpc.so` directly. Under glibc NixOS set `LINFER_CDSP_BIONIC` to the absolute helper path and expose Android's linker, vendor libraries and FastRPC devices. Set `ADSP_LIBRARY_PATH` to include the skeleton directory. Run `linfer-serve --cdsp` with the model, tokenizer and Engram paths. Check the probe in `/health` before recording any CDSP benchmark. A server may continue on CPU after a failed probe.
 
+## Qwen4 Engram shard
+
+Supply `--engram PATH.hqpage` alongside `--model` for Qwen4-35B-A3B serving, perplexity and tuning. The loader requires the layer-1 PLE anchor and at least 10,922,913,792 bytes for all 16 hash heads. Missing or truncated shards fail before weight preload. The loader verifies CRCs on demand, so keep the full model and shard hashes with quality receipts. See the [Engram Spec Card](SPEC_CARDS/ENGRAM_GUARD.md) for diagnostic fixtures.
+
 ## Limiting bank preloads
 
-Use `linfer-serve --model MODEL --preload-limit-mib 2048` to cap the total resident bank payload at 2048 MiB. Each bank rounds up independently to a whole MiB. The loader checks current headroom before each candidate and pages banks that would leave less than 2560 MiB plus 8 MiB staging. A later smaller bank can still fit. With a cap, missing headroom data forces paging. Set the cap to zero to page every bank, including bank zero. This removes resident CDSP weight buffers even if the probe succeeds.
+Use `linfer-serve --model MODEL --engram ENGRAM --preload-limit-mib 2048` to cap the total resident bank payload at 2048 MiB. Each bank rounds up independently to a whole MiB. The loader checks current headroom before each candidate and pages banks that would leave less than 2560 MiB plus 8 MiB staging. A later smaller bank can still fit. With a cap, missing headroom data forces paging. Set the cap to zero to page every bank, including bank zero. This removes resident CDSP weight buffers even if the probe succeeds.
 
 Omit the flag for the original automatic policy. Combining it with `--paged-moe` retains forced paging and applies the cap to any remaining candidates. Monitor actual device memory separately because activations, FastRPC scratch and other processes are outside the [bank budget](SPEC_CARDS/BANK_PRELOAD.md).
 
