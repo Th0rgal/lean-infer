@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Pin, verify and optionally build the off-device llama.cpp references."""
 import argparse
 from datetime import datetime, timezone
@@ -6,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import shlex
 import subprocess
 import sys
 
@@ -43,20 +43,30 @@ def prepare(args, out, receipt):
     revision, tree = PINS[args.variant]
 
     def git(*argv):
-        return subprocess.check_output(["git", "-C", src, *argv], text=True).strip()
+        return subprocess.check_output(["git", "-C", src, *argv], encoding="utf-8").strip()
 
     subprocess.run(["git", "init", "-q", src], check=True)
-    origin = args.local_repo.resolve() if args.local_repo else UPSTREAM
-    git("fetch", "--no-tags", "--depth=1", origin, revision)
+    if args.local_repo:
+        # Protocol v0/v1 can reject unadvertised ancestors. Use v2 for this
+        # local fetch only, without modifying either repository's config.
+        origin = args.local_repo.resolve(strict=True)
+        receipt["local_repo"] = str(origin)
+        git("-c", "protocol.version=2", "fetch", "--no-tags", "--depth=1", origin, revision)
+    else:
+        receipt["upstream"] = UPSTREAM
+        git("fetch", "--no-tags", "--depth=1", UPSTREAM, revision)
     git("checkout", "--detach", "FETCH_HEAD")
-    receipt.update(upstream=UPSTREAM, revision=verify(git("rev-parse", "HEAD"), revision, "HEAD"))
+    receipt["revision"] = verify(git("rev-parse", "HEAD"), revision, "HEAD")
     if args.variant == "tri-v2":
         patch = out / "tri-v2.patch"
         if args.patch:
+            receipt["local_patch"] = str(args.patch.resolve())
             patch.write_bytes(args.patch.read_bytes())
         else:
-            subprocess.run(["curl", "--proto", "=https", "-fsSL", PATCH_URL, "-o", patch], check=True)
-        receipt.update(patch_url=PATCH_URL, patch_sha256=verify(digest(patch), PATCH_SHA, "patch"))
+            receipt["patch_url"] = PATCH_URL
+            subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https",
+                            "-fsSL", PATCH_URL, "-o", patch], check=True)
+        receipt["patch_sha256"] = verify(digest(patch), PATCH_SHA, "patch")
         git("apply", "--check", "--index", patch)
         git("apply", "--index", patch)
     receipt["tree"] = verify(git("write-tree"), tree, "source tree")
@@ -76,6 +86,29 @@ def prepare(args, out, receipt):
     receipt["source_verified"] = True
 
 
+def object_targets(root):
+    """Find the three smoke targets even when CMake batches model sources."""
+    wanted = ("qwen4exp.cpp", "llama-mmap.cpp", "ggml-backend.cpp")
+    found = {name: [] for name in wanted}
+    for row in json.loads((root / "compile_commands.json").read_text(encoding="utf-8")):
+        cwd = Path(row["directory"])
+        src = cwd / row["file"]
+        name = src.name
+        if name not in found:
+            if not (src.is_relative_to(root) and src.is_file() and src.suffix in (".cpp", ".cxx")
+                    and "qwen4exp.cpp" in src.read_text(encoding="utf-8")):
+                continue
+            name = "qwen4exp.cpp"
+        output = row.get("output")
+        if not output:  # Older CMake only records the compiler command.
+            argv = shlex.split(row["command"])
+            output = argv[argv.index("-o") + 1]
+        found[name].append(str((cwd / output).resolve().relative_to(root)))
+    for name in wanted:
+        verify(len(found[name]), 1, f"compile targets for {name}")
+    return [found[name][0] for name in wanted]
+
+
 def build(args, out, receipt):
     root = out / "cmake"
     flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
@@ -89,22 +122,19 @@ def build(args, out, receipt):
     receipt["configure"] = ["cmake", "-S", str(out / "source"), "-B", str(root), *flags]
     subprocess.run(receipt["configure"], check=True)
     receipt["toolchain"] = {}
-    cache = (root / "CMakeCache.txt").read_text()
+    cache = (root / "CMakeCache.txt").read_text(encoding="utf-8")
     for line in cache.splitlines():
         if line.startswith(("CMAKE_C_COMPILER:", "CMAKE_CXX_COMPILER:", "CMAKE_CUDA_COMPILER:",
                             "CMAKE_COMMAND:", "CMAKE_MAKE_PROGRAM:")):
             name, path = line.split("=", 1)
-            version = subprocess.check_output([path, "--version"], text=True).strip()
+            if not path or path.endswith("-NOTFOUND"):
+                continue
+            version = subprocess.check_output([path, "--version"], encoding="utf-8").strip()
             receipt["toolchain"][name.split(":")[0]] = {"path": path, "version": version}
     receipt["compile_commands_sha256"] = digest(root / "compile_commands.json")
     receipt["cmake_cache_sha256"] = digest(root / "CMakeCache.txt")
     if args.stage == "objects":
-        # CMake batches model sources in generated unity translation units.
-        units = [p for p in (root / "src/CMakeFiles/llama.dir/Unity").glob("*.cxx")
-                 if "qwen4exp.cpp" in p.read_text()]
-        verify(len(units), 1, "Qwen4 unity translation units")
-        targets = [str(units[0].relative_to(root)) + ".o", "src/CMakeFiles/llama.dir/llama-mmap.cpp.o",
-                   "ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o"]
+        targets = object_targets(root)
     else:
         targets = list(TOOLS)
     receipt["build"] = ["cmake", "--build", str(root), "--parallel", "1", "--target", *targets]
@@ -149,7 +179,7 @@ def main():
         receipt["complete"] = True
     finally:
         receipt["ended"] = datetime.now(timezone.utc).isoformat()
-        (out / "reference.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (out / "reference.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

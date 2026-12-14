@@ -58,10 +58,16 @@ python3 scripts/llama_reference.py upstream build/up-cuda --stage tools --cuda
   the architecture detected on that host. Hexagon, Vulkan and Metal stay off.
   Even with tri-v2 enabled these runs cannot establish Qualcomm throughput.
 - For offline reuse pass `--local-repo /path/to/llama.cpp` containing the
-  requested commit, plus `--patch /path/to/tri-v2.patch` for tri-v2.
+  requested commit and its full tree, plus `--patch /path/to/tri-v2.patch`
+  for tri-v2. Local fetches use Git protocol v2 to support non-tip commits.
+  The receipt records the input paths in `local_repo` and `local_patch`.
+  Downloads use `upstream` and `patch_url` respectively.
   A changed patch must fail before application. Use a new output directory
   for every invocation. Keep the receipt, build logs, `cmake/CMakeCache.txt`
   and `cmake/compile_commands.json`. Check the **stage** and `complete` flag.
+
+Run `python3 -B tests/llama_reference_test.py` for offline regression checks
+using a temporary Git clone and synthetic CMake data. No compiler is needed.
 
 ## Run controlled comparisons
 
