@@ -1509,6 +1509,42 @@ typedef struct {
     int err_rc;
 } MoeRoutedCtx;
 
+/* Private to a worker invocation, reused for all its active experts. */
+static uint8_t *moe_weight_scratch(size_t len) {
+#if defined(__linux__) && defined(O_DIRECT)
+    if (len % LINFER_PAGE == 0) {
+        void *ptr = NULL;
+        if (posix_memalign(&ptr, LINFER_PAGE, len) == 0) return ptr;
+    }
+#endif
+    return malloc(len);
+}
+
+static int moe_read_expert(const LinferBank *bank, uint64_t off, uint8_t *dst, size_t len) {
+    if (bank->file_size > (uint64_t)INT64_MAX - 4095ULL) return EOVERFLOW;
+    if (bank->file_off > bank->file_size || bank->byte_len > bank->file_size - bank->file_off ||
+        off > bank->byte_len || len > bank->byte_len - off) return EIO;
+    uint64_t pos = bank->file_off + off;
+#if defined(__linux__) && defined(O_DIRECT)
+    /* Only worker-owned RAM can be the direct destination, never rpcmem or Lean arrays. */
+    if ((pos | (uintptr_t)dst | len) % LINFER_PAGE == 0) {
+        while (len) {
+            size_t ask = len < (4u << 20) ? len : (4u << 20);
+            ssize_t n = pread(bank->fd, dst, ask, (off_t)pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return errno;
+            if (n == 0) return EIO;
+            pos += (size_t)n;
+            dst += n;
+            len -= (size_t)n;
+            if (len % LINFER_PAGE != 0) break; /* short read left an unaligned suffix */
+        }
+        if (!len) return 0;
+    }
+#endif
+    return odirect_read_span(bank->fd, pos, bank->file_size, dst, len);
+}
+
 static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     MoeRoutedCtx *c = (MoeRoutedCtx *)vctx;
     uint32_t per = (c->num_active + nth - 1u) / nth;
@@ -1521,8 +1557,8 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
         if (hm > max_hm) max_hm = hm;
     }
     if (max_hm == 0u) return;
-    uint8_t *gu_tmp = c->b_gu->paged ? (uint8_t *)malloc((size_t)c->gu_one) : NULL;
-    uint8_t *dn_tmp = c->b_dn->paged ? (uint8_t *)malloc((size_t)c->dn_one) : NULL;
+    uint8_t *gu_tmp = c->b_gu->paged ? moe_weight_scratch((size_t)c->gu_one) : NULL;
+    uint8_t *dn_tmp = c->b_dn->paged ? moe_weight_scratch((size_t)c->dn_one) : NULL;
     int8_t *sub_xq = (int8_t *)malloc((size_t)max_hm * ct_h * 64u);
     float *sub_xs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
     float *sub_bs = (float *)malloc((size_t)max_hm * ct_h * sizeof(float));
@@ -1540,12 +1576,12 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
             uint32_t eid = c->active_eids[ai], h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
             const uint8_t *gu_w = NULL, *dn_w = NULL;
             if (c->b_gu->paged) {
-                int r = odirect_read_span(c->b_gu->fd, c->b_gu->file_off + c->gu_off + (uint64_t)eid * c->gu_one, c->b_gu->file_size, gu_tmp, c->gu_one);
+                int r = moe_read_expert(c->b_gu, c->gu_off + (uint64_t)eid * c->gu_one, gu_tmp, (size_t)c->gu_one);
                 if (r != 0) { __atomic_store_n(&c->err_rc, r, __ATOMIC_RELAXED); break; }
                 gu_w = gu_tmp;
             } else gu_w = c->b_gu->ptr + c->gu_off + (uint64_t)eid * c->gu_one;
             if (c->b_dn->paged) {
-                int r = odirect_read_span(c->b_dn->fd, c->b_dn->file_off + c->dn_off + (uint64_t)eid * c->dn_one, c->b_dn->file_size, dn_tmp, c->dn_one);
+                int r = moe_read_expert(c->b_dn, c->dn_off + (uint64_t)eid * c->dn_one, dn_tmp, (size_t)c->dn_one);
                 if (r != 0) { __atomic_store_n(&c->err_rc, r, __ATOMIC_RELAXED); break; }
                 dn_w = dn_tmp;
             } else dn_w = c->b_dn->ptr + c->dn_off + (uint64_t)eid * c->dn_one;

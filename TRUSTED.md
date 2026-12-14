@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 1691 lines, fnv1a64=0xddf10f51b553dc45
+`c/linfer_host_shim.c`, 1727 lines, fnv1a64=0xcb87d586473ceaae
 `LeanInfer/Host/OdirectFfi.lean`, 107 lines, fnv1a64=0x1feac4e855f78029
 
 - **Does:** Twenty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -107,7 +107,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_bank_open` / `linfer_bank_close` manage a 32-slot generation-counted and reference-counted
   (`active_ops` + condition variable) VA-bank table (`paged = 0` preloads via `O_DIRECT` into `rpcmem`
   when `cdsp_h64 != 0` and the allocation including control and scratch fits 1850 MiB, or 4096-aligned anonymous RAM; `paged = 1` keeps the
-  `O_DIRECT` descriptor for on-demand 4096-aligned `odirect_read_span` reads). `linfer_bank_read_f32`,
+  uncached descriptor for on-demand reads). `linfer_bank_read_f32`,
   `linfer_bank_embed_row`, and `linfer_bank_gemm` validate `uint64_t` slice bounds against `byte_len`,
   use `memcpy`/byte loads (zero strict-aliasing UB), dispatch zero-copy `rpcmem` super-tile GEMVs
   (`>= 4M` weights, 65536-row strips) to CDSP Method 2 when `cdsp_h64 != 0`, and otherwise execute
@@ -121,6 +121,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, argmax / double-precision
   log-sum-exp NLL, 4-stream Hyper-Connection RMSNorm/gate/inject, dilated causal depthwise Conv1d,
   and single-quantize parallel active-expert MoE routing/SwiGLU/combine across `par_run`.
+  `moe_read_expert` reads aligned paged projections directly into worker-owned scratch
+  on Linux and Android. See [the paged expert card](SPEC_CARDS/PAGED_EXPERT_IO.md)
+  for fallback paths, ownership and tests.
   `linfer_telemetry_set` / `linfer_telemetry_get` publish `/health`
   `(phase, tok_s, tokens_generated)` counters via C11 `__atomic` loads/stores (zero cross-thread
   `IO.Ref` sharing).
@@ -134,10 +137,17 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `runLiveTuneCampaign`, and `linfer-serve` with loaded `Qwen4Runtime`).
 - **Not tested:** Full 40-layer Qwen4 WikiText-2 PPL `< 5.25` and folded-Razr Wave 3–5 throughput gates.
 
+## Standalone host test fixture
+
+`tests/expert_read.c`, 182 lines, fnv1a64=0x92cba891d6b70ca3
+
+`tests/expert_read.sh` builds an isolated Linux test executable with read and allocation
+instrumentation. The fixture is locked for audit and is never linked into the runtime.
+
 ## Axiom-audit modules
 
 `LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
-`LeanInfer/Proofs/AxiomAudit.lean`, 136 lines, fnv1a64=0x6622f47d8366a035
+`LeanInfer/Proofs/AxiomAudit.lean`, 137 lines, fnv1a64=0x55d1a4b485f0e6ac
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
   `LeanInfer.*` constant) and the hand-listed theorem audit.

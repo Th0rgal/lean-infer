@@ -44,6 +44,7 @@ def wave1PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.forgedPinnedBytesMutant_not_sound
   , ``LeanInfer.Proofs.signedI32OverflowBankMutant_not_sound
   , ``LeanInfer.Proofs.forgedHostOffsetMutant_not_sound
+  , ``LeanInfer.Proofs.expertRead_progress
   , ``LeanInfer.Proofs.wrongSlotDirectIoMutant_not_sound
   , ``LeanInfer.Proofs.unalignedBufferDirectIoMutant_not_sound
   , ``LeanInfer.Proofs.clobberingMetadataDirectIoMutant_not_sound
