@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2054 lines, fnv1a64=0x4a39aca1b5374984
+`c/linfer_host_shim.c`, 2082 lines, fnv1a64=0x7f287547c264740e
 `LeanInfer/Host/OdirectFfi.lean`, 115 lines, fnv1a64=0xed19f61ded3dbd66
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -264,3 +264,10 @@ leases. The caller must enforce the [projection buffer contract](SPEC_CARDS/CUDA
 and invalidate weight keys before bank identity reuse. Mock tests check dispatch,
 residency, failure handling and output bytes on the CPU. Driver and GPU behavior
 remain unverified.
+
+`cuda/dispatch.h`, 73 lines, fnv1a64=0x52f311a8aa4d98fc
+
+The optional projection dispatcher serializes one CUDA context per process.
+Bank leases protect immutable slices during lookup, reads and execution.
+After the final lease drains, close invalidates keys for that bank. The last
+bank close destroys the context. See [runtime scope](SPEC_CARDS/CUDA_PROJECTION.md).

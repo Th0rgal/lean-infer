@@ -770,6 +770,10 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     return linfer_err("bank table full", ENOMEM);
 }
 
+#ifdef LINFER_ENABLE_CUDA
+#include "../cuda/dispatch.h"
+#endif
+
 LEAN_EXPORT lean_obj_res linfer_bank_close(uint64_t bank_id) {
     if ((bank_id >> 48) != 0u) return linfer_err("invalid bank_id", EINVAL);
     uint32_t slot = (uint32_t)(bank_id & 0xFFFFu), gen = (uint32_t)(bank_id >> 16);
@@ -787,6 +791,14 @@ LEAN_EXPORT lean_obj_res linfer_bank_close(uint64_t bank_id) {
         pthread_mutex_unlock(&g_bank_mu);
         return linfer_err("bank cache cleanup", rc);
     }
+#ifdef LINFER_ENABLE_CUDA
+    rc = cuda_drop_bank(bank_id, b);
+    if (rc) {
+        b->closing = 0;
+        pthread_mutex_unlock(&g_bank_mu);
+        return linfer_err("CUDA bank cleanup", rc);
+    }
+#endif
     uint8_t *ptr = b->ptr; int is_rpc = b->is_rpcmem, fd = b->fd;
     b->ptr = NULL; b->fd = -1; b->in_use = 0; b->closing = 0; b->gen++;
     pthread_mutex_unlock(&g_bank_mu);
@@ -1280,13 +1292,19 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
         bank_release(b); return linfer_err("gemm weight slice out of bounds", EINVAL);
     }
     uint8_t *tmp_w = NULL; const uint8_t *w_ptr = NULL;
-    if (b->paged) {
-        tmp_w = (uint8_t *)malloc((size_t)need_w);
-        if (!tmp_w) { bank_release(b); return linfer_err("malloc weight failed", ENOMEM); }
-        int rrc = odirect_read_span(b->fd, b->file_off + in_bank_off, b->file_size, tmp_w, need_w);
-        if (rrc != 0) { free(tmp_w); bank_release(b); return linfer_err("paged weight pread failed", rrc); }
-        w_ptr = tmp_w;
-    } else w_ptr = b->ptr + in_bank_off;
+#ifdef LINFER_ENABLE_CUDA
+    const char *cuda_mib = !cdsp_h64 && fmt_tag <= 3u ? getenv("LINFER_CUDA_MIB") : NULL;
+    if (!cuda_mib)
+#endif
+    {
+        if (b->paged) {
+            tmp_w = (uint8_t *)malloc((size_t)need_w);
+            if (!tmp_w) { bank_release(b); return linfer_err("malloc weight failed", ENOMEM); }
+            int rrc = odirect_read_span(b->fd, b->file_off + in_bank_off, b->file_size, tmp_w, need_w);
+            if (rrc != 0) { free(tmp_w); bank_release(b); return linfer_err("paged weight pread failed", rrc); }
+            w_ptr = tmp_w;
+        } else w_ptr = b->ptr + in_bank_off;
+    }
 
     lean_object *y_ba = lean_alloc_sarray(1, (size_t)y_need, (size_t)y_need);
     float *y_out = (float *)lean_sarray_cptr(y_ba);
@@ -1324,6 +1342,16 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
         free(x_work);
     }
 
+#ifdef LINFER_ENABLE_CUDA
+    if (cuda_mib) {
+        int rc = cuda_projection(cuda_mib, b, src_bank_id, in_bank_off, need_w, xq_all,
+                                 xs_all, bias_all, y_out, bits, rows, ct, m_tokens);
+        free(xq_all); free(xs_all); free(bias_all);
+        bank_release(b);
+        if (rc) { lean_dec_ref(y_ba); return linfer_err("CUDA projection", rc); }
+        return lean_io_result_mk_ok(y_ba);
+    }
+#endif
     HostGemmCtx ctx = { fmt_tag, cdsp_fmt, bits, gb, pb, tst, m_tokens, rows, cols, ct,
                         w_ptr, x_in, xs_all, bias_all, xq_all, y_out };
     uint32_t want = ((uint64_t)rows * cols * m_tokens < 262144ULL) ? 1u : (rows / 4u);

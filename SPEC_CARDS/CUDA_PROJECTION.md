@@ -137,3 +137,37 @@ output with one upload and one hit. A changed bank generation misses. Tests
 cover exact-fit and insufficient budgets, invalidation, eviction and injected
 module, allocation, copy, launch and synchronization failures. These tests do
 not verify the actual CUDA ABI, JIT, context lifetime or kernel execution.
+
+## Host runtime integration on Linux
+
+The default build excludes the driver. To build the optional path with
+a pinned projection, use a clean checkout and build directory.
+
+```sh
+python3 cuda/embed.py .lake/build/cuda
+lake -KlinferCuda=1 build linfer-serve linfer-host-test
+bash tests/cuda_runtime.sh
+```
+
+Generate the include afresh for each source or compiler change. The
+generator refuses to overwrite an existing file. The integration test
+preloads the CPU mock driver into the test executable on glibc. It checks
+host regressions, completed launches, cache hits, uploads and close status.
+Both binaries must use the same build configuration. Rebuilding without
+the option disables the CUDA code.
+
+On admitted compute only, set `LINFER_CUDA_MIB` to a positive decimal
+integer for the device slab. Budget separately for host weights, driver
+context, generated module, CPU activations and transient paged reads.
+The CUDA option applies to quantized bank projections with a zero CDSP
+handle. Unset the variable to use the standard dispatcher. Driver and
+capacity errors propagate to the caller. A binary built without CUDA
+ignores this variable, so require actual completion counters as evidence.
+
+The host quantizes activations. It holds a bank lease throughout the
+operation and serializes the cache check, optional paged read, dispatch
+and result transfer. Closing a bank drains its leases before invalidating
+keys. The last close destroys the shared context and logs aggregates to
+stderr. Routed experts, float projections, attention and recurrent state
+remain on CPU in this path. This is a hybrid execution mode. It does not
+establish CUDA performance parity.
