@@ -167,3 +167,53 @@ separate tracks. This client supplies no hardware counters for GPU memory,
 dispatches, effective bandwidth, queue depth, layer timing, expert locality,
 allocations, energy or thermal throttling. Collect those from the corresponding
 profiler under the same conditions before making hardware or release claims.
+
+## Diagnose host operation costs
+
+Run a separate diagnostic with `linfer-serve --op-profile NEW_FILE`.
+Keep the model, tokenizer, residency and workload fixed. Profiling adds
+overhead, so collect the release timing series with this option disabled.
+The profiler requires a loaded model and either a PPL evaluation or a
+positive `--max-requests`. It cannot be combined with `--tune-out`.
+
+```sh
+linfer-serve --model "$MODEL" --engram "$ENGRAM" --tokenizer "$TOKENIZER" \
+  --ppl-eval "$CORPUS" --ppl-window 512 --ppl-max-tokens 4096 \
+  --op-profile ppl-ops.json
+linfer-serve --model "$MODEL" --engram "$ENGRAM" --tokenizer "$TOKENIZER" \
+  --host 127.0.0.1 --port 18090 --mtp-width 1 --max-requests 1 \
+  --op-profile chat-ops.json
+```
+
+For the second command, submit a single chat POST from another terminal.
+Health checks also consume the finite connection allowance. The ordinary
+benchmark client terminates the daemon after sampling, so run this finite
+server separately and let it exit normally. Record the command, revision,
+build and input hashes beside the profile. There is no file output in the
+hot path. The CLI writes one aggregate to a fresh path after the workload.
+
+The `linfer-op-profile-v1` JSON has `clock="host_monotonic_ns"`,
+`inclusive=true`, a `dropped` counter and an `operations` array. Use only a
+successful workload with zero dropped spans. Each operation has a unique
+`name`, `calls`, `rows`, `total_ns` and `max_ns`. Row counts describe work,
+including repeated computation, padded verification and projection batches.
+They cannot substitute for generated token counts. The first name segment
+is `prefill`, `decode`, `ppl` or `forward` for direct model API calls.
+
+| Name after the phase | Included work |
+| --- | --- |
+| `layer.0`, … | Whole backbone layer through final injection, before trace writes |
+| `gemm.b.0.dn.qkv`, `gemm.lm_head`, … | Named matrix projection including host bank resolution, reads and dispatch |
+| `embedding`, `hyper.b.0.ahc`, … | Embedding lookup or hyper-connection mixing with optional injection projection |
+| `ple.b.1.ple`, `engram.b.1.ple` | Full PLE and its nested row lookup, decoding and assembly |
+| `qsa.b.3.sa`, `attend.b.3.sa` | Full sparse attention and its attention call |
+| `deltanet.b.0.dn`, `recurrent.b.0.dn` | Full DeltaNet and its recurrent step |
+| `moe.b.0.moe`, `routed.b.0.moe` | Full MoE and its routed operation including final combination |
+| `mtp_warm`, `mtp_draft`, `mtp_verify`, `mtp_rollback` | Cache warmup, one draft, target verification, or replay after rejection |
+
+Rank operations within one scope at a time. Summing parent and child
+durations double counts time. For example, a rollback includes replayed
+layers and possibly cache warmup. Host elapsed time includes waiting,
+scheduling and nested profiler overhead. This profile cannot identify a
+CPU, GPU or DSP kernel, nor establish exclusive compute time or speedup.
+The [spec card](SPEC_CARDS/OP_PROFILE.md) describes the bounds and checks.
