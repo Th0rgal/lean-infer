@@ -32,3 +32,35 @@
   - **Outside scope:** on-device `≥ 350 tok/s` `pp512` prefill, `hexagon-sim` cosine similarity, the indexer that chooses the 128 blocks, and any new C. `c/` and `TRUSTED.md` are not modified.
 
 - **Host enforcement:** `linfer-cpu-test` fails unless `evalQsaDense?` and `evalQsaOnlineFlash?` agree within `1e-5` and stay finite on the sequential mask, the `M = 4` MTP mask, and a `kvSeqLen = 4` history prefix (block 0 cached, block 1 the new MTP tile), rewriting an unselected KV block does not change the output, and a non-causal mask is refused. `linfer-hexagon-emit qsa` fails unless the lowered module passes `isFreestandingHexagonModule` (`0 alloca`, `0` globals, only `cdspLeafExterns`).
+
+## Host reference mask for Qwen4
+
+Base `23b210e`. In `LeanInfer/Host/Runtime.lean`, the production host
+indexer ranks **512 complete groups** of four keys for a budget of 2048.
+The last zero to three visible tokens form a separate partial group.
+The earlier 128-block DSP planning example above does not implement this
+production limit. A DSP plan must account for the tail separately.
+
+At 2052 tokens with increasing scores, group zero drops out and keys
+4 through 2051 are visible. At 2055 tokens, the same full groups and
+three additional tail keys are visible. Reserving one of the 512 slots
+for the tail would incorrectly drop four keys in both cases.
+
+For finite nonnegative scores the host ranks in descending order with
+lower group indices first on ties. PyTorch topk can choose differently
+on ties. The host audit covers `qsaFutureHidden`, `qsaTailVisible` and
+`qsaCompleteGroup` for arbitrary selections. Ranking itself and the
+indexer's numerical scores remain outside these proofs.
+
+`linfer-host-test` checks increasing scores across the transition, future
+masking and ties. For an independent check, run the following from the
+repository root after a host build with the offline reference stack
+in [BF16_STREAM.md](../docs/BF16_STREAM.md).
+
+```sh
+lake env lean --run tests/qsa_ids.lean > qsa-ids.txt
+python3 tests/qsa_reference.py qsa-ids.txt
+```
+
+This checks exact position sets using distinct synthetic scores. It
+does not measure attention values or the quality of a checkpoint.
