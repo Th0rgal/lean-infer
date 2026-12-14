@@ -21,3 +21,31 @@ For a 512-token prefill, pass `--tune-out receipts.json --tune-prompt TEXT_PATH`
 A trusted device monitor must expose three readable decimal files. Set `LINFER_ADSP_SSR_COUNT` and `LINFER_LMKD_KILL_COUNT` to cumulative event counter paths and `LINFER_PEAK_TEMP_MC` to a running peak in millidegrees Celsius. Verify collector coverage and freshness separately. Missing or malformed samples and counter resets abort tuning. The host samples the counters before and after each run, uses process-lifetime VmHWM and records positive net growth of system-wide Cached in KiB. Concurrent activity can affect this reading. A zero delta alone cannot establish that no transient caching occurred.
 
 Host tests inject an unsafe first run and stable subsequent totals. These synthetic samples exercise selection only.
+
+## Batched host projection
+
+For off-device qualification, `LINFER_CDSP_BATCH=1` permits resident rpcmem
+projections of at least 4,194,304 quantized weights to use Method 2 for
+all supported token counts. Other settings retain the existing threshold
+of at most two tokens with one token per command. Floating-point tensors,
+paged banks and routed MoE still use their own paths. No change to the ABI,
+allocation size, DSP skeleton or FastRPC synchronization is required.
+
+The input limit is the smaller of eight and 65,536 divided by padded columns,
+rounded down. For each resulting batch the row strip is 65,536 divided by
+the actual token count, rounded down to a multiple of 64. Width one uses
+command 1. Wider batches use command 2 with accumulation disabled.
+`rpc_batch_windows` proves that both windows fit and at least one tile
+row fits. In C, the caller checks tensor spans and the strip checks both
+vector lengths before copying. The host writes zero padding directly in
+the shared input window and crops each output into its final destination
+only after successful completion. Any strip failure discards the result.
+
+The bridge fixture exercises the same dispatcher below the runtime size
+threshold, including a nonzero offset, padded columns, cropped rows and
+a single-token tail. It expects 17 versus 5 commands on a 17 × 8195 × 63
+case and 64 commands for 512 tokens on 64 × 63 weights. It checks every
+output against known HQ4 levels. The mock provider uses the scalar skeleton.
+Counts describe dispatches only. Physical execution, VTCM acquisition,
+watchdog behavior and speed remain unverified. Keep the opt-in disabled
+in production until the staged device gate passes.
