@@ -64,8 +64,12 @@ count and uses uniform importance for zero-count experts.
   both `L` and `e` with decimal indices. Use that exact `src` without
   the plan's `expert` field. Each legacy entry has one block. The current
   CLI expects a 2-D source and cannot directly pack a merged 3-D tensor.
-- Routed down projections need post-SwiGLU inputs. This pilot omits them,
-  token embeddings, convolutions, Engram table rows, vision and MTP.
+- Apply the same slicing rule to `down_proj`. Its input is the elementwise
+  product of the activated gate and the up branch. A pre-hook replays only
+  those two projections for the selected rows in eager order. This adds
+  calibration work. It leaves the reference forward path unchanged.
+- The pilot omits token embeddings, convolutions, Engram table rows,
+  vision and MTP.
   Missing names use uniform weights in the current packer. Confirm the
   source names before interpreting a calibrated run.
 
