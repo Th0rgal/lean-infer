@@ -235,7 +235,7 @@ def verify_reference_options(cfg):
                                      str(cfg["width"] - 1)], "need pinned draft-mtp options for width")
 
 
-def parse(cfg, data):
+def parse(cfg, data, *, text_completion=False):
     require(data["model"] == cfg["model_id"], "model mismatch")
     usage = data["usage"]
     pp, count = usage["prompt_tokens"], usage["completion_tokens"]
@@ -249,10 +249,17 @@ def parse(cfg, data):
     require(len(data["choices"]) == 1, "expected one completion")
     choice = data["choices"][0]
     require(choice["finish_reason"] in ("stop", "length"), "failed completion")
-    require(isinstance(choice["message"], dict) and
-            all(choice["message"].get(k) in (None, "") for k in ("reasoning_content", "reasoning")),
-            "unexpected reasoning tokens")
-    content = choice["message"]["content"]
+    if text_completion:
+        require(cfg["engine"] == "llama.cpp" and choice["finish_reason"] == "length",
+                "expected llama.cpp length stop")
+        require(data.get("timings") is not None and "cache_n" in data["timings"],
+                "missing evaluated prompt evidence")
+        content = choice["text"]
+    else:
+        require(isinstance(choice["message"], dict) and
+                all(choice["message"].get(k) in (None, "") for k in ("reasoning_content", "reasoning")),
+                "unexpected reasoning tokens")
+        content = choice["message"]["content"]
     require(isinstance(content, str) and content, "empty completion")
     timing = {"prefill_ms": None, "decode_ms": None, "mtp_steps": None, "mtp_accepted": None}
     if cfg["engine"] == "linfer":
@@ -273,15 +280,15 @@ def parse(cfg, data):
     return dict(prompt_tokens=pp, completion_tokens=count, output_sha256=sha(content.encode()), **timing)
 
 
-def measure(server, cfg, port, body):
+def measure(server, cfg, port, body, endpoint):
     before = stats(server.pid)
     started = utc()
     start = time.monotonic_ns()
-    response = request(port, "/v1/chat/completions", cfg["timeout_s"], body)
+    response = request(port, endpoint, cfg["timeout_s"], body)
     elapsed = (time.monotonic_ns() - start) / 1e6
     after = stats(server.pid)
     require(server.poll() is None, "server terminated during benchmark")
-    sample = parse(cfg, response)
+    sample = parse(cfg, response, text_completion=endpoint == "/v1/completions")
     sample.update(start=started, elapsed_ms=elapsed, process_peak_kib=after.get("VmHWM"))
     for name in ("read_bytes", "syscr"):
         sample[name] = None
@@ -291,7 +298,16 @@ def measure(server, cfg, port, body):
     return sample
 
 
-def run(cfg, receipt, save):
+def chat_body(cfg, prompt):
+    require(prompt.strip(), "empty prompt")
+    payload = dict(model=cfg["model_id"], max_tokens=cfg["tg"] + 1, stream=False,
+                   temperature=0, cache_prompt=False, enable_thinking=False,
+                   chat_template_kwargs={"enable_thinking": False},
+                   messages=[{"role": "user", "content": prompt}])
+    return json.dumps(payload, ensure_ascii=False).encode()
+
+
+def run(cfg, receipt, save, *, matched=None):
     validate(cfg)
     command(cfg, 0)  # Reject reserved flags before copying argv into the receipt.
     require(hasattr(os, "sched_getaffinity") and hasattr(os, "O_DIRECT")
@@ -299,12 +315,16 @@ def run(cfg, receipt, save):
     prompt = Path(cfg["prompt"]).read_bytes().decode("utf-8")
     require(not any(k.startswith(("LLAMA_ARG_", "GGML_")) for k in os.environ),
             "unset LLAMA_ARG_* and GGML_* overrides")
-    require(prompt.strip(), "empty prompt")
-    payload = dict(model=cfg["model_id"], max_tokens=cfg["tg"] + 1, stream=False,
-                   temperature=0, cache_prompt=False, enable_thinking=False,
-                   chat_template_kwargs={"enable_thinking": False},
-                   messages=[{"role": "user", "content": prompt}])
-    body = json.dumps(payload, ensure_ascii=False).encode()
+    body = chat_body(cfg, prompt)
+    endpoint = "/v1/chat/completions"
+    if matched is not None:
+        chat_hash, ids = matched
+        require(sha(body) == chat_hash and len(ids) == cfg["pp"], "matched prompt changed")
+        if cfg["engine"] == "llama.cpp":
+            endpoint = "/v1/completions"
+            body = json.dumps(dict(model=cfg["model_id"], prompt=ids, max_tokens=cfg["tg"] + 1,
+                                   temperature=0, stream=False, cache_prompt=False)).encode()
+        receipt.update(schema="linfer-cpu-phase-v1", endpoint=endpoint)
     require(len(body) <= 262144, "prompt exceeds server body limit")
     receipt.update(config=cfg, prompt_sha256=sha(prompt.encode()), request_sha256=sha(body),
                    binary_sha256=digest(cfg["binary"]),
@@ -317,6 +337,8 @@ def run(cfg, receipt, save):
                    harness_sha256=digest(__file__), samples=[], warmups=[])
     if cfg["engine"] == "linfer":
         require(receipt["artifacts"]["tokenizer"] == cfg["tokenizer_sha256"], "tokenizer mismatch")
+    if "expected_binary_sha256" in cfg:
+        require(receipt["binary_sha256"] == cfg["expected_binary_sha256"], "unexpected binary digest")
     save()
     # With zero warmups each repetition is the first inference on a fresh process.
     for _ in range(1 if cfg["warmups"] else cfg["repetitions"]):
@@ -339,7 +361,7 @@ def run(cfg, receipt, save):
                 for key, n in (("warmups", cfg["warmups"]),
                                ("samples", cfg["repetitions"] if cfg["warmups"] else 1)):
                     for _ in range(n):
-                        receipt[key].append(measure(server, cfg, port, body))
+                        receipt[key].append(measure(server, cfg, port, body, endpoint))
                         save()
             finally:
                 server.terminate()
