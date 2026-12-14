@@ -238,3 +238,18 @@ buffer sizes and the launch geometry in [CUDA_PROJECTION](SPEC_CARDS/CUDA_PROJEC
 Its C fixture uses the host shim as the numerical oracle. The default engine
 does not load either file. Host differential tests cover lane arithmetic and
 addressing. PTX compilation alone leaves GPU execution and parity unverified.
+
+## Optional Linux CUDA driver adapter
+
+`cuda/driver.h`, 199 lines, fnv1a64=0x32a5522f7fdec295
+`cuda/embed.py`, 34 lines, fnv1a64=0x856e091c43d1d992
+`tests/cuda_driver.c`, 161 lines, fnv1a64=0x043707ca26f2c069
+
+The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
+generator compiles the SHA-256-pinned projection into a private build include.
+Trust the compiler, generated include directory, LP64 Linux driver ABI and
+context lifecycle, dynamic loader, external serialization and immutable bank
+leases. The caller must enforce the [projection buffer contract](SPEC_CARDS/CUDA_PROJECTION.md)
+and invalidate weight keys before bank identity reuse. Mock tests check dispatch,
+residency, failure handling and output bytes on the CPU. Driver and GPU behavior
+remain unverified.
