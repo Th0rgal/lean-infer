@@ -161,17 +161,45 @@ def decoder(config, weights, device, i):
     return weights.assign(layer, prefix, device)
 
 
+def write_routes(out, selected, cfg, plan):
+    layers, k = cfg.num_hidden_layers, cfg.num_experts_per_tok
+    if len(selected) != len(plan) * layers:
+        raise ValueError("unexpected number of router observations")
+    with (out / "routes.csv").open("x", encoding="ascii") as f:
+        f.write("token,layer,expert,window,position,rank\n")
+        token = 0
+        for j, (_, _, n) in enumerate(plan):
+            rows = selected[j::len(plan)]
+            if any(row.shape != (n, k) or row.dtype != torch.long for row in rows):
+                raise ValueError("unexpected router shape or dtype")
+            for pos, by_layer in enumerate(torch.stack(rows, dim=1).tolist()):
+                for layer, experts in enumerate(by_layer):
+                    if len(set(experts)) != k or not 0 <= min(experts) <= max(experts) < cfg.num_experts:
+                        raise ValueError("invalid or duplicate expert")
+                    for rank, expert in enumerate(experts):
+                        f.write(f"{token},{layer},{expert},{j},{pos},{rank}\n")
+                token += 1
+
+
 @torch.inference_mode()
-def stream(config, weights, device, tokens, plan, out):
+def stream(config, weights, device, tokens, plan, out, routes=False):
+    selected = []
+    def record(module, inputs, outputs):
+        selected.append(outputs[2].detach().cpu())
     states, args = inputs(config, weights, device, tokens, plan)
     for i in range(config.num_hidden_layers):
         layer = decoder(config, weights, device, i)
+        hook = layer.mlp.gate.register_forward_hook(record) if routes else None
         for j, (_, _, n) in enumerate(plan):
             states[j] = layer(states[j], **args[j])
             write_matrix(out / f"layer-{i:03d}.f32", states[j], n, config.hidden_size * config.hc_count)
+        if hook is not None:
+            hook.remove()
         del layer
         print(f"layer {i + 1}/{config.num_hidden_layers} complete", file=sys.stderr, flush=True)
 
+    if routes:
+        write_routes(out, selected, config, plan)
     del args
     if device != "cpu":
         torch.cuda.empty_cache()
@@ -234,6 +262,8 @@ def capture(args):
     targets = positions(plan)
     size = 4 * (len(ids) + len(targets) * (1 + cfg.vocab_size) +
                 cfg.num_hidden_layers * cfg.hc_count * cfg.hidden_size * sum(n for _, _, n in plan))
+    if args.routes:
+        size += 48 * cfg.num_hidden_layers * cfg.num_experts_per_tok * sum(n for _, _, n in plan)
     if size > shutil.disk_usage(out.parent).free:
         raise ValueError(f"need a new output directory and {size} bytes of free disk")
     weights = Weights(root)
@@ -264,7 +294,10 @@ def capture(args):
         raise ValueError("insufficient free CUDA memory after checkpoint verification")
     out.mkdir()
     (out / "tokens.u32").write_bytes(args.tokens.read_bytes())
-    stream(cfg, weights, args.device, ids, plan, out)
+    stream(cfg, weights, args.device, ids, plan, out, args.routes)
+    if args.routes:
+        manifest.update(routes_sha256=digest(out / "routes.csv"),
+                        routes_kind="teacher-forced BF16 top-k in router rank order")
     manifest.update(finished_unix=time.time())
     (out / "capture.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (out / "complete").write_bytes(f"{len(targets)}\n".encode())
@@ -274,6 +307,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "text", "tokens", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--routes", action="store_true")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--cuda-budget-mib", type=int)
     args = parser.parse_args()
