@@ -9,6 +9,7 @@ import LeanInfer.Proofs.SwizzleProofs
 import LeanInfer.Proofs.Wave2Proofs
 import LeanInfer.Proofs.LinferManifestProofs
 import LeanInfer.Proofs.DoorbellProofs
+import LeanInfer.Proofs.GroupedProjectionProofs
 import LeanInfer.Proofs.VtcmMoeProofs
 import LeanInfer.Proofs.DeltaNetProofs
 import LeanInfer.Proofs.QsaFlashProofs

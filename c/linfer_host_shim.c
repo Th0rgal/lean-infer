@@ -2216,6 +2216,10 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+#ifdef LINFER_ENABLE_CUDA
+#include "../cuda/moe.h"
+#endif
+
 LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj, uint64_t expert_cdsp) {
     if (!lean_is_sarray(x_obj) || !lean_is_sarray(rlog_obj) || !lean_is_sarray(sh_out_obj) || !lean_is_sarray(sh_gate_obj))
         return linfer_err("moe_routed arg is not ByteArray", EINVAL);
@@ -2228,6 +2232,13 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
         lean_sarray_size(sh_out_obj) != (uint64_t)m_tok * h_dim * 4ULL ||
         lean_sarray_size(sh_gate_obj) != (uint64_t)m_tok * 4ULL)
         return linfer_err("moe_routed byte size mismatch", EINVAL);
+    const char *opt = getenv("LINFER_CUDA_EXPERTS");
+    int use_cuda = opt && strcmp(opt, "0");
+    if (use_cuda && (strcmp(opt, "1") || expert_cdsp))
+        return linfer_err("invalid or conflicting expert backend", EINVAL);
+#ifndef LINFER_ENABLE_CUDA
+    if (use_cuda) return linfer_err("CUDA experts not compiled", ENOTSUP);
+#endif
     pthread_once(&g_gemm_once, gemm_init_once);
     uint32_t cdsp_fmt = 3u - fmt_tag;
     uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
@@ -2300,6 +2311,9 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
                           do_fwht, h_dim, ei, num_active, offset, active_eids, hit_off, hit_m,
                           xq_in, xs_in, bias_in, hit_dn_out, 0 };
     if (expert_cdsp) mctx.err_rc = moe_routed_cdsp(expert_cdsp, &mctx, x_in);
+#ifdef LINFER_ENABLE_CUDA
+    else if (use_cuda) mctx.err_rc = moe_routed_cuda(&mctx, gu_bank_id, dn_bank_id, num_exp, m_tok, tot_hits);
+#endif
     else par_run(num_active, moe_routed_par, &mctx);
     if (b_dn != b_gu) bank_release(b_dn);
     bank_release(b_gu);
@@ -2307,6 +2321,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
         int err = mctx.err_rc;
         free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
         if (expert_cdsp) return linfer_err("CDSP expert dispatch failed", err);
+        if (use_cuda) return linfer_err("CUDA expert dispatch failed", err);
         return linfer_err("moe_routed expert read/alloc failed", err);
     }
 

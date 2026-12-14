@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2333 lines, fnv1a64=0xa63252f8ab6cec89
+`c/linfer_host_shim.c`, 2348 lines, fnv1a64=0xe94155427898cc4e
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -287,9 +287,17 @@ and invalidate weight keys before bank identity reuse. Mock tests check dispatch
 residency, failure handling and output bytes on the CPU. Driver and GPU behavior
 remain unverified.
 
-`cuda/dispatch.h`, 73 lines, fnv1a64=0x52f311a8aa4d98fc
+`cuda/dispatch.h`, 75 lines, fnv1a64=0x831bf5e804ef25d4
 
 The optional projection dispatcher serializes one CUDA context per process.
 Bank leases protect immutable slices during lookup, reads and execution.
 After the final lease drains, close invalidates keys for that bank. The last
 bank close destroys the context. See [runtime scope](SPEC_CARDS/CUDA_PROJECTION.md).
+
+`cuda/moe.h`, 54 lines, fnv1a64=0x06880c10a56255f2
+`tests/cuda_moe.c`, 80 lines, fnv1a64=0x4755825ca413211b
+
+The optional grouped dispatcher holds both resident expert leases for the
+entire call, including SwiGLU, quantization and host readback. The CPU
+driver double exercises the exported interface in a separate test process.
+See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
