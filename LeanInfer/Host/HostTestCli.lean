@@ -707,7 +707,15 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
           let rejected ← fails (profile.writeNew output)
           let text ← IO.FS.readFile output
           return rejected && text == snapshot.toJson ++ "\n"))
-      let (toksW4, statsW4) ← rtPre.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
+      let profW4 ← OpProfile.create
+      let (toksW4, statsW4) ← { rtPre with profile? := some profW4 }.generateTokens #[1, 2, 3, 4, 5] 5 4 none 4 2 false
+      let snapW4 ← profW4.totals.get
+      let seenW4 (name : String) (calls : Nat) := snapW4.entries.any fun r => r.name == name && r.calls == calls
+      let absentW4 (name : String) := !snapW4.entries.any fun r => r.name == name
+      results := results.push (← check "MTP prefix-snapshot rollback and warmOnly QSA skip redundant backbone/query passes" (
+        seenW4 "decode.layer.0" statsW4.mtpSteps &&
+        absentW4 "prefill.gemm.mtp.l.sa.q" && absentW4 "prefill.attend.mtp.l.sa" && absentW4 "prefill.gemm.mtp.l.sa.o" &&
+        seenW4 "decode.gemm.mtp.l.sa.q" statsW4.mtpDrafted && seenW4 "decode.gemm.mtp.l.sa.o" statsW4.mtpDrafted))
       results := results.push (← check "draft telemetry excludes anchors and counts rejected predictions" (
         statsW1.mtpDrafted == 0 && statsW4.mtpDrafted >= 3 &&
         statsW4.mtpAccepted <= statsW4.mtpDrafted && statsW4.mtpDrafted <= 3 * statsW4.mtpSteps &&
