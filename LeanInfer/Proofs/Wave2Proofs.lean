@@ -178,6 +178,191 @@ theorem fwht_dot_comm {k : Nat} (q x : HVec k) :
 theorem fwht_selfAdjoint : FwhtSelfAdjoint :=
   fun _ q x => fwht_dot_comm q x
 
+/-! ## 4b. Symmetric quadratic-form residual coordinate update -/
+
+theorem sumFin_zero (n : Nat) : sumFin n (fun _ => 0) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    show sumFin n (fun _ => 0) + 0 = 0
+    rw [ih]
+    rfl
+
+theorem sumFin_add_fn {n : Nat} (f g : Fin n → Int) :
+    sumFin n (fun j => f j + g j) = sumFin n f + sumFin n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    show sumFin n (fun j : Fin n => f ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ + g ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) +
+           (f ⟨n, Nat.lt_succ_self n⟩ + g ⟨n, Nat.lt_succ_self n⟩) =
+         (sumFin n (fun j : Fin n => f ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) + f ⟨n, Nat.lt_succ_self n⟩) +
+         (sumFin n (fun j : Fin n => g ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) + g ⟨n, Nat.lt_succ_self n⟩)
+    rw [ih]
+    omega
+
+theorem sumFin_sub_fn {n : Nat} (f g : Fin n → Int) :
+    sumFin n (fun j => f j - g j) = sumFin n f - sumFin n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    show sumFin n (fun j : Fin n => f ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ - g ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) +
+           (f ⟨n, Nat.lt_succ_self n⟩ - g ⟨n, Nat.lt_succ_self n⟩) =
+         (sumFin n (fun j : Fin n => f ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) + f ⟨n, Nat.lt_succ_self n⟩) -
+         (sumFin n (fun j : Fin n => g ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) + g ⟨n, Nat.lt_succ_self n⟩)
+    rw [ih]
+    omega
+
+theorem sumFin_scale {n : Nat} (k : Int) (f : Fin n → Int) :
+    sumFin n (fun j => k * f j) = k * sumFin n f := by
+  induction n with
+  | zero => simp [sumFin]
+  | succ n ih =>
+    show sumFin n (fun j : Fin n => k * f ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) + k * f ⟨n, Nat.lt_succ_self n⟩ =
+         k * (sumFin n (fun j : Fin n => f ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) + f ⟨n, Nat.lt_succ_self n⟩)
+    rw [ih, Int.mul_add]
+
+theorem sumFin_single {n : Nat} (i : Fin n) (x : Int) :
+    sumFin n (fun j => if j = i then x else 0) = x := by
+  induction n with
+  | zero => exact Fin.elim0 i
+  | succ n ih =>
+    show sumFin n (fun j : Fin n => if (⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ : Fin (n + 1)) = i then x else 0) +
+           (if (⟨n, Nat.lt_succ_self n⟩ : Fin (n + 1)) = i then x else 0) = x
+    by_cases hlast : (⟨n, Nat.lt_succ_self n⟩ : Fin (n + 1)) = i
+    · have hzero : sumFin n (fun j : Fin n =>
+          if (⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ : Fin (n + 1)) = i then x else 0) = 0 := by
+        calc sumFin n (fun j : Fin n =>
+               if (⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ : Fin (n + 1)) = i then x else 0)
+            = sumFin n (fun _ => 0) := by
+                refine sumFin_congr _ _ (fun j => ?_)
+                have hne : (⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ : Fin (n + 1)) ≠ i := by
+                  intro heq
+                  have hv : j.val = n := congrArg Fin.val (heq.trans hlast.symm)
+                  omega
+                simp [hne]
+          _ = 0 := sumFin_zero n
+      simp [hlast, hzero]
+    · have hi' : i.val < n := by
+        have hneVal : i.val ≠ n := fun hv => hlast (Fin.ext hv.symm)
+        omega
+      let iPrev : Fin n := ⟨i.val, hi'⟩
+      have hpre : sumFin n (fun j : Fin n =>
+          if (⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ : Fin (n + 1)) = i then x else 0) =
+          sumFin n (fun j : Fin n => if j = iPrev then x else 0) := by
+        refine sumFin_congr _ _ (fun j => ?_)
+        by_cases hj : j = iPrev
+        · subst hj
+          have hj' : (⟨iPrev.val, Nat.lt_succ_of_lt iPrev.isLt⟩ : Fin (n + 1)) = i :=
+            Fin.ext rfl
+          simp only [hj', ite_true]
+        · have hj' : (⟨j.val, Nat.lt_succ_of_lt j.isLt⟩ : Fin (n + 1)) ≠ i := by
+            intro heq
+            apply hj
+            apply Fin.ext
+            show j.val = i.val
+            exact congrArg Fin.val heq
+          simp only [hj', hj, ite_false]
+      rw [hpre, ih iPrev]
+      simp [hlast]
+
+theorem sumFin_split_at {n : Nat} (f : Fin n → Int) (i : Fin n) :
+    sumFin n f = f i + sumFin n (fun j => if j = i then 0 else f j) := by
+  have hpoint : sumFin n f =
+      sumFin n (fun j => (if j = i then f i else 0) + (if j = i then 0 else f j)) := by
+    refine sumFin_congr _ _ (fun j => ?_)
+    by_cases hj : j = i
+    · subst hj; simp
+    · simp [hj]
+  rw [hpoint, sumFin_add_fn, sumFin_single]
+
+theorem coordResidualDelta_algebra (c d h s : Int) :
+    c * (h * c + s) - d * (h * d + s) + (c - d) * s =
+      (c - d) * ((c + d) * h + 2 * s) := by
+  have lhs_eq :
+      c * (h * c + s) - d * (h * d + s) + (c - d) * s =
+        c * c * h - d * d * h + (c - d) * (2 * s) := by
+    have h1 : c * (h * c + s) = c * c * h + c * s := by
+      rw [Int.mul_add, ← Int.mul_assoc, Int.mul_comm c h, Int.mul_assoc, Int.mul_comm h (c * c)]
+    have h2 : d * (h * d + s) = d * d * h + d * s := by
+      rw [Int.mul_add, ← Int.mul_assoc, Int.mul_comm d h, Int.mul_assoc, Int.mul_comm h (d * d)]
+    have h3 : (c - d) * (2 * s) = (c * s - d * s) + (c - d) * s := by
+      have two_s : 2 * s = s + s := by omega
+      rw [two_s, Int.mul_add, Int.sub_mul]
+    rw [h1, h2, h3]
+    omega
+  have rhs_eq :
+      (c - d) * ((c + d) * h + 2 * s) =
+        c * c * h - d * d * h + (c - d) * (2 * s) := by
+    rw [Int.mul_add]
+    have hdiff : (c - d) * ((c + d) * h) = c * c * h - d * d * h := by
+      rw [← Int.mul_assoc, Int.sub_mul, Int.mul_add, Int.mul_add, Int.mul_comm d c,
+        Int.sub_mul, Int.add_mul, Int.add_mul]
+      omega
+    rw [hdiff]
+  rw [lhs_eq, rhs_eq]
+
+theorem coordCrossTerm_algebra (da hia c di sa : Int) :
+    da * (hia * c + sa) - da * (hia * di + sa) = (c - di) * (hia * da) := by
+  rw [Int.mul_add, Int.mul_add]
+  have hmul : da * (hia * c) - da * (hia * di) = (c - di) * (hia * da) := by
+    rw [Int.sub_mul, ← Int.mul_assoc, ← Int.mul_assoc]
+    have h1 : da * hia * c = c * (hia * da) := by
+      rw [Int.mul_comm (da * hia) c, Int.mul_comm da hia]
+    have h2 : da * hia * di = di * (hia * da) := by
+      rw [Int.mul_comm (da * hia) di, Int.mul_comm da hia]
+    rw [h1, h2]
+  omega
+
+theorem coordResidualDelta_exact : CoordQuadDeltaExact (@coordResidualDelta) := by
+  intro n H hsym v q i qi'
+  let d : Fin n → Int := fun j => v j - q j
+  let c : Int := v i - qi'
+  let d' : Fin n → Int := fun j => v j - setCoord q i qi' j
+  let S : Fin n → Int := fun a => sumFin n (fun b => if b = i then 0 else H a b * d b)
+  have hd'_eq : ∀ j, d' j = if j = i then c else d j := by
+    intro j
+    show v j - (if j = i then qi' else q j) = if j = i then v i - qi' else v j - q j
+    by_cases hj : j = i
+    · subst hj; simp
+    · simp [hj]
+  have hinner_d' : ∀ a, sumFin n (fun b => H a b * d' b) = H a i * c + S a := by
+    intro a
+    rw [sumFin_split_at (fun b => H a b * d' b) i]
+    have hi : d' i = c := by rw [hd'_eq]; simp
+    have hrest : sumFin n (fun b => if b = i then 0 else H a b * d' b) = S a := by
+      refine sumFin_congr _ _ (fun b => ?_)
+      by_cases hb : b = i
+      · simp [hb]
+      · simp [hb, hd'_eq b]
+    rw [hi, hrest]
+  have hinner_d : ∀ a, sumFin n (fun b => H a b * d b) = H a i * d i + S a := by
+    intro a
+    exact sumFin_split_at (fun b => H a b * d b) i
+  show quadForm n H d' - quadForm n H d = coordResidualDelta H v q i qi'
+  unfold quadForm coordResidualDelta
+  rw [← sumFin_sub_fn]
+  rw [sumFin_split_at (fun a => d' a * sumFin n (fun b => H a b * d' b) - d a * sumFin n (fun b => H a b * d b)) i]
+  have hhead :
+      d' i * sumFin n (fun b => H i b * d' b) - d i * sumFin n (fun b => H i b * d b) =
+        c * (H i i * c + S i) - d i * (H i i * d i + S i) := by
+    have hi : d' i = c := by rw [hd'_eq]; simp
+    rw [hi, hinner_d' i, hinner_d i]
+  have htail :
+      sumFin n (fun a => if a = i then 0 else
+        d' a * sumFin n (fun b => H a b * d' b) - d a * sumFin n (fun b => H a b * d b)) =
+        (c - d i) * S i := by
+    rw [← sumFin_scale (c - d i) (fun a => if a = i then 0 else H i a * d a)]
+    refine sumFin_congr _ _ (fun a => ?_)
+    by_cases ha : a = i
+    · simp [ha]
+    · have hda : d' a = d a := by rw [hd'_eq]; simp [ha]
+      simp only [ha, ite_false, hda, hinner_d' a, hinner_d a]
+      have hsym_ai : H a i = H i a := hsym a i
+      rw [hsym_ai]
+      exact coordCrossTerm_algebra (d a) (H i a) c (d i) (S a)
+  rw [hhead, htail]
+  exact coordResidualDelta_algebra c (d i) (H i i) (S i)
+
 /-! ## 5. Mutant refutations -/
 
 /-- Mutant: column-major storage (`(r, c) ↦ 64 c + r`). -/
@@ -265,6 +450,23 @@ theorem hq2SwappedPlaneMutant_not_roundTrip :
 theorem lowerButterflyMutant_not_selfAdjoint : ¬ SelfAdjoint lowerButterflyMutant := by
   intro h
   have := h 1 (.node (.scalar 1) (.scalar 0)) (.node (.scalar 0) (.scalar 1))
+  revert this
+  decide
+
+/-- Mutant (historical `Packer.refineCodesDense` bug): substitutes the candidate reconstruction
+    `qi'` (`s · level(u)`) instead of the candidate error residual `vᵢ - qi'` into the increment. -/
+def coordReconBugMutant {n : Nat} (H : Fin n → Fin n → Int) (v q : Fin n → Int)
+    (i : Fin n) (qi' : Int) : Int :=
+  let d : Fin n → Int := fun j => v j - q j
+  let di := d i
+  let cross := sumFin n (fun j => if j = i then 0 else H i j * d j)
+  (qi' - di) * ((qi' + di) * H i i + 2 * cross)
+
+theorem coordReconBugMutant_not_exact : ¬ CoordQuadDeltaExact (@coordReconBugMutant) := by
+  intro h
+  let H2 : Fin 2 → Fin 2 → Int := fun a b => if a = b then 2 else 1
+  have hsym : ∀ a b : Fin 2, H2 a b = H2 b a := by decide
+  have := h 2 H2 hsym (fun _ => 3) (fun _ => 1) ⟨0, by decide⟩ 2
   revert this
   decide
 

@@ -93,4 +93,20 @@ def SelfAdjoint (t : {k : Nat} → HVec k → HVec k) : Prop :=
 /-- The unnormalized integer FWHT is self-adjoint. -/
 def FwhtSelfAdjoint : Prop := SelfAdjoint HVec.fwht
 
+/-! ## 5. Single-coordinate residual quadratic-form update -/
+
+/-- A single-coordinate `O(n)` delta evaluator `delta` computes the exact change in the residual
+    quadratic form `(v - q')ᵀ H (v - q') - (v - q)ᵀ H (v - q)` for every symmetric matrix `H`,
+    target vector `v`, reconstruction vector `q`, coordinate `i` and candidate reconstruction `qi'`.
+    Parameterised by `delta` so substituting the reconstruction `qi'` instead of the residual
+    `vᵢ - qi'` is refutable against the same statement. -/
+def CoordQuadDeltaExact
+    (delta : {n : Nat} → (Fin n → Fin n → Int) → (Fin n → Int) → (Fin n → Int) → Fin n → Int → Int) : Prop :=
+  ∀ (n : Nat) (H : Fin n → Fin n → Int),
+    (∀ a b, H a b = H b a) →
+    ∀ (v q : Fin n → Int) (i : Fin n) (qi' : Int),
+      let d : Fin n → Int := fun j => v j - q j
+      let d' : Fin n → Int := fun j => v j - setCoord q i qi' j
+      quadForm n H d' - quadForm n H d = delta H v q i qi'
+
 end LeanInfer.Contracts

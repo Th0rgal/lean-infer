@@ -93,6 +93,8 @@ def wave2PureKernelTheorems : List Name :=
   , ``LeanInfer.Proofs.colMajorStorageMutant_not_swizzleEquiv
   , ``LeanInfer.Proofs.swappedHalfRowDotMutant_not_gemvEquiv
   , ``LeanInfer.Proofs.hq2SwappedPlaneMutant_not_roundTrip
+  , ``LeanInfer.Proofs.coordResidualDelta_exact
+  , ``LeanInfer.Proofs.coordReconBugMutant_not_exact
   ]
 
 def verifyPureKernelAxioms (label : String) (thms : List Name) : CommandElabM Unit := do

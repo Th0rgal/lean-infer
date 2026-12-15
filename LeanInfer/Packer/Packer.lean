@@ -7,8 +7,9 @@ This module turns float tensors plus importance statistics into validated `.linf
 emits a complete container:
 
 * `quantizeGroupWeighted` — diagonal-Hessian-weighted group-64 search (`HQ4` / `HQ8`).
-* `rotatedHessianGroup?` + `refineCodesDense` — dense rotated-domain Hessian refinement for the
-  Hadamard-rotated formats (`HQ2_HAD` / `HQ3_HAD`).
+* `rotatedHessianGroup?` + `refineCodesDense` + `quantizeGroupRotated` — dense rotated-domain
+  Hessian scale search, least-squares scale update, and coordinate descent for the
+  Hadamard-rotated formats (`HQ2_HAD` / `HQ3_HAD` / rotated `HQ4`).
 * `quantizeTileWeighted?` — Hessian-aware super-tile packer producing exactly
   `QuantFormat.tiledBytes rows cols` bytes with inline FP16 group-64 scales.
 * `packBf16Payload?` / `packF32Payload?` — 128-byte-aligned raw scalar payloads.
@@ -28,10 +29,12 @@ information and would silently reduce to unweighted MSE. The off-diagonal struct
 and it collapses to a single transform: with `sₖₐ sₖ_b = s_{k, a⊕b}` we get
 `H'ₐ_b = (1/N) Σₖ hₖ s_{k, a⊕b} = fwhtNorm(h)[a ⊕ b] / √N`.
 
-`rotatedHessianGroup?` materializes only the `64 × 64` sub-block a group needs, and
-`refineCodesDense` performs bounded coordinate descent on `Δᵀ H' Δ` at the scale chosen by the
-unweighted search. The refined codes are kept only when the dense objective strictly improves, so
-the Hessian path can never make a tensor worse than the plain MSE path.
+`rotatedHessianGroup?` materializes only the `64 × 64` sub-block a group needs,
+`refineCodesDense` performs bounded coordinate descent on the residual quadratic form `Δᵀ H' Δ`
+(`Δᵢ = vᵢ - s·level(cᵢ)`), and `quantizeGroupRotated` searches scale seeds around the unweighted
+scale plus the `H'`-weighted least-squares scale `(vᵀ H' ℓ) / (ℓᵀ H' ℓ)`. Uniform or degenerate
+importance blocks short-circuit to the unweighted quantizer, and every candidate is accepted only
+when `Δᵀ H' Δ` strictly improves over the unweighted baseline.
 -/
 
 namespace LeanInfer.Packer
@@ -147,15 +150,18 @@ def denseQuad (H : Array (Array Float)) (d : Array Float) : Float := Id.run do
     acc := acc + d[i]! * inner
   return acc
 
-/-- Bounded coordinate descent over group codes minimizing `Δᵀ H Δ` at a fixed scale `s`.
-    Updating `Δᵢ` from `dᵢ` to `c` changes the objective by `(c - dᵢ)((c + dᵢ)Hᵢᵢ + 2 Σ_{j≠i} Hᵢⱼ Δⱼ)`,
-    so each candidate costs `O(n)`. -/
+/-- Bounded coordinate descent over group codes minimizing `Δᵀ H Δ` at a fixed scale `s`,
+    where `Δᵢ = vᵢ - s·level(cᵢ)` is the reconstruction residual.
+    Updating `Δᵢ` from `dᵢ` to `c = vᵢ - s·level(u)` changes `Δᵀ H Δ` by
+    `(c - dᵢ)((c + dᵢ)Hᵢᵢ + 2 Σ_{j≠i} Hᵢⱼ Δⱼ)`, so each candidate costs `O(n)`
+    (proved over exact integers in `LeanInfer.Proofs.coordResidualDelta_exact`). -/
 def refineCodesDense (g : QuantGrid) (vs : Array Float) (H : Array (Array Float)) (s : Float)
     (codes : Array Nat) (passes : Nat := 2) : Array Nat := Id.run do
   let n := min vs.size (min H.size codes.size)
   let mut cs := codes
   let mut d := deltaVec g vs s cs
   for _ in [0:passes] do
+    let mut changed := false
     for i in [0:n] do
       let row := H[i]!
       let mut cross := 0.0
@@ -164,20 +170,80 @@ def refineCodesDense (g : QuantGrid) (vs : Array Float) (H : Array (Array Float)
           cross := cross + row[j]! * d[j]!
       let hii := row[i]!
       let di := d[i]!
+      let vi := vs[i]!
       let mut bestU := cs[i]!
       let mut bestObj := 0.0
-      let mut haveBest := false
       for u in [0:g.levels] do
-        let cand := s * g.level u
+        let cand := vi - s * g.level u
         let obj := (cand - di) * ((cand + di) * hii + 2.0 * cross)
-        if !haveBest || obj < bestObj then
+        if obj < bestObj then
           bestObj := obj
           bestU := u
-          haveBest := true
       if bestU != cs[i]! then
         cs := cs.set! i bestU
-        d := d.set! i (s * g.level bestU)
+        d := d.set! i (vi - s * g.level bestU)
+        changed := true
+    if !changed then
+      return cs
   return cs
+
+/-- Closed-form `H`-weighted least-squares scale `(vᵀ H ℓ) / (ℓᵀ H ℓ)` minimizing
+    `(v - s·ℓ)ᵀ H (v - s·ℓ)` at fixed codes, rounded through `roundScale`. -/
+def hessianLsqScale? (g : QuantGrid) (vs : Array Float) (H : Array (Array Float))
+    (codes : Array Nat) (roundScale : Float → Float := fp16Round) : Option Float := Id.run do
+  let n := min vs.size (min H.size codes.size)
+  let mut num := 0.0
+  let mut den := 0.0
+  for i in [0:n] do
+    let row := H[i]!
+    let mut hl := 0.0
+    for j in [0:n] do
+      hl := hl + row[j]! * g.level codes[j]!
+    num := num + vs[i]! * hl
+    den := den + g.level codes[i]! * hl
+  if den > 0.0 then
+    let s := roundScale (num / den)
+    if s != 0.0 then return some s else return none
+  else
+    return none
+
+/-- Dense rotated-domain `(scale, codes)` search around the unweighted baseline `(s0, c0)`.
+    Evaluates a 5-point scale neighborhood `[0.75, 0.9, 1.0, 1.15, 1.35] · s0` with 1 coordinate-descent
+    sweep, finishes `densePasses` sweeps on the winner, and tests one `H`-weighted least-squares scale
+    refinement. Updates are accepted only on strict `denseQuad H` decrease over `(s0, c0)`. -/
+def quantizeGroupRotated (g : QuantGrid) (vs : Array Float) (H : Array (Array Float))
+    (s0 : Float) (c0 : Array Nat) (densePasses : Nat := 2)
+    (roundScale : Float → Float := fp16Round) : Float × Array Nat := Id.run do
+  if s0 == 0.0 || densePasses == 0 then
+    return (s0, c0)
+  let mut bestS := s0
+  let mut bestC := c0
+  let mut bestQ := denseQuad H (deltaVec g vs s0 c0)
+  for mult in [0.75, 0.9, 1.0, 1.15, 1.35] do
+    let sc := if mult == 1.0 then s0 else roundScale (s0 * mult)
+    if sc != 0.0 then
+      let initC := if sc == s0 then c0 else g.codesFor vs sc
+      let cc := refineCodesDense g vs H sc initC 1
+      let qc := denseQuad H (deltaVec g vs sc cc)
+      if qc < bestQ then
+        bestS := sc
+        bestC := cc
+        bestQ := qc
+  if densePasses > 1 then
+    let cc2 := refineCodesDense g vs H bestS bestC (densePasses - 1)
+    let qc2 := denseQuad H (deltaVec g vs bestS cc2)
+    if qc2 < bestQ then
+      bestC := cc2
+      bestQ := qc2
+  if let some sl := hessianLsqScale? g vs H bestC roundScale then
+    if sl != bestS then
+      let cl := refineCodesDense g vs H sl bestC densePasses
+      let ql := denseQuad H (deltaVec g vs sl cl)
+      if ql < bestQ then
+        bestS := sl
+        bestC := cl
+        bestQ := ql
+  return (bestS, bestC)
 
 /-! ## Super-tile packing with an explicit per-group encoder -/
 
@@ -211,8 +277,9 @@ def tileFmtOfQuantFormat? : QuantFormat → Option TileFmt
 
 /-- Hessian-aware super-tile quantization.
     `hw` is the input-domain diagonal Hessian aligned with `w` (row-major `[rows, cols]`).
-    Unrotated formats use the diagonal weighting directly; rotated formats use the unweighted scale
-    search plus dense rotated-domain code refinement (see the module header). -/
+    Unrotated formats use the diagonal weighting directly; rotated formats clamp non-positive
+    importance entries to `0`, short-circuit uniform/zero blocks to the unweighted baseline, and
+    otherwise run `quantizeGroupRotated` over `H' = R diag(h) R` (see the module header). -/
 def quantizeTileWeighted? (fmt : TileFmt) (w : Array Float) (hw : Array Float) (rows cols : Nat)
     (hadBlock : Nat := if fmt.rotated then 64 else 0) (densePasses : Nat := 2) : Option PackedTile := Id.run do
   if !superTileShapeOk rows cols || w.size != rows * cols || hw.size != rows * cols then return none
@@ -228,17 +295,17 @@ def quantizeTileWeighted? (fmt : TileFmt) (w : Array Float) (hw : Array Float) (
     if !useHad then
       return quantizeGroupWeighted fmt.grid vs (hw.extract start (start + superTileGroupSize))
     else
-      let (s, codes) := fmt.grid.quantizeGroup vs fp16Round
+      let (s0, c0) := fmt.grid.quantizeGroup vs fp16Round
       let blockStart := (start / hadBlock) * hadBlock
-      let hBlock := hw.extract blockStart (blockStart + hadBlock)
+      let hRaw := hw.extract blockStart (blockStart + hadBlock)
+      let hBlock := hRaw.map (fun x => if x > 0.0 then x else 0.0)
+      let hSum := hBlock.foldl (fun acc x => acc + x) 0.0
+      let uniform := hBlock.isEmpty || hBlock.all (fun x => x == hBlock[0]!)
+      if hSum == 0.0 || uniform then
+        return (s0, c0)
       match rotatedHessianGroup? hBlock (start - blockStart) superTileGroupSize with
-      | none => return (s, codes)
-      | some H =>
-        let refined := refineCodesDense fmt.grid vs H s codes densePasses
-        if denseQuad H (deltaVec fmt.grid vs s refined) < denseQuad H (deltaVec fmt.grid vs s codes) then
-          return (s, refined)
-        else
-          return (s, codes)
+      | none => return (s0, c0)
+      | some H => return quantizeGroupRotated fmt.grid vs H s0 c0 densePasses fp16Round
   return packTileWith? fmt rows cols hadBlock group
 
 /-- Zero-pad a row-major `[rows, cols]` matrix to `[prows, pcols]` (`prows ≥ rows`, `pcols ≥ cols`). -/

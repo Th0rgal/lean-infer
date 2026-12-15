@@ -202,7 +202,7 @@ using the scalar skeleton behind a mock provider in an isolated executable.
 ## Axiom-audit modules
 
 `LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
-`LeanInfer/Proofs/AxiomAudit.lean`, 140 lines, fnv1a64=0x39948d412645a8d5
+`LeanInfer/Proofs/AxiomAudit.lean`, 142 lines, fnv1a64=0xd2a2ad8f8b965dbc
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
   `LeanInfer.*` constant) and the hand-listed theorem audit.
