@@ -32,7 +32,11 @@ configuration with inference. A busy reconfiguration fails.
 Each slot holds the immutable bytes of both projections. The gate/up bank
 owns the mapping. A key includes both offsets and the down bank identity
 and generation. The cache uses up to eight ways per set with least-recently
-used replacement. A worker holds a slot exclusively through both projections.
+used replacement. When one routed layer call activates more than half of a
+bank's total cache slots (`num_active * 2 > pairs`), existing hits and empty
+cold slots are still used, while misses against occupied sets bypass
+eviction to private scratch so wide prefill sweeps do not churn hot decode
+entries. A worker holds a slot exclusively through both projections.
 Busy collisions and incompatible sizes use ordinary scratch. The bank lock
 protects lookup and publication. Failed fills invalidate their slots.
 Closing a bank waits for active operations, frees its mapping and invalidates

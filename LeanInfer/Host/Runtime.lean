@@ -768,10 +768,19 @@ private def applyHyperInjectBa (d : Qwen4RuntimeDims) (mTokens : Nat) (hyperBa b
     IO ByteArray :=
   hyperOp 2 mTokens.toUInt32 d.hcCount.toUInt32 d.hiddenDim.toUInt32 0.0 hyperBa branchBa injBa
 
+/-- Exact `histNeed`-row causal Conv1d history after `k` rows of `xBa`, matching `linfer_causal_conv1d`. -/
+private def convHistPrefix (hist xBa : ByteArray) (rowBytes histNeed k : Nat) : ByteArray :=
+  let hSteps := if rowBytes == 0 then 0 else hist.size / rowBytes
+  let padRows := histNeed - min hSteps histNeed
+  let kept := if hSteps > histNeed then hist.extract ((hSteps - histNeed) * rowBytes) (hSteps * rowBytes) else hist
+  let seq := ByteArray.mk (Array.replicate (padRows * rowBytes) 0) ++ kept ++ xBa.extract 0 (k * rowBytes)
+  seq.extract (k * rowBytes) ((k + histNeed) * rowBytes)
+
 /-- Layer-1 PLE 20.48B Engram (`Qwen4MoeTextPLELayer`, `modeling_qwen4_moe.py:908-988`). -/
 private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
-    (hyperBa : ByteArray) (st : PleLayerState) (prefetchWorkers : Nat := 8) :
-    IO (ByteArray × PleLayerState) := do
+    (hyperBa : ByteArray) (st : PleLayerState) (prefetchWorkers : Nat := 8)
+    (capturePrefixes : Bool := false) :
+    IO (ByteArray × PleLayerState × Array PleLayerState) := do
   let d := rt.dims
   let mTokens := tokIds.size
   let hcW := d.hcCount * d.hiddenDim
@@ -781,6 +790,7 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
   let mut p2 := st.prevTokens.getD 0 d.eosTokenId
   let mut p1 := st.prevTokens.getD 1 d.eosTokenId
   let mut embFlat : Array Float := Array.mkEmpty (mTokens * d.hiddenDim)
+  let mut prevSnaps : Array (Array Nat) := #[]
   for m in [:mTokens] do
     let cur := tokIds[m]!
     let headReqs := pleRowIdsForStep d rt.pleTables p2 p1 cur
@@ -792,6 +802,8 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
     embFlat := embFlat ++ flat.extract 0 d.hiddenDim
     p2 := p1
     p1 := cur
+    if capturePrefixes && m + 1 < mTokens then
+      prevSnaps := prevSnaps.push #[p2, p1]
   let pfx := s!"b.{l}.ple"
   rt.toc start mTokens "engram" pfx
   let embBa := floatsToByteArray embFlat
@@ -830,14 +842,23 @@ private def forwardPle (rt : Qwen4Runtime) (l : Nat) (tokIds : Array Nat)
   let convBytes := mTokens * hcW * 4
   let convOutBa := convAndHist.extract 0 convBytes
   let newHist := convAndHist.extract convBytes convAndHist.size
+  let mut plePrefixes : Array PleLayerState := #[]
+  if capturePrefixes && mTokens > 1 then
+    let rowBytes := hcW * 4
+    let histNeed := (d.convKernel - 1) * d.pleNgramSize
+    for m in [:mTokens - 1] do
+      plePrefixes := plePrefixes.push {
+        prevTokens := prevSnaps[m]!
+        convHist := convHistPrefix st.convHist gvNormBa rowBytes histNeed (m + 1) }
   let sum1 ← hyperOp 5 mTokens.toUInt32 1 hcW.toUInt32 0.0 hyperBa gvBa ByteArray.empty
   let outHyperBa ← hyperOp 5 mTokens.toUInt32 1 hcW.toUInt32 0.0 sum1 convOutBa ByteArray.empty
   rt.toc start mTokens "ple" pfx
-  return (outHyperBa, { prevTokens := #[p2, p1], convHist := newHist })
+  return (outHyperBa, { prevTokens := #[p2, p1], convHist := newHist }, plePrefixes)
 
 /-- Gated DeltaNet (`Qwen4MoeTextGatedDeltaNet`, `modeling_qwen4_moe.py:384-644`). -/
 private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
-    (xBa : ByteArray) (st : DeltaNetLayerState) : IO (ByteArray × DeltaNetLayerState) := do
+    (xBa : ByteArray) (st : DeltaNetLayerState) (capturePrefixes : Bool := false) :
+    IO (ByteArray × DeltaNetLayerState × Array DeltaNetLayerState) := do
   let d := rt.dims
   let start ← rt.tic
   let keyDim := d.numKHeads * d.linHeadDim
@@ -859,15 +880,30 @@ private def forwardDeltaNet (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let newHist := convAndHist.extract convOutBytes convAndHist.size
 
   let core ← rt.tic
+  let wantSnaps := capturePrefixes && mTokens > 1 && mTokens ≤ 8
+  let hdArg := if wantSnaps then d.linHeadDim + 65536 else d.linHeadDim
   let stepBa ← deltanetStep mTokens.toUInt32 d.numKHeads.toUInt32 d.numVHeads.toUInt32
-    d.linHeadDim.toUInt32 d.rmsEps convOutBa aBa bBa zBa aLogBa dtBiasBa normWBa st.recState
+    hdArg.toUInt32 d.rmsEps convOutBa aBa bBa zBa aLogBa dtBiasBa normWBa st.recState
   rt.toc core mTokens "recurrent" pfx
   let coreBytes := mTokens * valDim * 4
+  let recBytes := d.numVHeads * d.linHeadDim * d.linHeadDim * 4
   let coreBa := stepBa.extract 0 coreBytes
-  let nextRecBa := stepBa.extract coreBytes stepBa.size
+  let mut dnPrefixes : Array DeltaNetLayerState := #[]
+  let nextRecBa :=
+    if wantSnaps then
+      stepBa.extract (coreBytes + (mTokens - 1) * recBytes) (coreBytes + mTokens * recBytes)
+    else
+      stepBa.extract coreBytes stepBa.size
+  if wantSnaps then
+    let convRowBytes := convDim * 4
+    let histNeed := d.convKernel - 1
+    for m in [:mTokens - 1] do
+      dnPrefixes := dnPrefixes.push {
+        convHist := convHistPrefix st.convHist qkvBa convRowBytes histNeed (m + 1)
+        recState := stepBa.extract (coreBytes + m * recBytes) (coreBytes + (m + 1) * recBytes) }
   let outBa ← runGemmBa rt s!"{pfx}.out" mTokens coreBa
   rt.toc start mTokens "deltanet" pfx
-  return (outBa, { convHist := newHist, recState := nextRecBa })
+  return (outBa, { convHist := newHist, recState := nextRecBa }, dnPrefixes)
 
 /-- Rank complete compression groups. The partial tail has a separate
     allowance and never consumes a ranked group. Prefer earlier groups on ties. -/
@@ -901,34 +937,36 @@ theorem qsaCompleteGroup (chosen : Array Bool) (groupSize curLen p : Nat)
 
 /-- Qwen Sparse Attention + MQA Block-4 Indexer (`modeling_qwen4_moe.py:1291-1488`). -/
 private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Nat)
-    (xBa : ByteArray) (st : QsaLayerState) : IO (ByteArray × QsaLayerState) := do
+    (xBa : ByteArray) (st : QsaLayerState) (warmOnly : Bool := false)
+    (capturePrefixes : Bool := false) :
+    IO (ByteArray × QsaLayerState × Array QsaLayerState) := do
   let d := rt.dims
   let hd := d.attnHeadDim
   let kvTot := d.numKvHeads * hd
   let start ← rt.tic
-  let qgBa ← runGemmBa rt s!"{pfx}.q" mTokens xBa
+  let qgBa ← if warmOnly then pure ByteArray.empty else runGemmBa rt s!"{pfx}.q" mTokens xBa
   let kFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.k" mTokens xBa)
   let vBa ← runGemmBa rt s!"{pfx}.v" mTokens xBa
   let iqkFlat := byteArrayToFloats (← runGemmBa rt s!"{pfx}.iqk" mTokens xBa)
-  let qNormBa ← getSmallBa rt s!"{pfx}.qn"
   let kNormW ← getSmall rt s!"{pfx}.kn"
-  let iqnW ← getSmall rt s!"{pfx}.iqn"
   let iknW ← getSmall rt s!"{pfx}.ikn"
 
   let mut idxTail := st.idxTail
   let mut idxKComp := st.idxKComp
   let mut cosArr : Array (Array Float) := Array.mkEmpty mTokens
   let mut sinArr : Array (Array Float) := Array.mkEmpty mTokens
-  let mut cosSinFlat : Array Float := Array.mkEmpty (mTokens * d.ropeDim)
+  let mut cosSinFlat : Array Float := Array.mkEmpty (if warmOnly then 0 else mTokens * d.ropeDim)
   let mut newKFlat : Array Float := Array.mkEmpty (mTokens * kvTot)
+  let mut idxSnaps : Array (Array (Array Float) × Array (Array Float)) := #[]
 
   let iQDim := d.idxNHeads * d.idxHeadDim
   let iTot := iQDim + d.idxHeadDim
   for m in [:mTokens] do
     let (cs, sn) := ropeCosSin d (startPos + m)
-    cosArr := cosArr.push cs
-    sinArr := sinArr.push sn
-    cosSinFlat := cosSinFlat ++ cs ++ sn
+    unless warmOnly do
+      cosArr := cosArr.push cs
+      sinArr := sinArr.push sn
+      cosSinFlat := cosSinFlat ++ cs ++ sn
     for hkv in [:d.numKvHeads] do
       let kRaw := kFlat.extract (m * kvTot + hkv * hd) (m * kvTot + (hkv + 1) * hd)
       let kN := qwen4RmsNormOffset kRaw kNormW hd d.rmsEps
@@ -948,10 +986,31 @@ private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Na
       let kCompN := qwen4RmsNormOffset meanK iknW d.idxHeadDim d.rmsEps
       idxKComp := idxKComp.push (applyHalfSplitRope kCompN cs0 sn0 d.ropeDim)
       idxTail := #[]
+    if capturePrefixes && m + 1 < mTokens then
+      idxSnaps := idxSnaps.push (idxTail, idxKComp)
 
   let kCache := st.kCache ++ floatsToByteArray newKFlat
   let vCache := st.vCache ++ vBa
   let totKv := st.seqLen + mTokens
+  let nextSt : QsaLayerState := { seqLen := totKv, kCache, vCache, idxTail, idxKComp }
+  let mut qsaPrefixes : Array QsaLayerState := #[]
+  if capturePrefixes && mTokens > 1 then
+    let kvRowBytes := kvTot * 4
+    for m in [:mTokens - 1] do
+      let pSeq := st.seqLen + m + 1
+      let snap := idxSnaps[m]!
+      qsaPrefixes := qsaPrefixes.push {
+        seqLen := pSeq
+        kCache := kCache.extract 0 (pSeq * kvRowBytes)
+        vCache := vCache.extract 0 (pSeq * kvRowBytes)
+        idxTail := snap.1
+        idxKComp := snap.2 }
+  if warmOnly then
+    rt.toc start mTokens "qsa" pfx
+    return (ByteArray.empty, nextSt, qsaPrefixes)
+
+  let qNormBa ← getSmallBa rt s!"{pfx}.qn"
+  let iqnW ← getSmall rt s!"{pfx}.iqn"
   let maxBlocks := max (d.idxBudget / max d.idxCompress 1) 1
   let mut maskBytes := ByteArray.emptyWithCapacity (mTokens * totKv)
 
@@ -991,7 +1050,7 @@ private def forwardQsa (rt : Qwen4Runtime) (pfx : String) (startPos mTokens : Na
   rt.toc core mTokens "attend" pfx
   let outBa ← runGemmBa rt s!"{pfx}.o" mTokens attnBa
   rt.toc start mTokens "qsa" pfx
-  return (outBa, { seqLen := totKv, kCache, vCache, idxTail, idxKComp })
+  return (outBa, nextSt, qsaPrefixes)
 
 /-- Sparse Top-K MoE + Sigmoid-Gated Shared Expert (`modeling_qwen4_moe.py:664-744`). -/
 private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
@@ -1043,36 +1102,49 @@ private def layerFile (dir : System.FilePath) (layer : Nat) : System.FilePath :=
   let n := toString layer
   dir / ("layer-" ++ String.ofList (List.replicate (3 - n.length) '0') ++ n ++ ".f32")
 
-/-- Advance the backbone and return all hidden streams without projecting logits. -/
-private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
-    (engramWorkers : Nat := 8) (traceDir : Option System.FilePath := none) :
-    IO (ByteArray × Qwen4CacheState) := do
-  if tokIds.isEmpty then return (ByteArray.empty, cache0)
+/-- Advance the backbone and optionally capture causal prefix cache states `1 .. mTokens - 1`
+    so `blk.40` MTP partial draft acceptance rolls back in `O(1)` without re-running the backbone. -/
+private def forwardBackboneCore (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
+    (engramWorkers : Nat := 8) (traceDir : Option System.FilePath := none)
+    (capturePrefixes : Bool := false) :
+    IO (ByteArray × Qwen4CacheState × Array Qwen4CacheState) := do
+  if tokIds.isEmpty then return (ByteArray.empty, cache0, #[])
   let d := rt.dims
   let mTokens := tokIds.size
+  let wantPre := capturePrefixes && mTokens > 1
   let hyperStepBytes := d.hcCount * d.hiddenDim * 4
   let mut hyperBa ← embedTokensBa rt tokIds d.hcCount
 
   let mut dnArr := cache0.deltaNet
   let mut qsaArr := cache0.qsa
   let mut pleSt := cache0.ple
+  let mut prefixDn := if wantPre then Array.replicate (mTokens - 1) cache0.deltaNet else #[]
+  let mut prefixQsa := if wantPre then Array.replicate (mTokens - 1) cache0.qsa else #[]
+  let mut prefixPle := if wantPre then Array.replicate (mTokens - 1) cache0.ple else #[]
   let startPos := cache0.seqLen
 
   for l in [:d.numLayers] do
     let layerStart ← rt.tic
     if d.pleLayerIdx? == some l then
-      let (h1, p1) ← forwardPle rt l tokIds hyperBa pleSt engramWorkers
+      let (h1, p1, pSnaps) ← forwardPle rt l tokIds hyperBa pleSt engramWorkers wantPre
       hyperBa := h1
       pleSt := p1
+      if wantPre then prefixPle := pSnaps
     let (attnInBa, attnInjBa) ← forwardHyperConn rt s!"b.{l}.ahc" mTokens hyperBa true
     let attnOutBa ←
       if (rt.tensorMap.get? s!"b.{l}.sa.q").isSome then
-        let (o, q1) ← forwardQsa rt s!"b.{l}.sa" startPos mTokens attnInBa qsaArr[l]!
+        let (o, q1, qSnaps) ← forwardQsa rt s!"b.{l}.sa" startPos mTokens attnInBa qsaArr[l]! false wantPre
         qsaArr := qsaArr.set! l q1
+        if wantPre then
+          for k in [:mTokens - 1] do
+            prefixQsa := prefixQsa.set! k (prefixQsa[k]!.set! l qSnaps[k]!)
         pure o
       else
-        let (o, d1) ← forwardDeltaNet rt s!"b.{l}.dn" mTokens attnInBa dnArr[l]!
+        let (o, d1, dSnaps) ← forwardDeltaNet rt s!"b.{l}.dn" mTokens attnInBa dnArr[l]! wantPre
         dnArr := dnArr.set! l d1
+        if wantPre then
+          for k in [:mTokens - 1] do
+            prefixDn := prefixDn.set! k (prefixDn[k]!.set! l dSnaps[k]!)
         pure o
     hyperBa ← applyHyperInjectBa d mTokens hyperBa attnOutBa attnInjBa
 
@@ -1091,7 +1163,26 @@ private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Q
     mtpQsa := cache0.mtpQsa
     lastHyper := lastHyperBa
   }
-  return (hyperBa, nextCache)
+  let mut prefixes : Array Qwen4CacheState := #[]
+  if wantPre then
+    for k in [:mTokens - 1] do
+      let pLen := k + 1
+      prefixes := prefixes.push {
+        seqLen := startPos + pLen
+        deltaNet := prefixDn[k]!
+        qsa := prefixQsa[k]!
+        ple := prefixPle[k]!
+        mtpQsa := cache0.mtpQsa
+        lastHyper := hyperBa.extract (k * hyperStepBytes) (pLen * hyperStepBytes)
+      }
+  return (hyperBa, nextCache, prefixes)
+
+/-- Advance the backbone and return all hidden streams without projecting logits. -/
+private def forwardBackbone (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0 : Qwen4CacheState)
+    (engramWorkers : Nat := 8) (traceDir : Option System.FilePath := none) :
+    IO (ByteArray × Qwen4CacheState) := do
+  let (h, c, _) ← rt.forwardBackboneCore tokIds cache0 engramWorkers traceDir false
+  return (h, c)
 
 private def projectLogits (rt : Qwen4Runtime) (count : Nat) (hidden : ByteArray) : IO ByteArray := do
   let (finalBa, _) ← forwardHyperConn rt "hc_mix" count hidden false
@@ -1127,7 +1218,7 @@ private def mtpWarmBatch (rt : Qwen4Runtime) (nextToks : Array Nat) (prevHypersB
   let hidProjBa ← runGemmBa rt "mtp.fc_hid" (m * d.hcCount) hidNormBa
   let hyperBa ← hyperOp 5 m.toUInt32 d.hcCount.toUInt32 h.toUInt32 0.0 hidProjBa embProjBa ByteArray.empty
   let (attnInBa, _) ← forwardHyperConn rt "mtp.l.ahc" m hyperBa false
-  let (_, mtpQsa1) ← forwardQsa rt "mtp.l.sa" mtpQsa0.seqLen m attnInBa mtpQsa0
+  let (_, mtpQsa1, _) ← forwardQsa rt "mtp.l.sa" mtpQsa0.seqLen m attnInBa mtpQsa0 (warmOnly := true)
   rt.toc start m "mtp_warm"
   return mtpQsa1
 
@@ -1146,7 +1237,7 @@ def mtpDraftOne (rt : Qwen4Runtime) (pos curTok : Nat) (prevHyperBa : ByteArray)
   let hidProjBa ← runGemmBa rt "mtp.fc_hid" d.hcCount hidNormBa
   let mut hyperBa ← hyperOp 5 1 d.hcCount.toUInt32 h.toUInt32 0.0 hidProjBa embProjBa ByteArray.empty
   let (attnInBa, attnInjBa) ← forwardHyperConn rt "mtp.l.ahc" 1 hyperBa true
-  let (attnOutBa, mtpQsa1) ← forwardQsa rt "mtp.l.sa" pos 1 attnInBa mtpQsa0
+  let (attnOutBa, mtpQsa1, _) ← forwardQsa rt "mtp.l.sa" pos 1 attnInBa mtpQsa0
   hyperBa ← applyHyperInjectBa d 1 hyperBa attnOutBa attnInjBa
   let (mlpInBa, mlpInjBa) ← forwardHyperConn rt "mtp.l.mhc" 1 hyperBa true
   let mlpOutBa ← forwardMoe rt "mtp.l.moe" 1 mlpInBa
@@ -1279,7 +1370,8 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
         dTok := pred
       let savedCache := cache
       let verifyStart ← rt.tic
-      let (lgAllBa, hypAll, cFull) ← rt.forwardBatch draftChain cache (computeAllLogits := true) engramWorkers
+      let (hypAll, cFull, cPrefixes) ← rt.forwardBackboneCore draftChain cache engramWorkers none (capturePrefixes := true)
+      let lgAllBa ← rt.projectLogits w hypAll
       let targetPredsArr ← argmaxBatchBa d.vocabSize w lgAllBa
       let targetPreds := targetPredsArr.toList
       let tree : MtpTreeSpec :=
@@ -1298,7 +1390,11 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
         cache := { cFull with mtpQsa := mQsaFull }
       else
         let rollbackStart ← rt.tic
-        let (hypRolled, cRolled) ← rt.forwardBackbone (draftChain.extract 0 nAcc) savedCache engramWorkers
+        let (hypRolled, cRolled) ←
+          if 0 < nAcc && nAcc - 1 < cPrefixes.size then
+            pure (hypAll.extract 0 (nAcc * hyperStepBytes), cPrefixes[nAcc - 1]!)
+          else
+            rt.forwardBackbone (draftChain.extract 0 nAcc) savedCache engramWorkers
         let mQsaRolled ←
           if nAcc ≤ 1 then pure mQsaFirstSnap
           else rt.mtpWarmBatch (draftChain.extract 1 nAcc) (hypRolled.extract 0 ((nAcc - 1) * hyperStepBytes)) mQsaFirstSnap

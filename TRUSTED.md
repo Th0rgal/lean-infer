@@ -68,7 +68,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2348 lines, fnv1a64=0xe94155427898cc4e
+`c/linfer_host_shim.c`, 2618 lines, fnv1a64=0x378c5ec0a75569b9
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -114,14 +114,18 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   With `LINFER_CDSP_BATCH=1`, eligible larger batches use the same path. Each command
   fits up to eight tokens and 65,536 floats per shared window. Other cases execute
   `HQ2_HAD`/`HQ3_HAD`/`HQ4`/`HQ8`/`BF16`/`F32` `M`-token batched GEMMs on a persistent `<= 16`-thread
-  POSIX worker pool (`par_run`, startup-barrier synchronized) with hoisted `g_byte_expand[256]` 64-weight
+  POSIX worker pool (`par_run`, startup-barrier synchronized, honoring Linux `sched_getaffinity`
+  CPU masks before falling back to `_SC_NPROCESSORS_ONLN`, with a separate condition variable keeping
+  overflow I/O workers idle until paged `O_DIRECT` MoE dispatch requests `par_run_ext`, and atomic
+  row/token work-stealing in `linfer_bank_gemm` and `moe_routed_par`) with hoisted `g_byte_expand[256]` 64-weight
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
   `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
-  On ARM64 Linux and Android the hardware capability bit ASIMDDP enables a separate SDOT
-  path for HQ2, HQ3, HQ4 and HQ8. Other ARM64 platforms require compile-time dot-product support.
+  On ARM64 Linux and Android the hardware capability bit ASIMDDP enables a separate 4-row-unrolled SDOT
+  path for HQ2, HQ3, HQ4 (`vqtbl1q_u8`/`vtstq_u8` bit-plane unpack and `vzip` nibble unpack) and HQ8
+  (`vzip` 8x8 byte transpose + 64-bit bit-matrix transpose). Other ARM64 platforms require compile-time dot-product support.
   This path expands bit planes or nibbles in registers and accumulates signed 32-bit lanes.
-  Where Linux reports I8MM the HQ8 specialization can multiply unsigned levels directly with USDOT.
-  `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
+  Where Linux reports I8MM the 4-row-unrolled HQ8 specialization multiplies unsigned levels directly with USDOT.
+  `linfer_deltanet_step` (supporting bit 16 on `headDim` for `m_tok <= 8` causal prefix-state emission), `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
   `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
   never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
   run Gated DeltaNet recurrence, block-4 QSA online-softmax attention, argmax / double-precision

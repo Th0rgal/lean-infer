@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #elif defined(__aarch64__)
@@ -146,20 +149,28 @@ typedef void (*linfer_par_fn)(const void *ctx, uint32_t tid, uint32_t nth);
 static pthread_mutex_t g_par_call_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_par_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_par_work_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_par_io_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_par_done_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_par_tids[LINFER_MAX_THREADS];
-static uint32_t g_par_init, g_par_workers, g_par_ready, g_par_gen, g_par_rem, g_par_active_nth;
+static uint32_t g_par_init, g_par_workers, g_par_cpu_workers, g_par_ready;
+static uint32_t g_par_gen, g_par_io_gen, g_par_rem, g_par_active_nth;
 static linfer_par_fn g_par_fn;
 static const void *g_par_ctx;
 
 static void *par_worker_loop(void *arg) {
     uint32_t tid = (uint32_t)(uintptr_t)arg;
     pthread_mutex_lock(&g_par_mu);
+    int is_io = tid > g_par_cpu_workers;
     uint32_t seen = 0u;
     if (++g_par_ready == g_par_workers) pthread_cond_signal(&g_par_done_cv);
     for (;;) {
-        while (g_par_gen == seen) pthread_cond_wait(&g_par_work_cv, &g_par_mu);
-        seen = g_par_gen;
+        if (is_io) {
+            while (g_par_io_gen == seen) pthread_cond_wait(&g_par_io_cv, &g_par_mu);
+            seen = g_par_io_gen;
+        } else {
+            while (g_par_gen == seen) pthread_cond_wait(&g_par_work_cv, &g_par_mu);
+            seen = g_par_gen;
+        }
         uint32_t nth = g_par_active_nth;
         linfer_par_fn fn = g_par_fn;
         const void *ctx = g_par_ctx;
@@ -172,47 +183,67 @@ static void *par_worker_loop(void *arg) {
 }
 
 static uint32_t par_hw_threads(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = 0;
+#ifdef __linux__
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
+#endif
+    if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n <= 1) return 1u;
     return (n > (long)LINFER_MAX_THREADS) ? LINFER_MAX_THREADS : (uint32_t)n;
 }
 
-static void par_run(uint32_t want_nth, linfer_par_fn fn, const void *ctx) {
-    uint32_t hw = par_hw_threads();
-    if (want_nth <= 1u || hw <= 1u) { fn(ctx, 0u, 1u); return; }
-    if (want_nth > hw) want_nth = hw;
+static void par_run_ext(uint32_t want_nth, int allow_io, linfer_par_fn fn, const void *ctx) {
+    uint32_t cpu_hw = par_hw_threads();
+    uint32_t cap = allow_io ? LINFER_MAX_THREADS : cpu_hw;
+    if (want_nth <= 1u || cap <= 1u) { fn(ctx, 0u, 1u); return; }
+    if (want_nth > cap) want_nth = cap;
     pthread_mutex_lock(&g_par_call_mu);
     pthread_mutex_lock(&g_par_mu);
     if (!g_par_init) {
+        g_par_cpu_workers = (cpu_hw > 1u) ? (cpu_hw - 1u) : 0u;
         uint32_t spawned = 0u;
-        for (uint32_t t = 1u; t < hw; t++) {
+        for (uint32_t t = 1u; t < LINFER_MAX_THREADS; t++) {
             if (pthread_create(&g_par_tids[t], NULL, par_worker_loop, (void *)(uintptr_t)(spawned + 1u)) == 0)
                 spawned++;
             else break;
         }
         g_par_workers = spawned;
+        if (g_par_cpu_workers > spawned) g_par_cpu_workers = spawned;
         while (g_par_ready < spawned) pthread_cond_wait(&g_par_done_cv, &g_par_mu);
         g_par_init = 1u;
     }
-    uint32_t nth = (want_nth <= g_par_workers + 1u) ? want_nth : (g_par_workers + 1u);
+    uint32_t avail = allow_io ? (g_par_workers + 1u) : (g_par_cpu_workers + 1u);
+    uint32_t nth = (want_nth <= avail) ? want_nth : avail;
     if (nth <= 1u) {
         pthread_mutex_unlock(&g_par_mu);
         pthread_mutex_unlock(&g_par_call_mu);
         fn(ctx, 0u, 1u);
         return;
     }
+    int wake_io = nth > g_par_cpu_workers + 1u;
     g_par_fn = fn;
     g_par_ctx = ctx;
     g_par_active_nth = nth;
-    g_par_rem = g_par_workers;
-    g_par_gen++;
-    pthread_cond_broadcast(&g_par_work_cv);
+    g_par_rem = wake_io ? g_par_workers : g_par_cpu_workers;
+    if (g_par_cpu_workers > 0u) {
+        g_par_gen++;
+        pthread_cond_broadcast(&g_par_work_cv);
+    }
+    if (wake_io) {
+        g_par_io_gen++;
+        pthread_cond_broadcast(&g_par_io_cv);
+    }
     pthread_mutex_unlock(&g_par_mu);
     fn(ctx, 0u, nth);
     pthread_mutex_lock(&g_par_mu);
     while (g_par_rem > 0u) pthread_cond_wait(&g_par_done_cv, &g_par_mu);
     pthread_mutex_unlock(&g_par_mu);
     pthread_mutex_unlock(&g_par_call_mu);
+}
+
+static void par_run(uint32_t want_nth, linfer_par_fn fn, const void *ctx) {
+    par_run_ext(want_nth, 0, fn, ctx);
 }
 
 /* === Host FastRPC: dlopen("libcdsprpc.so") === */
@@ -1048,27 +1079,76 @@ static inline int32_t dot64_u7_i8_neon(const uint8_t *u, const int8_t *x) {
 #endif
 
 #if defined(LINFER_ARM_DOT)
-/* One pair of bytes per bit plane, expanded in increasing column order. */
-static inline uint8x16_t expand_plane(const uint8_t *p, uint8_t mask) {
-    const uint8x16_t bit = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
-    uint8x16_t pair = vcombine_u8(vdup_n_u8(p[0]), vdup_n_u8(p[1]));
-    return vandq_u8(vtstq_u8(pair, bit), vdupq_n_u8(mask));
+static const uint8_t g_hq_bit[16] = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+static const uint8_t g_hq_idx_lo[4][16] = {
+    {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1},
+    {2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3},
+    {4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5},
+    {6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7}
+};
+static const uint8_t g_hq_idx_hi[4][16] = {
+    {8,8,8,8,8,8,8,8,9,9,9,9,9,9,9,9},
+    {10,10,10,10,10,10,10,10,11,11,11,11,11,11,11,11},
+    {12,12,12,12,12,12,12,12,13,13,13,13,13,13,13,13},
+    {14,14,14,14,14,14,14,14,15,15,15,15,15,15,15,15}
+};
+
+static inline void hq234_unpack(const uint8_t *gp, uint32_t bits, int8x16_t w[4]) {
+    if (bits == 4u) {
+        uint8x16_t m0f = vdupq_n_u8(15);
+        uint8x16_t v0 = vld1q_u8(gp), v1 = vld1q_u8(gp + 16);
+        w[0] = vreinterpretq_s8_u8(vzip1q_u8(vandq_u8(v0, m0f), vshrq_n_u8(v0, 4)));
+        w[1] = vreinterpretq_s8_u8(vzip2q_u8(vandq_u8(v0, m0f), vshrq_n_u8(v0, 4)));
+        w[2] = vreinterpretq_s8_u8(vzip1q_u8(vandq_u8(v1, m0f), vshrq_n_u8(v1, 4)));
+        w[3] = vreinterpretq_s8_u8(vzip2q_u8(vandq_u8(v1, m0f), vshrq_n_u8(v1, 4)));
+        return;
+    }
+    uint8x16_t bit = vld1q_u8(g_hq_bit), p01 = vld1q_u8(gp);
+    if (bits == 2u) {
+        for (int i = 0; i < 4; ++i) {
+            uint8x16_t t0 = vtstq_u8(vqtbl1q_u8(p01, vld1q_u8(g_hq_idx_lo[i])), bit);
+            uint8x16_t t1 = vtstq_u8(vqtbl1q_u8(p01, vld1q_u8(g_hq_idx_hi[i])), bit);
+            w[i] = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(t0, 7), vaddq_u8(t1, t1)));
+        }
+    } else {
+        uint8x16_t p2 = vcombine_u8(vld1_u8(gp + 16), vdup_n_u8(0));
+        for (int i = 0; i < 4; ++i) {
+            uint8x16_t ilo = vld1q_u8(g_hq_idx_lo[i]);
+            uint8x16_t t0 = vtstq_u8(vqtbl1q_u8(p01, ilo), bit);
+            uint8x16_t t1 = vtstq_u8(vqtbl1q_u8(p01, vld1q_u8(g_hq_idx_hi[i])), bit);
+            uint8x16_t t2 = vtstq_u8(vqtbl1q_u8(p2, ilo), bit);
+            uint8x16_t u = vsubq_u8(vshrq_n_u8(t0, 7), vaddq_u8(t1, t1));
+            w[i] = vreinterpretq_s8_u8(vsubq_u8(u, vshlq_n_u8(t2, 2)));
+        }
+    }
 }
 
 static inline uint8x16x4_t hq8_unpack(const uint8_t *gp) {
     uint8x16x4_t levels;
-    uint8x16x4_t planes = {{ vld1q_u8(gp), vld1q_u8(gp + 16),
-                              vld1q_u8(gp + 32), vld1q_u8(gp + 48) }};
+    uint8x16_t v0 = vld1q_u8(gp), v1 = vld1q_u8(gp + 16);
+    uint8x16_t v2 = vld1q_u8(gp + 32), v3 = vld1q_u8(gp + 48);
+    uint8x16_t z02 = vzip1q_u8(v0, v1), z13 = vzip2q_u8(v0, v1);
+    uint8x16_t z46 = vzip1q_u8(v2, v3), z57 = vzip2q_u8(v2, v3);
+    uint32x4_t q0_lo = vreinterpretq_u32_u8(vzip1q_u8(z02, z13));
+    uint32x4_t q0_hi = vreinterpretq_u32_u8(vzip2q_u8(z02, z13));
+    uint32x4_t q4_lo = vreinterpretq_u32_u8(vzip1q_u8(z46, z57));
+    uint32x4_t q4_hi = vreinterpretq_u32_u8(vzip2q_u8(z46, z57));
+    uint64x2_t raw[4] = {
+        vreinterpretq_u64_u32(vzip1q_u32(q0_lo, q4_lo)),
+        vreinterpretq_u64_u32(vzip2q_u32(q0_lo, q4_lo)),
+        vreinterpretq_u64_u32(vzip1q_u32(q0_hi, q4_hi)),
+        vreinterpretq_u64_u32(vzip2q_u32(q0_hi, q4_hi))
+    };
+    uint64x2_t m_aa = vdupq_n_u64(0x00aa00aa00aa00aaULL);
+    uint64x2_t m_cc = vdupq_n_u64(0x0000cccc0000ccccULL);
+    uint64x2_t m_f0 = vdupq_n_u64(0x00000000f0f0f0f0ULL);
     for (int i = 0; i < 4; ++i) {
-        const uint8x16_t order = {0,8,16,24,32,40,48,56,1,9,17,25,33,41,49,57};
-        uint8x16_t idx = vaddq_u8(order, vdupq_n_u8(2 * i));
-        uint64x2_t u = vreinterpretq_u64_u8(vqtbl4q_u8(planes, idx));
-        /* Transpose two 8x8 bit matrices by exchanging off-diagonal blocks. */
-        uint64x2_t t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 7)), vdupq_n_u64(0x00aa00aa00aa00aaULL));
+        uint64x2_t u = raw[i];
+        uint64x2_t t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 7)), m_aa);
         u = veorq_u64(u, veorq_u64(t, vshlq_n_u64(t, 7)));
-        t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 14)), vdupq_n_u64(0x0000cccc0000ccccULL));
+        t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 14)), m_cc);
         u = veorq_u64(u, veorq_u64(t, vshlq_n_u64(t, 14)));
-        t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 28)), vdupq_n_u64(0x00000000f0f0f0f0ULL));
+        t = vandq_u64(veorq_u64(u, vshrq_n_u64(u, 28)), m_f0);
         u = veorq_u64(u, veorq_u64(t, vshlq_n_u64(t, 28)));
         levels.val[i] = vreinterpretq_u8_u64(u);
     }
@@ -1082,8 +1162,76 @@ __attribute__((target("i8mm")))
 __attribute__((target("+i8mm")))
 #endif
 static void host_gemm_usdot8(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
-    uint32_t ct = c->col_tiles;
-    for (uint32_t r = r0; r < r1; ++r) {
+    uint32_t ct = c->col_tiles, r = r0;
+    while (r < r1) {
+        if ((r & 3u) == 0u && r + 4u <= r1 && c->m_tok == 1u) {
+            uint32_t lr = r & 63u;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            for (uint32_t cg = 0; cg < ct; ++cg) {
+                const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
+                const uint8_t *gp = st + lr * 64u, *sp = st + c->pb + 2 * lr;
+                const int8_t *x = c->xq_all + (size_t)cg * 64u;
+                int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
+                int8x16_t x2 = vld1q_s8(x + 32), x3 = vld1q_s8(x + 48);
+                int32x4_t d[4];
+                for (int k = 0; k < 4; ++k) {
+                    uint8x16x4_t lv = hq8_unpack(gp + k * 64u);
+                    int32x4_t acc = vusdotq_s32(vdupq_n_s32(0), lv.val[0], x0);
+                    acc = vusdotq_s32(acc, lv.val[1], x1);
+                    acc = vusdotq_s32(acc, lv.val[2], x2);
+                    d[k] = vusdotq_s32(acc, lv.val[3], x3);
+                }
+                float xs = c->xs_all[cg], bs = c->bias_all[cg];
+                a0 += host_fp16_to_f32((uint16_t)sp[0] | ((uint16_t)sp[1] << 8)) * ((float)vaddvq_s32(d[0]) * xs + bs);
+                a1 += host_fp16_to_f32((uint16_t)sp[2] | ((uint16_t)sp[3] << 8)) * ((float)vaddvq_s32(d[1]) * xs + bs);
+                a2 += host_fp16_to_f32((uint16_t)sp[4] | ((uint16_t)sp[5] << 8)) * ((float)vaddvq_s32(d[2]) * xs + bs);
+                a3 += host_fp16_to_f32((uint16_t)sp[6] | ((uint16_t)sp[7] << 8)) * ((float)vaddvq_s32(d[3]) * xs + bs);
+            }
+            c->y_out[r] = a0; c->y_out[r + 1] = a1; c->y_out[r + 2] = a2; c->y_out[r + 3] = a3;
+            r += 4u;
+            continue;
+        }
+        if ((r & 3u) == 0u && r + 4u <= r1) {
+            uint32_t lr = r & 63u;
+            for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
+                uint32_t mb = c->m_tok - m0 < 16 ? c->m_tok - m0 : 16;
+                float a0[16] = {0}, a1[16] = {0}, a2[16] = {0}, a3[16] = {0};
+                for (uint32_t cg = 0; cg < ct; ++cg) {
+                    const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
+                    const uint8_t *gp = st + lr * 64u, *sp = st + c->pb + 2 * lr;
+                    float sc0 = host_fp16_to_f32((uint16_t)sp[0] | ((uint16_t)sp[1] << 8));
+                    float sc1 = host_fp16_to_f32((uint16_t)sp[2] | ((uint16_t)sp[3] << 8));
+                    float sc2 = host_fp16_to_f32((uint16_t)sp[4] | ((uint16_t)sp[5] << 8));
+                    float sc3 = host_fp16_to_f32((uint16_t)sp[6] | ((uint16_t)sp[7] << 8));
+                    uint8x16x4_t l0 = hq8_unpack(gp), l1 = hq8_unpack(gp + 64u);
+                    uint8x16x4_t l2 = hq8_unpack(gp + 128u), l3 = hq8_unpack(gp + 192u);
+                    for (uint32_t m = 0; m < mb; ++m) {
+                        size_t idx = (size_t)(m0 + m) * ct + cg;
+                        const int8_t *x = c->xq_all + idx * 64;
+                        int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0);
+                        int32x4_t d2 = vdupq_n_s32(0), d3 = vdupq_n_s32(0);
+                        for (int i = 0; i < 4; ++i) {
+                            int8x16_t xv = vld1q_s8(x + 16 * i);
+                            d0 = vusdotq_s32(d0, l0.val[i], xv);
+                            d1 = vusdotq_s32(d1, l1.val[i], xv);
+                            d2 = vusdotq_s32(d2, l2.val[i], xv);
+                            d3 = vusdotq_s32(d3, l3.val[i], xv);
+                        }
+                        float xs = c->xs_all[idx], bs = c->bias_all[idx];
+                        a0[m] += sc0 * ((float)vaddvq_s32(d0) * xs + bs);
+                        a1[m] += sc1 * ((float)vaddvq_s32(d1) * xs + bs);
+                        a2[m] += sc2 * ((float)vaddvq_s32(d2) * xs + bs);
+                        a3[m] += sc3 * ((float)vaddvq_s32(d3) * xs + bs);
+                    }
+                }
+                for (uint32_t m = 0; m < mb; ++m) {
+                    float *ym = c->y_out + (size_t)(m0 + m) * c->rows;
+                    ym[r] = a0[m]; ym[r + 1] = a1[m]; ym[r + 2] = a2[m]; ym[r + 3] = a3[m];
+                }
+            }
+            r += 4u;
+            continue;
+        }
         uint32_t lr = r & 63u;
         for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
             uint32_t mb = c->m_tok - m0 < 16 ? c->m_tok - m0 : 16;
@@ -1104,6 +1252,7 @@ static void host_gemm_usdot8(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
             }
             for (uint32_t m = 0; m < mb; ++m) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
         }
+        ++r;
     }
 }
 #endif
@@ -1117,6 +1266,7 @@ __attribute__((target("+dotprod")))
 #endif
 static void host_gemm_dot8(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
     uint32_t ct = c->col_tiles;
+    uint8x16_t m127 = vdupq_n_u8(127), m64 = vdupq_n_u8(64);
     for (uint32_t r = r0; r < r1; ++r) {
         uint32_t lr = r & 63u;
         for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
@@ -1131,8 +1281,8 @@ static void host_gemm_dot8(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
                 uint8x16x4_t levels = hq8_unpack(gp);
                 for (int i = 0; i < 4; ++i) {
                     uint8x16_t v = levels.val[i];
-                    lo[i] = vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(127)));
-                    hi[i] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 1), vdupq_n_u8(64)));
+                    lo[i] = vreinterpretq_s8_u8(vandq_u8(v, m127));
+                    hi[i] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 1), m64));
                 }
                 for (uint32_t m = 0; m < mb; ++m) {
                     size_t idx = (size_t)(m0 + m) * ct + cg;
@@ -1160,32 +1310,90 @@ __attribute__((target("+dotprod")))
 #endif
 #endif
 static void host_gemm_dot(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
-    uint32_t ct = c->col_tiles;
-    for (uint32_t r = r0; r < r1; ++r) {
+    uint32_t ct = c->col_tiles, bits = c->bits, gb = c->gb, r = r0;
+    while (r < r1) {
+        if ((r & 3u) == 0u && r + 4u <= r1 && c->m_tok == 1u) {
+            uint32_t lr = r & 63u;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            for (uint32_t cg = 0; cg < ct; ++cg) {
+                const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
+                const uint8_t *gp = st + lr * gb, *sp = st + c->pb + 2 * lr;
+                const int8_t *x = c->xq_all + (size_t)cg * 64u;
+                int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
+                int8x16_t x2 = vld1q_s8(x + 32), x3 = vld1q_s8(x + 48);
+                int32x4_t d[4];
+                for (int k = 0; k < 4; ++k) {
+                    int8x16_t w[4];
+                    hq234_unpack(gp + k * gb, bits, w);
+                    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w[0], x0);
+                    acc = vdotq_s32(acc, w[1], x1);
+                    acc = vdotq_s32(acc, w[2], x2);
+                    d[k] = vdotq_s32(acc, w[3], x3);
+                }
+                float xs = c->xs_all[cg], bs = c->bias_all[cg];
+                a0 += host_fp16_to_f32((uint16_t)sp[0] | ((uint16_t)sp[1] << 8)) * ((float)vaddvq_s32(d[0]) * xs + bs);
+                a1 += host_fp16_to_f32((uint16_t)sp[2] | ((uint16_t)sp[3] << 8)) * ((float)vaddvq_s32(d[1]) * xs + bs);
+                a2 += host_fp16_to_f32((uint16_t)sp[4] | ((uint16_t)sp[5] << 8)) * ((float)vaddvq_s32(d[2]) * xs + bs);
+                a3 += host_fp16_to_f32((uint16_t)sp[6] | ((uint16_t)sp[7] << 8)) * ((float)vaddvq_s32(d[3]) * xs + bs);
+            }
+            c->y_out[r] = a0; c->y_out[r + 1] = a1; c->y_out[r + 2] = a2; c->y_out[r + 3] = a3;
+            r += 4u;
+            continue;
+        }
+        if ((r & 3u) == 0u && r + 4u <= r1) {
+            uint32_t lr = r & 63u;
+            for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
+                uint32_t mb = c->m_tok - m0 < 16 ? c->m_tok - m0 : 16;
+                float a0[16] = {0}, a1[16] = {0}, a2[16] = {0}, a3[16] = {0};
+                for (uint32_t cg = 0; cg < ct; ++cg) {
+                    const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
+                    const uint8_t *gp = st + lr * gb, *sp = st + c->pb + 2 * lr;
+                    float sc0 = host_fp16_to_f32((uint16_t)sp[0] | ((uint16_t)sp[1] << 8));
+                    float sc1 = host_fp16_to_f32((uint16_t)sp[2] | ((uint16_t)sp[3] << 8));
+                    float sc2 = host_fp16_to_f32((uint16_t)sp[4] | ((uint16_t)sp[5] << 8));
+                    float sc3 = host_fp16_to_f32((uint16_t)sp[6] | ((uint16_t)sp[7] << 8));
+                    int8x16_t w0[4], w1[4], w2[4], w3[4];
+                    hq234_unpack(gp, bits, w0);
+                    hq234_unpack(gp + gb, bits, w1);
+                    hq234_unpack(gp + 2 * gb, bits, w2);
+                    hq234_unpack(gp + 3 * gb, bits, w3);
+                    for (uint32_t m = 0; m < mb; ++m) {
+                        size_t idx = (size_t)(m0 + m) * ct + cg;
+                        const int8_t *x = c->xq_all + idx * 64;
+                        int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0);
+                        int32x4_t d2 = vdupq_n_s32(0), d3 = vdupq_n_s32(0);
+                        for (int i = 0; i < 4; ++i) {
+                            int8x16_t xv = vld1q_s8(x + 16 * i);
+                            d0 = vdotq_s32(d0, w0[i], xv);
+                            d1 = vdotq_s32(d1, w1[i], xv);
+                            d2 = vdotq_s32(d2, w2[i], xv);
+                            d3 = vdotq_s32(d3, w3[i], xv);
+                        }
+                        float xs = c->xs_all[idx], bs = c->bias_all[idx];
+                        a0[m] += sc0 * ((float)vaddvq_s32(d0) * xs + bs);
+                        a1[m] += sc1 * ((float)vaddvq_s32(d1) * xs + bs);
+                        a2[m] += sc2 * ((float)vaddvq_s32(d2) * xs + bs);
+                        a3[m] += sc3 * ((float)vaddvq_s32(d3) * xs + bs);
+                    }
+                }
+                for (uint32_t m = 0; m < mb; ++m) {
+                    float *ym = c->y_out + (size_t)(m0 + m) * c->rows;
+                    ym[r] = a0[m]; ym[r + 1] = a1[m]; ym[r + 2] = a2[m]; ym[r + 3] = a3[m];
+                }
+            }
+            r += 4u;
+            continue;
+        }
         uint32_t lr = r & 63u;
         for (uint32_t m0 = 0; m0 < c->m_tok; m0 += 16) {
             uint32_t mb = c->m_tok - m0 < 16 ? c->m_tok - m0 : 16;
             float acc[16] = {0};
             for (uint32_t cg = 0; cg < ct; ++cg) {
                 const uint8_t *st = c->w_ptr + ((size_t)(r >> 6) * ct + cg) * c->total_st;
-                const uint8_t *gp = st + lr * c->gb, *scale = st + c->pb + 2 * lr;
+                const uint8_t *gp = st + lr * gb, *scale = st + c->pb + 2 * lr;
                 float sc = host_fp16_to_f32((uint16_t)scale[0] | ((uint16_t)scale[1] << 8));
                 int8x16_t w[4];
-                if (c->bits == 4) {
-                    for (int i = 0; i < 2; ++i) {
-                        uint8x16_t v = vld1q_u8(gp + 16 * i);
-                        uint8x16_t lo = vandq_u8(v, vdupq_n_u8(15)), hi = vshrq_n_u8(v, 4);
-                        w[2*i] = vreinterpretq_s8_u8(vzip1q_u8(lo, hi));
-                        w[2*i+1] = vreinterpretq_s8_u8(vzip2q_u8(lo, hi));
-                    }
-                } else {
-                    for (int i = 0; i < 4; ++i) {
-                        const uint8_t *p = gp + 2 * i;
-                        uint8x16_t v = vorrq_u8(expand_plane(p, 1), expand_plane(p + 8, 2));
-                        if (c->bits == 3) v = vorrq_u8(v, expand_plane(p + 16, 4));
-                        w[i] = vreinterpretq_s8_u8(v);
-                    }
-                }
+                hq234_unpack(gp, bits, w);
                 for (uint32_t m = 0; m < mb; ++m) {
                     size_t idx = (size_t)(m0 + m) * ct + cg;
                     const int8_t *x = c->xq_all + idx * 64;
@@ -1196,14 +1404,12 @@ static void host_gemm_dot(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
             }
             for (uint32_t m = 0; m < mb; ++m) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
         }
+        ++r;
     }
 }
 #endif
 
-static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
-    const HostGemmCtx *c = (const HostGemmCtx *)vctx;
-    uint32_t per = (c->rows + nth - 1u) / nth;
-    uint32_t r0 = tid * per, r1 = (r0 + per < c->rows) ? (r0 + per) : c->rows;
+static void host_gemm_range(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
     if (r0 >= r1) return;
     if (c->fmt_tag == 5u || c->fmt_tag == 6u) {
         for (uint32_t r = r0; r < r1; r++) {
@@ -1283,6 +1489,46 @@ static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
 #endif
             }
             for (uint32_t m = 0; m < mb; m++) c->y_out[(size_t)(m0 + m) * c->rows + r] = acc[m];
+        }
+    }
+}
+
+static void host_gemm_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    const HostGemmCtx *c = (const HostGemmCtx *)vctx;
+    uint32_t per = (c->rows + nth - 1u) / nth;
+    uint32_t r0 = tid * per, r1 = (r0 + per < c->rows) ? (r0 + per) : c->rows;
+    host_gemm_range(c, r0, r1);
+}
+
+typedef struct {
+    HostGemmCtx base;
+    uint32_t by_tokens, step, next_pos;
+} GemmStealCtx;
+
+static void host_gemm_steal_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    (void)tid; (void)nth;
+    GemmStealCtx *s = (GemmStealCtx *)vctx;
+    const HostGemmCtx *c = &s->base;
+    if (s->by_tokens) {
+        for (;;) {
+            uint32_t m0 = __atomic_fetch_add(&s->next_pos, s->step, __ATOMIC_RELAXED);
+            if (m0 >= c->m_tok) break;
+            uint32_t mb = (m0 + s->step < c->m_tok) ? s->step : (c->m_tok - m0);
+            HostGemmCtx sub = *c;
+            sub.m_tok = mb;
+            if (c->x_raw) sub.x_raw = c->x_raw + (size_t)m0 * c->cols;
+            if (c->xq_all) sub.xq_all = c->xq_all + (size_t)m0 * c->col_tiles * 64u;
+            if (c->xs_all) sub.xs_all = c->xs_all + (size_t)m0 * c->col_tiles;
+            if (c->bias_all) sub.bias_all = c->bias_all + (size_t)m0 * c->col_tiles;
+            sub.y_out = c->y_out + (size_t)m0 * c->rows;
+            host_gemm_range(&sub, 0u, c->rows);
+        }
+    } else {
+        for (;;) {
+            uint32_t r0 = __atomic_fetch_add(&s->next_pos, s->step, __ATOMIC_RELAXED);
+            if (r0 >= c->rows) break;
+            uint32_t r1 = (r0 + s->step < c->rows) ? (r0 + s->step) : c->rows;
+            host_gemm_range(c, r0, r1);
         }
     }
 }
@@ -1401,8 +1647,16 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
 #endif
     HostGemmCtx ctx = { fmt_tag, cdsp_fmt, bits, gb, pb, tst, m_tokens, rows, cols, ct,
                         w_ptr, x_in, xs_all, bias_all, xq_all, y_out };
-    uint32_t want = ((uint64_t)rows * cols * m_tokens < 262144ULL) ? 1u : (rows / 4u);
-    par_run(want, host_gemm_par, &ctx);
+    if ((uint64_t)rows * cols * m_tokens < 262144ULL) {
+        host_gemm_range(&ctx, 0u, rows);
+    } else if (rows < 64u && m_tokens >= 4u) {
+        GemmStealCtx sctx = { ctx, 1u, 4u, 0u };
+        par_run((m_tokens + 3u) / 4u, host_gemm_steal_par, &sctx);
+    } else {
+        uint32_t step = (rows >= 8192u) ? 64u : (rows >= 512u) ? 16u : 4u;
+        GemmStealCtx sctx = { ctx, 0u, step, 0u };
+        par_run((rows + step - 1u) / step, host_gemm_steal_par, &sctx);
+    }
     free(xq_all); free(xs_all); free(bias_all); free(tmp_w);
     bank_release(b);
     return lean_io_result_mk_ok(y_ba);
@@ -1410,7 +1664,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
 
 /* === Parallel Gated DeltaNet, Block-4 QSA Online Softmax, and Logits Argmax/NLL === */
 typedef struct {
-    uint32_t m_tok, nk, nv, hd;
+    uint32_t m_tok, nk, nv, hd, emit_all;
     float eps;
     const float *conv_out, *qn_all, *kn_all, *a_in, *b_in, *z_in, *alog, *dtb, *norm_w;
     float *core_out, *rec_out;
@@ -1426,10 +1680,12 @@ static void deltanet_par(const void *vctx, uint32_t tid, uint32_t nth) {
     uint32_t h0 = tid * per, h1 = (h0 + per < c->nv) ? (h0 + per) : c->nv;
     uint32_t hd = c->hd, hdd = hd * hd, key_dim = c->nk * hd, val_dim = c->nv * hd;
     uint32_t conv_dim = 2u * key_dim + val_dim, v_ratio = (c->nv / c->nk > 0u) ? (c->nv / c->nk) : 1u;
+    size_t st = (size_t)c->nv * hdd;
+    float *rec_work = c->emit_all ? (c->rec_out + (size_t)(c->m_tok - 1u) * st) : c->rec_out;
     float kv_mem[512], tok_v[512];
     for (uint32_t hv = h0; hv < h1; hv++) {
         uint32_t hk = hv / v_ratio; if (hk >= c->nk) hk = c->nk - 1u;
-        float *rec = c->rec_out + (size_t)hv * hdd;
+        float *rec = rec_work + (size_t)hv * hdd;
         float neg_exp_a = -expf(c->alog[hv]), dt_b = c->dtb[hv];
         for (uint32_t m = 0; m < c->m_tok; m++) {
             const float *qv = c->qn_all + ((size_t)m * c->nk + hk) * hd;
@@ -1453,6 +1709,8 @@ static void deltanet_par(const void *vctx, uint32_t tid, uint32_t nth) {
                 }
                 tok_v[j] = oj; ss += oj * oj;
             }
+            if (c->emit_all && m + 1u < c->m_tok)
+                memcpy(c->rec_out + (size_t)m * st + (size_t)hv * hdd, rec, (size_t)hdd * sizeof(float));
             float inv = 1.f / sqrtf(ss / (float)hd + c->eps);
             const float *zv = c->z_in + (size_t)m * val_dim + (size_t)hv * hd;
             float *od = c->core_out + (size_t)m * val_dim + (size_t)hv * hd;
@@ -1462,11 +1720,13 @@ static void deltanet_par(const void *vctx, uint32_t tid, uint32_t nth) {
     }
 }
 
-LEAN_EXPORT lean_obj_res linfer_deltanet_step(uint32_t m_tok, uint32_t nk, uint32_t nv, uint32_t hd, double eps, b_lean_obj_arg conv_obj, b_lean_obj_arg a_obj, b_lean_obj_arg b_obj, b_lean_obj_arg z_obj, b_lean_obj_arg alog_obj, b_lean_obj_arg dtb_obj, b_lean_obj_arg norm_obj, b_lean_obj_arg rec_obj) {
+LEAN_EXPORT lean_obj_res linfer_deltanet_step(uint32_t m_tok, uint32_t nk, uint32_t nv, uint32_t hd_raw, double eps, b_lean_obj_arg conv_obj, b_lean_obj_arg a_obj, b_lean_obj_arg b_obj, b_lean_obj_arg z_obj, b_lean_obj_arg alog_obj, b_lean_obj_arg dtb_obj, b_lean_obj_arg norm_obj, b_lean_obj_arg rec_obj) {
     if (!lean_is_sarray(conv_obj) || !lean_is_sarray(a_obj) || !lean_is_sarray(b_obj) || !lean_is_sarray(z_obj) ||
         !lean_is_sarray(alog_obj) || !lean_is_sarray(dtb_obj) || !lean_is_sarray(norm_obj) || !lean_is_sarray(rec_obj))
         return linfer_err("deltanet arg is not ByteArray", EINVAL);
-    if (!m_tok || m_tok > 4096u || !nk || nk > 128u || nv < nk || nv > 256u || !hd || hd > 512u || !(eps > 0.0))
+    if ((hd_raw >> 17) != 0u) return linfer_err("deltanet flags rejected", EINVAL);
+    uint32_t emit_all = (hd_raw >> 16) & 1u, hd = hd_raw & 0xFFFFu;
+    if (!m_tok || m_tok > (emit_all ? 8u : 4096u) || !nk || nk > 128u || nv < nk || nv > 256u || !hd || hd > 512u || !(eps > 0.0))
         return linfer_err("deltanet shape rejected", EINVAL);
     uint64_t kd = (uint64_t)nk * hd, vd = (uint64_t)nv * hd, cd = 2ULL * kd + vd, st = (uint64_t)nv * hd * hd;
     if (lean_sarray_size(conv_obj) != m_tok * cd * 4ULL || lean_sarray_size(a_obj) != (uint64_t)m_tok * nv * 4ULL ||
@@ -1490,11 +1750,12 @@ LEAN_EXPORT lean_obj_res linfer_deltanet_step(uint32_t m_tok, uint32_t nk, uint3
             for (uint32_t i = 0; i < hd; i++) { qd[i] = qs[i] * iq; kd_p[i] = ks[i] * ik; }
         }
     }
-    size_t out_bytes = (size_t)((m_tok * vd + st) * 4ULL);
+    uint64_t n_snaps = emit_all ? m_tok : 1ULL;
+    size_t out_bytes = (size_t)((m_tok * vd + n_snaps * st) * 4ULL);
     lean_object *out_ba = lean_alloc_sarray(1, out_bytes, out_bytes);
     float *core_out = (float *)lean_sarray_cptr(out_ba), *rec_out = core_out + (size_t)(m_tok * vd);
-    memcpy(rec_out, lean_sarray_cptr(rec_obj), (size_t)(st * 4ULL));
-    DeltaNetCtx ctx = { m_tok, nk, nv, hd, feps, conv_in, qn_all, kn_all,
+    memcpy(rec_out + (size_t)((n_snaps - 1ULL) * st), lean_sarray_cptr(rec_obj), (size_t)(st * 4ULL));
+    DeltaNetCtx ctx = { m_tok, nk, nv, hd, emit_all, feps, conv_in, qn_all, kn_all,
                         (const float *)lean_sarray_cptr(a_obj), (const float *)lean_sarray_cptr(b_obj),
                         (const float *)lean_sarray_cptr(z_obj), (const float *)lean_sarray_cptr(alog_obj),
                         (const float *)lean_sarray_cptr(dtb_obj), (const float *)lean_sarray_cptr(norm_obj),
@@ -1857,6 +2118,7 @@ typedef struct {
     const float *xs_in, *bias_in;
     float *hit_dn_out;
     int err_rc;
+    uint32_t next_ai;
 } MoeRoutedCtx;
 
 /* At most eight ways per set. Conflicting in-flight requests use private
@@ -1878,6 +2140,10 @@ static ExpertSlot *moe_cache_claim(const MoeRoutedCtx *c, uint64_t gu, uint64_t 
             }
             if (!s->busy && (!best || !s->down || (best->down && s->recent < best->recent))) best = s;
         }
+        /* During wide prefill sweeps where one layer's working set exceeds half
+           the multi-layer bank cache, serve hits and fill empty cold slots
+           without churning occupied slots in cyclic order. */
+        if (!*hit && best && best->down && (size_t)c->num_active * 2u > a->stats[0]) best = NULL;
     }
     if (!best) {
         a->stats[4]++;
@@ -1949,8 +2215,10 @@ _Static_assert(sizeof(MoeLocalScratch) <= 12 * 1024, "MoE worker stack budget");
 
 static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     MoeRoutedCtx *c = (MoeRoutedCtx *)vctx;
+    int steal = nth > 1u;
     uint32_t per = (c->num_active + nth - 1u) / nth;
-    uint32_t a0 = tid * per, a1 = (a0 + per < c->num_active) ? (a0 + per) : c->num_active;
+    uint32_t a0 = steal ? 0u : (tid * per);
+    uint32_t a1 = steal ? c->num_active : ((a0 + per < c->num_active) ? (a0 + per) : c->num_active);
     if (a0 >= a1) return;
     uint32_t gu_rows = 2u * c->ei, ct_h = c->h_dim >> 6, ct_ei = c->ei >> 6;
     uint32_t max_hm = 0;
@@ -1988,7 +2256,9 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     float *sub_xs = mid_bs + (size_t)max_hm * ct_ei;
     float *sub_bs = sub_xs + gather * ct_h;
     int8_t *sub_xq = mid_xq + (size_t)max_hm * c->ei;
-    for (uint32_t ai = a0; ai < a1; ai++) {
+    for (uint32_t cur = a0; ; ) {
+        uint32_t ai = steal ? __atomic_fetch_add(&c->next_ai, 1u, __ATOMIC_RELAXED) : cur++;
+        if (ai >= a1 || (steal && __atomic_load_n(&c->err_rc, __ATOMIC_RELAXED) != 0)) break;
         uint32_t eid = c->active_eids[ai], h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
         uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
         uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
@@ -2309,12 +2579,12 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     }
     MoeRoutedCtx mctx = { b_gu, b_dn, gu_off, dn_off, gu_one, dn_one, fmt_tag, cdsp_fmt, bits, gb, pb, tst,
                           do_fwht, h_dim, ei, num_active, offset, active_eids, hit_off, hit_m,
-                          xq_in, xs_in, bias_in, hit_dn_out, 0 };
+                          xq_in, xs_in, bias_in, hit_dn_out, 0, 0u };
     if (expert_cdsp) mctx.err_rc = moe_routed_cdsp(expert_cdsp, &mctx, x_in);
 #ifdef LINFER_ENABLE_CUDA
     else if (use_cuda) mctx.err_rc = moe_routed_cuda(&mctx, gu_bank_id, dn_bank_id, num_exp, m_tok, tot_hits);
 #endif
-    else par_run(num_active, moe_routed_par, &mctx);
+    else par_run_ext(num_active, (b_gu->paged || b_dn->paged), moe_routed_par, &mctx);
     if (b_dn != b_gu) bank_release(b_dn);
     bank_release(b_gu);
     if (mctx.err_rc != 0) {
