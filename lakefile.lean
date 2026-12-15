@@ -83,10 +83,11 @@ target linfer_host_shim_o pkg : FilePath := do
   if (get_config? linferCuda) == some "1" then
     let driver ← inputTextFile <| pkg.dir / "cuda" / "driver.h"
     let dispatch ← inputTextFile <| pkg.dir / "cuda" / "dispatch.h"
+    let moe ← inputTextFile <| pkg.dir / "cuda" / "moe.h"
     let gen := pkg.buildDir / "cuda"
     let ptx ← inputTextFile <| gen / "linfer_cuda_ptx.h"
     let deps := ((src.zipWith (fun src _ => src) driver).zipWith (fun src _ => src) dispatch)
-    buildO oFile (deps.zipWith (fun src _ => src) ptx) #["-I", leanIncludeDir.toString]
+    buildO oFile ((deps.zipWith (fun src _ => src) moe).zipWith (fun src _ => src) ptx) #["-I", leanIncludeDir.toString]
       (flags ++ #["-DLINFER_ENABLE_CUDA", "-I", gen.toString]) "cc"
   else
     buildO oFile src #["-I", leanIncludeDir.toString] flags "cc"

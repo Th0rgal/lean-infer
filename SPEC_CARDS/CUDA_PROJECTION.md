@@ -199,7 +199,7 @@ a pinned projection, use a clean checkout and build directory.
 
 ```sh
 python3 cuda/embed.py .lake/build/cuda
-lake -KlinferCuda=1 build linfer-serve linfer-host-test
+lake -R -KlinferCuda=1 build linfer-serve linfer-host-test
 bash tests/cuda_runtime.sh
 ```
 
@@ -207,7 +207,7 @@ Generate the include afresh for each source or compiler change. The
 generator refuses to overwrite an existing file. The integration test
 preloads the CPU mock driver into the test executable on glibc. It checks
 host regressions, completed launches, cache hits, uploads and close status.
-Both binaries must use the same build configuration. Rebuilding without
+Both binaries must use the same build configuration. Reconfigure with `lake -R build` when switching back. Building without
 the option disables the CUDA code.
 
 On admitted compute only, set `LINFER_CUDA_MIB` to a positive decimal
@@ -222,8 +222,9 @@ The host quantizes activations. It holds a bank lease throughout the
 operation and serializes the cache check, optional paged read, dispatch
 and result transfer. Closing a bank drains its leases before invalidating
 keys. The last close destroys the shared context and logs aggregates to
-stderr. Routed experts, float projections, attention and recurrent state
-remain on CPU in this path. This is a hybrid execution mode. It does not
+stderr. Routed experts default to CPU. See the [grouped expert option](CUDA_MOE.md)
+for resident banks. Float projections, attention and recurrent state
+remain on CPU. This is a hybrid execution mode. It does not
 establish CUDA performance parity.
 
 ### Grouped driver contract

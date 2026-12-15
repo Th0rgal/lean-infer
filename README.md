@@ -11,7 +11,7 @@ Full-model quality and folded-device performance require separate receipts. See 
 1. **Hardware profile.** Add a `TargetProfile` in [Targets](LeanInfer/Targets/TargetProfile.lean). Specify the pointer width, SRAM size, guard bands, bank and pinned-memory limits, page alignment and LLVM layout. Check the planner against the new limits. Keep device detection out of the model.
 2. **Model.** Declare dimensions and graph operations under [Models](LeanInfer/Models/). Follow Qwen4 for the tensor and layer layout. Supply a packing plan, tokenizer and runtime implementation for new operations, then compare against a CPU reference. A declaration alone does not provide inference kernels.
 3. **Backend.** Implement lowering in a separate opt-in Lake target. Reuse the IR and planners, and keep hardware calls in small leaf shims. Hexagon uses [the closed ABI](c/linfer_abi.h). Add proof obligations, a human-readable Spec Card and an audit root for new execution paths. Register each trusted source in [TRUSTED.md](TRUSTED.md) with its line count and FNV-1a-64 digest. Run `linfer lint`.
-4. **Host.** Linux and Android use `O_DIRECT`. macOS and iOS request `F_NOCACHE` on each descriptor. A failed request closes the descriptor. Verify cache behavior on the target filesystem. Metal and CUDA have separate plugin profiles and still need device implementations and hardware tests.
+4. **Host.** Linux and Android use `O_DIRECT`. macOS and iOS request `F_NOCACHE` on each descriptor. A failed request closes the descriptor. Verify cache behavior on the target filesystem. Metal remains a target profile. The optional Linux CUDA build dispatches [quantized bank projections](SPEC_CARDS/CUDA_PROJECTION.md) and can batch [resident routed expert projections](SPEC_CARDS/CUDA_MOE.md). GPU hardware validation is pending.
 
 ### CDSP deployment
 
@@ -41,7 +41,7 @@ For packs with dense weights in several banks, try `--page-expert-banks --preloa
 | `LeanInferHexagon` | Opt-in | Qualcomm Hexagon CDSP (`v79` / `v81`) freestanding `hexagon-unknown-none-elf` `LLVMAst` emitter and admission gate. |
 | `LeanInferCpu` | Opt-in | Executable ARM64 / host CPU reference kernels (RMSNorm, Walsh-Hadamard `FWHT`, quantized tile GEMM, DeltaNet, QSA) for differential validation. |
 | `LeanInferMetal` | Opt-in | Apple Silicon Metal 3.0 backend plugin profile. |
-| `LeanInferCuda` | Opt-in | NVIDIA CUDA PTX 8.0 backend plugin profile. |
+| `LeanInferCuda` | Opt-in | NVIDIA target profile. Build the host with `-R -KlinferCuda=1` and the generated PTX include for hybrid inference. |
 | `LeanInferProofs` | Opt-in | Pure-kernel soundness theorems (`0 sorryAx`), two-sided regression mutants, and `#verify_lean_infer_axioms_all`; `LeanInferAudit` audits every executable closure. |
 | `LeanInferAudit` | Opt-in | Whole-tree axiom audit: one root per executable closure plus the backend libraries (`lake build LeanInferAudit`). |
 | `LeanInferPacker` | Opt-in | Offline `BF16 + Hessian → .linfer` packer: safetensors / importance-matrix readers, Hessian-aware group-64 quantization, memory-bounded container emitter (`lake build LeanInferPacker`). |

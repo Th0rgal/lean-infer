@@ -61,11 +61,13 @@ static int cuda_drop_bank(uint64_t id, const LinferBank *bank) {
     if (last && gpu.lib) {
         rc = linfer_cuda_close(&gpu);
         fprintf(stderr, "[linfer-cuda] launches=%llu completed=%llu hits=%llu uploads=%llu "
-                        "weight_bytes=%llu activation_bytes=%llu output_bytes=%llu close_rc=%d\n",
+                        "weight_bytes=%llu activation_bytes=%llu output_bytes=%llu "
+                        "grouped_launches=%llu grouped_completed=%llu routed_rows=%llu close_rc=%d\n",
                 (unsigned long long)gpu.stats.launches, (unsigned long long)gpu.stats.completed,
                 (unsigned long long)gpu.stats.hits, (unsigned long long)gpu.stats.uploads,
                 (unsigned long long)gpu.stats.weight_bytes, (unsigned long long)gpu.stats.activation_bytes,
-                (unsigned long long)gpu.stats.output_bytes, rc);
+                (unsigned long long)gpu.stats.output_bytes, (unsigned long long)gpu.stats.grouped_launches,
+                (unsigned long long)gpu.stats.grouped_completed, (unsigned long long)gpu.stats.routed_rows, rc);
     }
     pthread_mutex_unlock(&cuda_mu);
     return rc;
