@@ -220,4 +220,25 @@ def fwht : {k : Nat} → HVec k → HVec k
 
 end HVec
 
+/-! ## 5. Symmetric quadratic-form residual coordinate update (`Packer.refineCodesDense`) -/
+
+/-- Exact integer quadratic form `dᵀ H d = ∑_{a < n} d[a] * (∑_{b < n} H[a, b] * d[b])`. -/
+def quadForm (n : Nat) (H : Fin n → Fin n → Int) (d : Fin n → Int) : Int :=
+  sumFin n (fun a => d a * sumFin n (fun b => H a b * d b))
+
+/-- Functional update of coordinate `i` of `x` to `val`. -/
+def setCoord {n : Nat} (x : Fin n → Int) (i : Fin n) (val : Int) : Fin n → Int :=
+  fun j => if j = i then val else x j
+
+/-- `O(n)` single-coordinate increment of `(v - q)ᵀ H (v - q)` when reconstruction `q[i]` is
+    replaced by candidate reconstruction `qi'` (`s · level(u)`), i.e. residual `dᵢ = vᵢ - qᵢ`
+    moves to `c = vᵢ - qi'`. -/
+def coordResidualDelta {n : Nat} (H : Fin n → Fin n → Int) (v q : Fin n → Int)
+    (i : Fin n) (qi' : Int) : Int :=
+  let d : Fin n → Int := fun j => v j - q j
+  let di := d i
+  let c := v i - qi'
+  let cross := sumFin n (fun j => if j = i then 0 else H i j * d j)
+  (c - di) * ((c + di) * H i i + 2 * cross)
+
 end LeanInfer.Pack

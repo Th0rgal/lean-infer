@@ -524,6 +524,38 @@ private def testWeightedQuantizer : IO Bool := do
     ok := (← check s!"{fmt.name}: degenerate weights fall back to unweighted"
       (let (s3, c3) := quantizeGroupWeighted fmt.grid vs (Array.replicate 64 0.0)
        s3 == s0 && c3 == c0)) && ok
+  -- Super-tile rotated Hessian checks (`HQ3_HAD`, `HQ2_HAD`, and `HQ4` with `hadBlock = 64`):
+  -- uniform and zero importance blocks must reproduce unweighted bytes identically, while skewed
+  -- input importance must strictly lower the activation-weighted output error `tr(ΔW H ΔWᵀ)`.
+  let wTile := gaussians 911 (64 * 64)
+  let hwOnes := Array.replicate (64 * 64) 1.0
+  let hwZero := Array.replicate (64 * 64) 0.0
+  let hCol : Array Float := Array.ofFn (n := 64) fun i => if i.val < 4 then 120.0 else 1.0
+  let hwSkew : Array Float := Array.ofFn (n := 64 * 64) fun idx => hCol[idx.val % 64]!
+  let tileWeightedErr (t : PackedTile) : Option Float := do
+    let wd ← t.dequantizeOriginal?
+    let mut err := 0.0
+    for r in [0:64] do
+      for c in [0:64] do
+        let d := wTile[r * 64 + c]! - wd[r * 64 + c]!
+        err := err + hCol[c]! * d * d
+    return err
+  for (fmt, hb) in [(TileFmt.hq3Had, 64), (TileFmt.hq2Had, 64), (TileFmt.hq4, 64)] do
+    match quantizeTile? fmt wTile 64 64 hb,
+          quantizeTileWeighted? fmt wTile hwOnes 64 64 hb,
+          quantizeTileWeighted? fmt wTile hwZero 64 64 hb,
+          quantizeTileWeighted? fmt wTile hwSkew 64 64 hb with
+    | some tUnw, some tOnes, some tZero, some tSkew =>
+      ok := (← check s!"{fmt.name} (had={hb}): uniform/zero tile weights match unweighted bytes"
+        (tOnes.bytes == tUnw.bytes && tZero.bytes == tUnw.bytes)) && ok
+      match tileWeightedErr tUnw, tileWeightedErr tSkew with
+      | some eUnw, some eSkew =>
+        ok := (← check s!"{fmt.name} (had={hb}): rotated Hessian strictly reduces weighted output error"
+          (eSkew < 0.65 * eUnw) s!"weighted={eSkew} unweighted={eUnw} ratio={eSkew / eUnw}") && ok
+      | _, _ =>
+        ok := (← check s!"{fmt.name} (had={hb}): dequantized error evaluation" false) && ok
+    | _, _, _, _ =>
+      ok := (← check s!"{fmt.name} (had={hb}): rotated tile quantization" false) && ok
   return ok
 
 /-! ## End-to-end emission self-test -/
