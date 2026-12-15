@@ -56,6 +56,7 @@ static uint64_t g_pwr_ctx;
 static float g_x_fallback[4096], g_xs_fallback[64], g_bias_fallback[64];
 static HVX_Vector g_veven_fb[64], g_vodd_fb[64], g_vseq_fb[64];
 static float g_leaf_x[8 * 4096], g_leaf_y[8 * 4096], g_leaf_tmp[4096];
+static float g_moe_gu[8 * 8192], g_moe_mid[8 * 4096];
 static uint16_t g_dn_tree[8][128 * 128];
 
 static void byte_zero(void *dst, size_t n) {
@@ -63,7 +64,8 @@ static void byte_zero(void *dst, size_t n) {
     for (size_t i = 0; i < n; i++) d[i] = 0u;
 }
 static void byte_copy(void *dst, const void *src, size_t n) {
-    if (memcpy) { memcpy(dst, src, n); return; }
+    void *(* volatile cp)(void *, const void *, size_t) = memcpy;
+    if (cp) { cp(dst, src, n); return; }
     volatile uint8_t *d = (volatile uint8_t *)dst;
     volatile const uint8_t *s = (volatile const uint8_t *)src;
     for (size_t i = 0; i < n; i++) d[i] = s[i];
@@ -101,11 +103,12 @@ static float linfer_expf(float x) {
     int32_t k = (int32_t)(kf >= 0.f ? (kf + 0.5f) : (kf - 0.5f)), ek = k + 127;
     if (ek <= 0) return 0.f; else if (ek >= 255) ek = 254;
     float r = (x - (float)k * 0.693115234375f) - (float)k * 3.19461832987e-5f;
-    float p = 1.f + r * (1.f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.0083333338f))));
+    float p = 1.f + r * (1.f + r * (0.5f + r * (0.16666667f + r * (0.041666668f +
+              r * (0.0083333338f + r * (0.0013888889f + r * 0.0001984127f))))));
     union { uint32_t u; float f; } s = { (uint32_t)ek << 23 };
     return p * s.f;
 }
-static inline float linfer_siluf(float x) { return x / (1.0f + linfer_expf(-x)); }
+static inline float linfer_siluf(float x) { return (x < -88.f) ? 0.f : (x / (1.0f + linfer_expf(-x))); }
 static inline float linfer_sigmoidf(float x) { return 1.0f / (1.0f + linfer_expf(-x)); }
 
 static void spin_lock(int *mu) {
@@ -186,17 +189,27 @@ typedef struct {
     uint32_t r_begin, r_end;
 } GemmJob;
 
+#ifdef __HEXAGON_ARCH__
+#define BM_ROW(a, b) \
+    (a),(a),(a),(a), (b),(b),(b),(b), (a)*2,(a)*2,(a)*2,(a)*2, (b)*2,(b)*2,(b)*2,(b)*2, \
+    (a)*4,(a)*4,(a)*4,(a)*4, (b)*4,(b)*4,(b)*4,(b)*4, (a)*8,(a)*8,(a)*8,(a)*8, (b)*8,(b)*8,(b)*8,(b)*8, \
+    (a)*16,(a)*16,(a)*16,(a)*16, (b)*16,(b)*16,(b)*16,(b)*16, (a)*32,(a)*32,(a)*32,(a)*32, (b)*32,(b)*32,(b)*32,(b)*32, \
+    (a)*64,(a)*64,(a)*64,(a)*64, (b)*64,(b)*64,(b)*64,(b)*64, (a)*128,(a)*128,(a)*128,(a)*128, (b)*128,(b)*128,(b)*128,(b)*128
+static const uint8_t g_hvx_bmask[4][128] __attribute__((aligned(128))) = {
+    { BM_ROW(1, 0), BM_ROW(0, 0) },
+    { BM_ROW(0, 1), BM_ROW(0, 0) },
+    { BM_ROW(0, 0), BM_ROW(1, 0) },
+    { BM_ROW(0, 0), BM_ROW(0, 1) }
+};
+#undef BM_ROW
+#endif
+
 static void gemm_run_slice(GemmJob *j) {
     if (j->r_begin >= j->r_end || j->m_blk == 0u) return;
     uint32_t col_tiles = j->col_tiles, total_st = j->total_st, m_blk = j->m_blk;
 #ifdef __HEXAGON_ARCH__
-    HVX_Vector nib = HVX(lvsplatb)(0x0F), vone = HVX(lvsplatb)(0x01);
-    union { HVX_Vector v; uint8_t b[128]; } umask;
-    for (uint32_t row = 0; row < 2u; row++)
-        for (uint32_t bit = 0; bit < 8u; bit++)
-            for (uint32_t by = 0; by < 8u; by++)
-                umask.b[row * 64u + bit * 8u + by] = (uint8_t)(1u << bit);
     if (j->fmt == 1u) {
+        HVX_Vector nib = HVX(lvsplatb)(0x0F);
         for (uint32_t r = j->r_begin; r < j->r_end; r += 4u) {
             uint32_t rt = r >> 6, lr = r & 63u;
             float a0[8], a1[8], a2[8], a3[8];
@@ -230,7 +243,11 @@ static void gemm_run_slice(GemmJob *j) {
             }
         }
     } else {
+        HVX_Vector vone = HVX(lvsplatb)(0x01);
+        HVX_Vector m0_lo = *(const HVX_Vector *)g_hvx_bmask[0], m0_hi = *(const HVX_Vector *)g_hvx_bmask[1];
+        HVX_Vector m1_lo = *(const HVX_Vector *)g_hvx_bmask[2], m1_hi = *(const HVX_Vector *)g_hvx_bmask[3];
         uint32_t bits = j->bits, group_bytes = j->group_bytes, plane_bytes = j->plane_bytes;
+        int aligned8 = (((uintptr_t)j->w_bytes & 7u) == 0u);
         for (uint32_t r = j->r_begin; r < j->r_end; r += 2u) {
             uint32_t rt = r >> 6, lr = r & 63u;
             float a0[8], a1[8];
@@ -240,32 +257,37 @@ static void gemm_run_slice(GemmJob *j) {
                 const uint8_t *gp0 = st + lr * group_bytes, *gp1 = gp0 + group_bytes;
                 const uint8_t *sp = st + plane_bytes + lr * 2u;
                 float s0 = fp16_fast(read_u16_le(sp)), s1 = fp16_fast(read_u16_le(sp + 2u));
-                int32_t acc0[8], acc1[8];
-                for (uint32_t m = 0; m < m_blk; m++) acc0[m] = acc1[m] = 0;
-                for (uint32_t p = 0; p < bits; p++) {
-                    uint32_t r0_lo = read_u32_le(gp0 + 8u * p), r0_hi = read_u32_le(gp0 + 8u * p + 4u);
-                    uint32_t r1_lo = read_u32_le(gp1 + 8u * p), r1_hi = read_u32_le(gp1 + 8u * p + 4u);
-                    union { HVX_Vector v; uint32_t w[32]; } u;
-                    for (uint32_t k = 0; k < 8u; k++) {
-                        u.w[2u * k] = r0_lo; u.w[2u * k + 1u] = r0_hi;
-                        u.w[16u + 2u * k] = r1_lo; u.w[16u + 2u * k + 1u] = r1_hi;
+                HVX_Vector vlevel = HVX(lvsplatb)(0);
+                for (uint32_t p = bits; p-- > 0u; ) {
+                    uint32_t r0_lo, r0_hi, r1_lo, r1_hi;
+                    if (__builtin_expect(aligned8, 1)) {
+                        uint64_t d0 = *(const uint64_t *)(const void *)(gp0 + 8u * p);
+                        uint64_t d1 = *(const uint64_t *)(const void *)(gp1 + 8u * p);
+                        r0_lo = (uint32_t)d0; r0_hi = (uint32_t)(d0 >> 32);
+                        r1_lo = (uint32_t)d1; r1_hi = (uint32_t)(d1 >> 32);
+                    } else {
+                        __builtin_memcpy(&r0_lo, gp0 + 8u * p, 4u);
+                        __builtin_memcpy(&r0_hi, gp0 + 8u * p + 4u, 4u);
+                        __builtin_memcpy(&r1_lo, gp1 + 8u * p, 4u);
+                        __builtin_memcpy(&r1_hi, gp1 + 8u * p + 4u, 4u);
                     }
-                    HVX_Vector vmask = HVX(vminub)(HVX(vand)(u.v, umask.v), vone);
-                    for (uint32_t m = 0; m < m_blk; m++) {
-                        HVX_Vector d = HVX(vrmpybusv)(vmask, j->v_seq4[(size_t)m * col_tiles + cg]);
-                        uint32_t rk = 32u;
-                        d = HVX(vaddw)(d, HVX(vror)(d, rk)); rk = 16u;
-                        d = HVX(vaddw)(d, HVX(vror)(d, rk)); rk = 8u;
-                        d = HVX(vaddw)(d, HVX(vror)(d, rk)); rk = 4u;
-                        d = HVX(vaddw)(d, HVX(vror)(d, rk));
-                        acc0[m] += (int32_t)((uint32_t)HVX(extractw)(d, 0)  << p);
-                        acc1[m] += (int32_t)((uint32_t)HVX(extractw)(d, 64) << p);
-                    }
+                    HVX_Vector v0 = HVX(vor)(HVX(vand)(HVX(lvsplatw)((int)r0_lo), m0_lo),
+                                             HVX(vand)(HVX(lvsplatw)((int)r0_hi), m0_hi));
+                    HVX_Vector v1 = HVX(vor)(HVX(vand)(HVX(lvsplatw)((int)r1_lo), m1_lo),
+                                             HVX(vand)(HVX(lvsplatw)((int)r1_hi), m1_hi));
+                    vlevel = HVX(vaddb)(HVX(vaddb)(vlevel, vlevel), HVX(vminub)(HVX(vor)(v0, v1), vone));
                 }
                 for (uint32_t m = 0; m < m_blk; m++) {
                     size_t idx = (size_t)m * col_tiles + cg;
-                    a0[m] += s0 * ((float)acc0[m] * j->xs_all[idx] + j->bias_all[idx]);
-                    a1[m] += s1 * ((float)acc1[m] * j->xs_all[idx] + j->bias_all[idx]);
+                    HVX_Vector d = HVX(vrmpybusv)(vlevel, j->v_seq4[idx]);
+                    uint32_t rk = 32u;
+                    d = HVX(vaddw)(d, HVX(vror)(d, rk)); rk = 16u;
+                    d = HVX(vaddw)(d, HVX(vror)(d, rk)); rk = 8u;
+                    d = HVX(vaddw)(d, HVX(vror)(d, rk)); rk = 4u;
+                    d = HVX(vaddw)(d, HVX(vror)(d, rk));
+                    float xs = j->xs_all[idx], bs = j->bias_all[idx];
+                    a0[m] += s0 * ((float)HVX(extractw)(d, 0)  * xs + bs);
+                    a1[m] += s1 * ((float)HVX(extractw)(d, 64) * xs + bs);
                 }
             }
             for (uint32_t m = 0; m < m_blk; m++) {
@@ -714,6 +736,74 @@ static void doorbell_done(DoorbellState *db, uint32_t seq, uint32_t rc) {
     db->rc = rc; __atomic_store_n(&db->done_seq, seq, __ATOMIC_RELEASE);
 }
 
+static int doorbell_moe_pairs(DoorbellState *db, uint8_t *arena, size_t arena_len, void *vtcm, size_t vtcm_bytes) {
+    uint32_t fmt = db->fmt, H = db->rows, E = db->cols, had = db->had_block;
+    uint32_t n_pairs = db->pad[0], tot_y = db->pad[1];
+    uint64_t w64 = db->w_off, x64 = db->x_off, y64 = db->y_off, alen = arena_len;
+    if (fmt > 3u || !H || !E || (H & 63u) || (E & 63u)) return -1;
+    if (H > 4096u || E > 4096u) return -2;
+    if ((fmt == 0u && had != 0u) || (fmt >= 1u && had != 0u && had != 64u)) return -6;
+    if (!n_pairs || n_pairs > 8u || !tot_y || tot_y > 8u || ((w64 | x64 | y64) & 3u) ||
+        w64 > alen || x64 > alen || y64 > alen ||
+        (uint64_t)n_pairs * sizeof(MoePairDesc) > alen - w64 ||
+        (uint64_t)tot_y * H > (alen - y64) / 4u) return -7;
+    uint64_t y_end = y64 + (uint64_t)tot_y * H * 4u, w_end = w64 + (uint64_t)n_pairs * sizeof(MoePairDesc);
+    if (y64 < w_end && w64 < y_end) return -7;
+    MoePairDesc descs[8];
+    byte_copy(descs, arena + w64, (size_t)n_pairs * sizeof(MoePairDesc));
+    uint32_t bits = (fmt == 0u) ? 8u : (fmt == 1u) ? 4u : (fmt == 2u) ? 3u : 2u;
+    uint32_t tst = 64u * 8u * bits + 128u, gu_rows = 2u * E;
+    uint64_t need_gu = (uint64_t)(gu_rows >> 6) * (H >> 6) * tst;
+    uint64_t need_dn = (uint64_t)(H >> 6) * (E >> 6) * tst;
+    for (uint32_t k = 0; k < n_pairs; k++) {
+        uint32_t mb = descs[k].mb, xr = descs[k].x_row, yr = descs[k].y_row;
+        uint64_t gu64 = descs[k].gu_off, dn64 = descs[k].dn_off;
+        if (!mb || mb > 8u || yr + mb > tot_y || ((gu64 | dn64) & 3u) ||
+            gu64 >= alen || dn64 >= alen ||
+            (uint64_t)(xr + mb) * H > (alen - x64) / 4u) return -7;
+        uint64_t x0 = x64 + (uint64_t)xr * H * 4u, x1 = x0 + (uint64_t)mb * H * 4u;
+        if (y64 < x1 && x0 < y_end) return -7;
+        if (need_gu > alen - gu64 || need_dn > alen - dn64) return -3;
+        if ((y64 < gu64 + need_gu && gu64 < y_end) || (y64 < dn64 + need_dn && dn64 < y_end)) return -7;
+    }
+    float *gu_buf, *mid_buf;
+    size_t sub_vtcm = 0u;
+    int locked = 0, rc = 0;
+    if (vtcm && ((uintptr_t)vtcm & 127u) == 0u && vtcm_bytes >= (2u << 20)) {
+        gu_buf = (float *)((uint8_t *)vtcm + (1u << 20));
+        mid_buf = gu_buf + 8u * 8192u;
+        sub_vtcm = 1u << 20;
+    } else {
+        spin_lock(&g_leaf_mu);
+        locked = 1;
+        gu_buf = g_moe_gu;
+        mid_buf = g_moe_mid;
+    }
+    uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+    for (uint32_t k = 0; k < n_pairs; k++) {
+        uint32_t mb = descs[k].mb;
+        const float *xk = (const float *)(arena + x64) + (size_t)descs[k].x_row * H;
+        float *yk = (float *)(arena + y64) + (size_t)descs[k].y_row * H;
+        rc = gemm_supertiles(fmt, mb, gu_rows, H, gu_rows, had, 0u,
+                             arena + descs[k].gu_off, arena_len - (size_t)descs[k].gu_off,
+                             xk, (size_t)mb * H * 4u, gu_buf, (size_t)mb * gu_rows * 4u, vtcm, sub_vtcm);
+        if (rc != 0) break;
+        for (uint32_t m = 0; m < mb; m++) {
+            const float *g = gu_buf + (size_t)m * gu_rows;
+            float *mid = mid_buf + (size_t)m * E;
+            for (uint32_t i = 0; i < E; i++) mid[i] = linfer_siluf(g[i]) * g[E + i];
+        }
+        rc = gemm_supertiles(fmt, mb, H, E, H, had, 0u,
+                             arena + descs[k].dn_off, arena_len - (size_t)descs[k].dn_off,
+                             mid_buf, (size_t)mb * E * 4u, yk, (size_t)mb * H * 4u, vtcm, sub_vtcm);
+        if (rc != 0) break;
+    }
+    uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+    if (locked) spin_unlock(&g_leaf_mu);
+    db->ticks = t1 - t0;
+    return rc;
+}
+
 static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
     cdsp_vote_burst();
     void *vtcm = (HAP_request_VTCM && HAP_release_VTCM) ? HAP_request_VTCM(8u << 20, 1u) : NULL;
@@ -727,6 +817,12 @@ static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
         idle = 0; seen = seq;
         uint32_t cmd = db->cmd;
         if (cmd == 0xFFFFFFFFu) { doorbell_done(db, seq, 0u); break; }
+        if (cmd == 3u) {
+            int rc = doorbell_moe_pairs(db, arena, arena_len, vtcm, vtcm_bytes);
+            doorbell_done(db, seq, (uint32_t)rc);
+            if (single) break;
+            continue;
+        }
         if (cmd != 1u && cmd != 2u) { doorbell_done(db, seq, (uint32_t)-11); if (single) break; continue; }
         uint32_t fmt = db->fmt, rows = db->rows, cols = db->cols, had_block = db->had_block;
         uint32_t m_tok = (cmd == 2u) ? db->pad[0] : 1u, accum = (cmd == 2u) ? (db->pad[1] & 1u) : 0u;

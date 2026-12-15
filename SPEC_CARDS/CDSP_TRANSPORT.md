@@ -4,7 +4,7 @@
 
 A loaded RPC bank has one live allocation until all acquired operations drain. The host serializes commands. A submitted strip succeeds only when FastRPC returns success, the completion sequence matches the submitted sequence and the DSP status is zero. A failed command produces an IO error. Closing an active helper session with mapped banks is rejected.
 
-The first 64 bytes of the control page contain `DoorbellState`. Weights begin at byte 4096. Input and output scratch each hold up to 65,536 floats beyond the aligned weight extent. Offsets in the command are relative to the weight base. The 1850 MiB allocation cap includes scratch. A preposted command returns after one completion. An initially idle slot keeps the polling protocol.
+The first 64 bytes of the control page contain `DoorbellState`. Weights begin at byte 4096. Input and output scratch each hold up to 65,536 floats beyond the aligned weight extent. Offsets in the command are relative to the weight base. The `BR_LIMIT` allocation cap (`1920 MiB + BR_EXTRA`) covers a full `1920 MiB` VA bank plus control and scratch, matching `DoorbellConfig.valid` (`bankByteCap <= 1920 MiB`). If `rpcmem` allocation returns `NULL` (on native FastRPC or via the Bionic helper when DSP 32-bit VA space is full), `linfer_bank_open` falls back to 4096-byte aligned host RAM. A preposted command returns after one completion. An initially idle slot keeps the polling protocol.
 
 ## Scope and evidence
 

@@ -9,7 +9,7 @@
 #include <unistd.h>
 static unsigned reads;
 static ssize_t counted_read(int fd, void *p, size_t n, off_t off) {
-    ++reads;
+    __atomic_fetch_add(&reads, 1u, __ATOMIC_RELAXED);
     return pread(fd, p, n, off);
 }
 #define pread counted_read
@@ -53,16 +53,15 @@ static int fake_close(uint64_t h) {
 static int fake_invoke(uint64_t h, uint32_t sc, cdsp_arg *a) {
     assert(h == HANDLE && sc == 0x02020200);
     DoorbellState *db = a[0].buf.pv;
-    unsigned mb = db->pad[0];
-    assert(mb >= 1 && mb <= 8 && db->cmd == (mb == 1 ? 1u : 2u));
-    assert(db->had_block == 64 && db->pad[1] == 0);
+    unsigned np = db->pad[0], ty = db->pad[1];
+    assert(db->cmd == 3u && db->had_block == 64 && np >= 1 && np <= 8 && ty >= 1 && ty <= 8);
     if (db->fmt == 2) {
-        assert((db->rows == 2 * E && db->cols == H) || (db->rows == H && db->cols == E));
+        assert(db->rows == H && db->cols == E);
     } else {
-        assert(db->fmt == 3 && mb == 1);
-        assert((db->rows == 1024 && db->cols == 2048) || (db->rows == 2048 && db->cols == 512));
+        assert(db->fmt == 3 && np == 2 && ty == 2);
+        assert(db->rows == 2048 && db->cols == 512);
     }
-    widths[mb]++;
+    widths[ty]++;
     if (++calls == fail_at) return 0; /* transport success with missing completion */
     return linfer_cdsp_skel_handle_invoke(h, sc, a);
 }
@@ -96,12 +95,12 @@ static void compare(uint64_t bank, const float *expected) {
         assert(isfinite(got[i]));
         assert(fabsf(got[i] - expected[i]) <= 1e-5f * (1.f + fabsf(expected[i])));
     }
-    assert(calls - start == 6 && widths[8] == 2 && widths[1] == 4);
+    assert(calls - start == 2 && widths[8] == 1 && widths[2] == 1);
     lean_dec(result);
 }
 
 /* Full-width HQ2 singleton decode with two selected experts and a weighted
-   combine. The weights and routing logits are synthetic. */
+   combine in a single fused cmd=3 invoke, exercising parallel O_DIRECT prefetch. */
 static void check_decode(lean_object *path, const char *name) {
     enum { gu = 589824, dn = 294912, bytes = 2 * (gu + dn) };
     uint8_t *w = calloc(1, bytes);
@@ -124,11 +123,12 @@ static void check_decode(lean_object *path, const char *name) {
     float *x = (float *)lean_sarray_cptr(a[0]);
     for (unsigned i = 0; i < 2048; ++i) x[i] = ((int)(i % 7) - 3) / 8.f;
     ((float *)lean_sarray_cptr(a[1]))[1] = 0.5f;
+    g_par_init = 0; /* enable real multi-threaded worker pool for parallel O_DIRECT prefetch */
     unsigned start = calls;
     for (unsigned i = 0; i < 2; ++i) {
         result[i] = linfer_moe_routed(bank, 0, bank, 2 * gu, 0, 64, 1, 2048, 2, 2, 512,
                                       a[0], a[1], a[2], a[3], i ? HANDLE : 0);
-        assert(lean_io_result_is_ok(result[i]) && calls == start + 4 * i);
+        assert(lean_io_result_is_ok(result[i]) && calls == start + i);
     }
     const float *ref = (const float *)lean_sarray_cptr(lean_io_result_get_value(result[0]));
     const float *got = (const float *)lean_sarray_cptr(lean_io_result_get_value(result[1]));
@@ -183,7 +183,7 @@ int main(int argc, char **argv) {
     assert(moe_routed_cdsp(HANDLE, &oversized, x) == EINVAL && !moe_rpc.handle);
     compare(bank, expected);
     status(route(bank, HANDLE+1), 0);
-    assert(!moe_rpc.failed && calls == 6);
+    assert(!moe_rpc.failed && calls == 2);
     assert(live == 1 && moe_rpc.staged_bytes == 2 * (GU + DN));
     status(linfer_bank_close(bank), 1);
 
@@ -205,7 +205,7 @@ int main(int argc, char **argv) {
     assert(moe_rpc.completed[0] == 15 && moe_rpc.completed[1] == 15);
     fail_at = calls + 2;
     status(route(bank, HANDLE), 0);
-    assert(calls == fail_at && moe_rpc.failed == -EIO && moe_rpc.completed[1] == 15);
+    assert(calls == fail_at && moe_rpc.failed == -EIO && moe_rpc.completed[1] == 16);
     status(route(bank, HANDLE), 0);
     assert(calls == fail_at); /* sticky failure, no hidden host retry */
 #if defined(__GLIBC__) && defined(__linux__)
@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
     status(linfer_cdsp_close(HANDLE), 0);
     maps[0] = NULL;
     g_close = fake_close;
-    assert(moe_rpc.failed == -EIO && moe_rpc.completed[1] == 15 && live == 1);
+    assert(moe_rpc.failed == -EIO && moe_rpc.completed[1] == 16 && live == 1);
     status(route(bank, HANDLE), 0);
     assert(calls == fail_at);
 #endif
@@ -238,5 +238,5 @@ int main(int argc, char **argv) {
     lean_dec(baseline);
     lean_dec(path);
     for (unsigned i = 0; i < 4; ++i) lean_dec(args[i]);
-    puts("routed CDSP parity PASS mock=scalar HQ3_prefill_commands=6 warm_reads=0 HQ2_decode_commands=4");
+    puts("routed CDSP parity PASS mock=scalar HQ3_prefill_commands=2 warm_reads=0 HQ2_decode_commands=1");
 }

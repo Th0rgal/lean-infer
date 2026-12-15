@@ -190,6 +190,45 @@ static void check_recovery(void) {
     assert(db.done_seq == completed && !memcmp(before, arena, LEN));
 }
 
+static void check_cmd3_moe(void) {
+    /* H=64, E=64: gu is 128x64 (2 HQ4 tiles = 4352 B), dn is 64x64 (1 HQ4 tile = 2176 B). */
+    enum { H3 = 64, E3 = 64, ST4 = 2176, GU0 = 128, DN0 = GU0 + 2 * ST4,
+           GU1 = DN0 + ST4, DN1 = GU1 + 2 * ST4, DESC = 16384, X3 = DESC + 128 };
+    memset(arena, 0x5a, LEN);
+    for (unsigned off = GU0; off < DN1 + ST4; off += ST4) {
+        memset(arena + off, off < GU1 ? 0x99 : 0xaa, 2048); /* +1 or +2 after -8 offset */
+        for (int r = 0; r < 64; ++r) {
+            arena[off + 2048 + 2 * r] = 0;
+            arena[off + 2048 + 2 * r + 1] = 0x3c; /* scale = 1.0 */
+        }
+    }
+    float *xin = (float *)(arena + X3);
+    for (int i = 0; i < H3; ++i) xin[i] = 1.f;
+    MoePairDesc *ds = (MoePairDesc *)(arena + DESC);
+    ds[0] = (MoePairDesc){ GU0, DN0, 0, 0, 1, 0 };
+    ds[1] = (MoePairDesc){ GU1, DN1, 0, 1, 1, 0 };
+    DoorbellState db = { .magic = 0x4c494e46, .cmd = 3, .fmt = 1, .rows = H3, .cols = E3,
+                         .had_block = 0, .w_off = DESC, .x_off = X3, .y_off = Y, .pad = {2, 2} };
+    memcpy(before, arena, LEN);
+    __atomic_store_n(&db.seq, 1u, __ATOMIC_RELEASE);
+    assert(!invoke(&db, sizeof db) && db.done_seq == 1u && db.rc == 0u);
+    size_t end = Y + 2 * H3 * sizeof(float);
+    assert(!memcmp(arena, before, Y) && !memcmp(arena + end, before + end, LEN - end));
+    const float *out = (const float *)(arena + Y);
+    float g0 = 64.f, mid0 = (g0 / (1.f + expf(-g0))) * g0;
+    float g1 = 128.f, mid1 = (g1 / (1.f + expf(-g1))) * g1;
+    for (int i = 0; i < H3; ++i) {
+        assert(fabsf(out[i] - 64.f * mid0) <= 1e-2f * 64.f * mid0);
+        assert(fabsf(out[H3 + i] - 128.f * mid1) <= 1e-2f * 128.f * mid1);
+    }
+    /* Reject invalid cmd=3 descriptors with zero partial writes to arena. */
+    memset(arena + Y, 0x5a, 2 * H3 * sizeof(float));
+    db.pad[0] = 9; post(&db, -7, 0, 0); db.pad[0] = 2;
+    db.y_off = X3; post(&db, -7, 0, 0); db.y_off = Y;
+    ds[1].y_row = 2; post(&db, -7, 0, 0); ds[1].y_row = 1;
+    ds[1].dn_off = LEN - 128; post(&db, -3, 0, 0); ds[1].dn_off = DN1;
+}
+
 static void check_router(void) {
     enum { B = 2, E = 256, R = 8 };
     float logits[B][E], weights[B][R];
@@ -304,6 +343,7 @@ int main(void) {
             if (fmt) check_methods(fmt, 64);
         }
         check_recovery();
+        check_cmd3_moe();
         assert(!leased && (!!acquisitions) == enable_scratch);
     }
     check_router();

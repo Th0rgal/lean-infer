@@ -6,7 +6,7 @@
 /* Private AF_UNIX SOCK_SEQPACKET protocol. Both peers are little-endian LP64. */
 enum { BR_OPEN = 1, BR_PROBE, BR_ALLOC, BR_FREE, BR_STEP, BR_CLOSE };
 enum { BR_SLOTS = 32, BR_CTRL = 4096, BR_VECTOR = 65536 * 4,
-       BR_EXTRA = BR_CTRL + 2 * BR_VECTOR, BR_LIMIT = 1850 * 1024 * 1024 };
+       BR_EXTRA = BR_CTRL + 2 * BR_VECTOR, BR_LIMIT = 1920 * 1024 * 1024 + BR_EXTRA };
 typedef struct {
     uint32_t op, slot, bytes;
     int32_t rc;
@@ -21,7 +21,12 @@ typedef struct {
     uint64_t ticks;
     uint32_t pad[2];
 } DoorbellState;
+typedef struct {
+    uint32_t gu_off, dn_off;
+    uint16_t x_row, y_row, mb, pad;
+} MoePairDesc;
 _Static_assert(sizeof(DoorbellState) == 64, "doorbell ABI");
+_Static_assert(sizeof(MoePairDesc) == 16, "moe pair ABI");
 _Static_assert(sizeof(BridgeMsg) == 568, "bridge ABI");
 
 typedef struct { void *pv; size_t nLen; } cdsp_buf;
