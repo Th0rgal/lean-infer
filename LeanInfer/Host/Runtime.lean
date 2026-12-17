@@ -1111,7 +1111,7 @@ private def forwardBackboneCore (rt : Qwen4Runtime) (tokIds : Array Nat) (cache0
   if tokIds.isEmpty then return (ByteArray.empty, cache0, #[])
   let d := rt.dims
   let mTokens := tokIds.size
-  let wantPre := capturePrefixes && mTokens > 1
+  let wantPre := capturePrefixes && mTokens > 1 && mTokens ≤ 8
   let hyperStepBytes := d.hcCount * d.hiddenDim * 4
   let mut hyperBa ← embedTokensBa rt tokIds d.hcCount
 

@@ -128,6 +128,17 @@ static void check_cache(void) {
     LinferBank resident = { .ptr = weights, .byte_len = BYTES };
     run(&resident, 1, 2, 0);
     assert(reads == 21 && a->stats[4] == 2);
+    /* Wide batch (num_active * 2 > pairs) fills cold slots, serves hits, and bypasses occupied eviction. */
+    MoeRoutedCtx wide = { .b_gu = owner, .b_dn = owner, .gu_one = GU, .dn_one = DN, .num_active = 2 };
+    int hit = 1;
+    ExpertSlot *ws = moe_cache_claim(&wide, 3 * GU, PAIRS * GU + 3 * DN, &hit);
+    assert(ws && !hit);
+    moe_cache_release(ws, 1);
+    ws = moe_cache_claim(&wide, 3 * GU, PAIRS * GU + 3 * DN, &hit);
+    assert(ws && hit == 1);
+    moe_cache_release(ws, 1);
+    assert(!moe_cache_claim(&wide, 2 * GU, PAIRS * GU + 2 * DN, &hit) && !hit);
+    assert(a->stats[1] == 3 && a->stats[3] == 5 && a->stats[4] == 3);
     assert(!configure(0, 0, 0, &used) && !used && !owner->cache);
     assert(!configure(budget, GU - 1, DN, &used));
     run(owner, 0, 0, 0);

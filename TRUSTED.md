@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 809 lines, fnv1a64=0x9bb01cf4949cf816
+`c/linfer_cdsp_skel.c`, 905 lines, fnv1a64=0xd9c4e64396021c54
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -42,9 +42,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   pool startup + 8 MB VTCM probe + HVX unit count + dry-run link probe of the Lean-emitted
   MoE/DeltaNet/QSA graphs), Method 1 (bounds-checked 6-HVX-thread `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`
   super-tile GEMV + `FWHT_64` in 8 MB VTCM: 4-row simultaneous `vmemu` `HQ4` nibble split and 2-row
-  zero-bit-loop `HQ2`/`HQ3`/`HQ8` bit-plane unpack), and Method 2 (persistent `rpcmem` doorbell
-  supporting `cmd == 1` 1-token GEMV, `cmd == 2` batched `M`-token GEMM via `pad[0] = M` and
-  `pad[1] & 1 = accumulate`, and `cmd == 0xFFFFFFFF` shutdown).
+  HVX register-splat `HQ2`/`HQ3`/`HQ8` bit-plane combine before single `vrmpybusv` reduction), and Method 2
+  (persistent `rpcmem` doorbell supporting `cmd == 1` 1-token GEMV, `cmd == 2` batched `M`-token GEMM via
+  `pad[0] = M` and `pad[1] & 1 = accumulate`, `cmd == 3` fused multi-pair routed-expert `gate_up -> SwiGLU -> down`
+  batch in VTCM/`.bss` via copied `MoePairDesc` descriptors, and `cmd == 0xFFFFFFFF` shutdown).
 - **Trusted:** Weak QuRT/HAP symbols (`HAP_request_VTCM`, `HAP_release_VTCM`, `HAP_power_set`,
   `sysmon_set_dcvs_v3_protected_bus_corners`, `sysmon_set_ddr_perf_mode`, `qurt_hvx_get_units`,
   `qurt_hvx_lock`, `qurt_hvx_unlock`, `qurt_thread_create`, `qurt_thread_get_id`,
@@ -66,9 +67,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim, VA-Bank Loader, & Parallel Host/CDSP Runtime Kernels
 
-`c/linfer_bridge.h`, 42 lines, fnv1a64=0xc68c7903b05f15b9
+`c/linfer_bridge.h`, 47 lines, fnv1a64=0xb14a09b33bd7571e
 `c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2618 lines, fnv1a64=0x378c5ec0a75569b9
+`c/linfer_host_shim.c`, 2751 lines, fnv1a64=0x3ad7f7bb22e67454
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -106,7 +107,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   See [the transport card](SPEC_CARDS/CDSP_TRANSPORT.md) for boundaries and tests.
   `linfer_bank_open` / `linfer_bank_close` manage a 32-slot generation-counted and reference-counted
   (`active_ops` + condition variable) VA-bank table (`paged = 0` preloads via `O_DIRECT` into `rpcmem`
-  when `cdsp_h64 != 0` and the allocation including control and scratch fits 1850 MiB, or 4096-aligned anonymous RAM; `paged = 1` keeps the
+  when `cdsp_h64 != 0` and the weight extent fits 1920 MiB (`BR_LIMIT = 1920 MiB + BR_EXTRA`), falling back to 4096-aligned anonymous RAM if `rpcmem` returns `NULL`; `paged = 1` keeps the
   uncached descriptor for on-demand reads). `linfer_bank_read_f32`,
   `linfer_bank_embed_row`, and `linfer_bank_gemm` validate `uint64_t` slice bounds against `byte_len`,
   use `memcpy`/byte loads (zero strict-aliasing UB), dispatch zero-copy `rpcmem` super-tile GEMVs
@@ -134,10 +135,11 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `moe_routed_par` borrows the quantized token row on singleton hits and reuses
   private activation storage within each worker. See the [MoE scratch card](SPEC_CARDS/MOE_SCRATCH.md)
   for bounds, allocation and lifetime assumptions.
-  A nonzero expert handle switches both routed projections to batched CDSP
-  Method 2, retaining host routing, SwiGLU and combine. See the [expert
-  transport card](SPEC_CARDS/CDSP_EXPERTS.md) for staging ownership, counters
-  and fail-closed behavior.
+  A nonzero expert handle prefetches paged active experts in parallel across
+  `par_run_ext` and dispatches fused multi-pair `gate_up -> SwiGLU -> down`
+  batches to CDSP Method 2 `cmd == 3`, retaining host routing and combine. See
+  the [expert transport card](SPEC_CARDS/CDSP_EXPERTS.md) for staging ownership,
+  counters and fail-closed behavior.
   `linfer_logits_eval` rejects a batch containing any nonfinite logit or
   out-of-vocabulary scoring target. Trace mode 2 returns the same FP64 sum
   as scoring mode 1 plus the validated row losses in order. Workers signal invalid rows with reserved
@@ -183,12 +185,12 @@ including nonfinite inputs, extreme finite offsets and invalid targets.
 `tests/expert_read.sh` builds an isolated Linux test executable with read and allocation
 instrumentation. The fixture is locked for audit and is never linked into the runtime.
 
-`tests/expert_cache.c`, 166 lines, fnv1a64=0x0cb6f14bf1430a6a
+`tests/expert_cache.c`, 177 lines, fnv1a64=0x99e9520b086a55f5
 
 `tests/expert_cache.sh` exercises the cache on Linux with real direct reads,
 resident output parity, forced contention, eviction, read failure and cleanup.
 
-`tests/cdsp_replay.c`, 315 lines, fnv1a64=0xff6e0fd0c3198bb7
+`tests/cdsp_replay.c`, 355 lines, fnv1a64=0x386dd4c1e77326f2
 
 `tests/cdsp_replay.sh` builds an isolated host fixture for the scalar CDSP skeleton.
 See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside the runtime.
@@ -198,7 +200,7 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 `tests/moe_scratch.sh` checks worker allocations, input gathering and output
 parity in a standalone Linux executable.
 
-`tests/expert_dsp.c`, 242 lines, fnv1a64=0x13b4bf87ac2ac846
+`tests/expert_dsp.c`, 242 lines, fnv1a64=0x4792e9bf0894c585
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.

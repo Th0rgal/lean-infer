@@ -15,13 +15,18 @@ values abort model loading. Rebuild the Lean executable and shim together
 because the internal FFI takes an additional handle. The Lean argument
 defaults to zero for existing callers.
 
-For each active expert, the host gathers the routed F32 input rows in
-groups of up to eight, sends gate/up to Method 2, applies SwiGLU locally,
-then sends the intermediate rows to Method 2 for the down projection.
-The DSP skeleton quantizes activations and applies the selected Hadamard
-transform for each projection. The host retains softmax selection, routing
-weights and combination with the shared branch. That branch's projections
-follow the [ordinary projection policy](CDSP_TRANSPORT.md).
+For active experts in windows of up to eight, the host prefetches any
+uncached paged pairs in parallel across the worker pool (`par_run_ext`),
+stages up to eight active pairs and at most eight total token-expert rows
+into `rpcmem`, and dispatches fused Method 2 command `3` (`MoePairDesc`
+descriptors at `w_off` followed by gathered F32 input rows at `x_off`,
+deduplicating singleton token inputs within a batch). For each descriptor
+in the batch, the DSP skeleton runs `gate/up`, applies `SwiGLU` in VTCM
+(or `.bss` fallback), quantizes activations with the selected Hadamard
+transform, and runs the `down` projection into `y_off` within a single
+FastRPC round-trip. The host retains softmax selection, routing weights
+and combination with the shared branch. That branch's projections follow
+the [ordinary projection policy](CDSP_TRANSPORT.md).
 `LINFER_CDSP_BATCH` controls that separate policy. Expert batching is
 intrinsic to the new opt-in.
 
@@ -41,22 +46,24 @@ close all banks before closing the session. Serialize close with new bank
 opens. The glibc bridge refuses close with a caller-owned mapping still
 live and retains the expert counters and any latched failure. Allocation is lazy.
 
-- F32 input/intermediate and gate/up work arrays use 393,216 bytes.
-- Resident rpcmem weights are used at their original offsets. Other weights
-  use a shared staging allocation with 4 MiB of payload, a 4096-byte control
-  page and two 256 KiB vector windows. A pair is staged once per active
-  expert, then reused for every group of rows.
+- Same-bank resident `rpcmem` weights are used at their original offsets.
+  Other weights use a shared staging allocation with 12 MiB of payload
+  (holding up to eight `HQ3_HAD`/`HQ2_HAD` pairs or three `HQ8` pairs per
+  command), a 4096-byte control page and two 256 KiB vector windows. A pair
+  is staged once per active expert, then reused for every group of rows.
 - A paged pair uses the existing [expert cache](EXPERT_CACHE.md) when
-  eligible. A slot stays exclusive through both projections and all batches.
-  Failed fills or dispatches invalidate the slot. Uncached paged reads use a
-  reusable 4 MiB aligned private destination. Unaligned reads may additionally
+  eligible. A slot stays exclusive through its batch retirement.
+  Failed fills or dispatches invalidate open slots. Uncached paged reads use a
+  reusable 4 MiB aligned private destination for slot 0 and temporary aligned
+  worker buffers for concurrent overflow reads. Unaligned reads may additionally
   use the existing bounded bounce buffer. No direct file read targets rpcmem.
 
-The three persistent allocations together cost at most 9,310,208 bytes per
-active session, before allocator overhead. They are separate from bank and
-cache budgets. The runtime releases them when that CDSP handle closes.
-These allocations and the transport's 32-slot limit require independent
-headroom checks before hardware qualification.
+The persistent session allocations (`12 MiB + BR_EXTRA` staging plus optional
+4 MiB uncached `io` buffer) cost at most 17,305,600 bytes per active session,
+before allocator overhead. They are separate from bank and cache budgets.
+The runtime releases them when that CDSP handle closes. These allocations
+and the transport's 32-slot limit require independent headroom checks
+before hardware qualification.
 
 ## Counters and evidence
 
@@ -77,14 +84,14 @@ These counters cover routed projections only.
   `bash tests/expert_dsp.sh --sanitize` on Linux with the Lean shared
   runtime and a direct-read filesystem. The exported operation receives
   real Lean arrays. A mock FastRPC provider invokes the scalar skeleton.
-  HQ3 routes ten tokens in groups of nine and one, producing two width-eight
-  commands and four singleton commands. Resident RAM, resident rpcmem,
+  HQ3 routes ten tokens in groups of nine and one, producing two fused
+  `cmd == 3` commands (`8` rows then `1 + 1` rows). Resident RAM, resident rpcmem,
   paged, cold-cache and warm-cache results must agree with the host within
   `1e-5 × (1 + |reference|)` per element. A warm replay must issue zero
   file reads. The fixture also checks a 2048 × 512 HQ2 singleton with two
-  selected experts and four commands. A missing completion, failed allocation
-  and truncated input must fail. Run `bash tests/bridge.sh` separately to
-  check the helper transport.
+  selected experts, parallel worker prefetch and one fused `cmd == 3` command.
+  A missing completion, failed allocation and truncated input must fail.
+  Run `bash tests/bridge.sh` separately to check the helper transport.
 - **Trusted and outside scope.** The proof does not cover C indexing,
   synchronization, driver coherence, timing, recovery from a hung RPC,
   numeric parity on HVX, or the physical execution unit. Synthetic tests

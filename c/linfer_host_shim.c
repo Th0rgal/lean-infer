@@ -767,9 +767,6 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
                 memset(base, 0, BR_CTRL);
                 ptr = base + BR_CTRL;
                 is_rpc = 1;
-            } else if (bridge_path) {
-                close(fd);
-                return linfer_err("DMA-BUF bank allocation failed", ENOMEM);
             }
         }
         if (!ptr) {
@@ -2317,14 +2314,15 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     free(gu_tmp); free(dn_tmp); free(heap);
 }
 
-/* Qwen4 routed experts. One serialized staging area per live FastRPC session.
-   The 4 MiB limit covers one HQ8 pair (3,244,032 bytes at H=2048, E=512). */
-enum { MOE_RPC_BYTES = 4 << 20, MOE_RPC_DIM = 4096, MOE_RPC_BATCH = 8 };
+/* Qwen4 routed experts. One serialized 12 MiB staging area per live FastRPC
+   session batches up to 8 active expert pairs per Method 2 cmd=3 invoke while
+   retaining the 4 MiB per-pair ceiling (3,244,032 bytes for HQ8 at 2048x512). */
+enum { MOE_RPC_BYTES = 12 << 20, MOE_RPC_SINGLE = 4 << 20, MOE_RPC_DIM = 4096,
+       MOE_RPC_BATCH = 8, MOE_RPC_DESC_BYTES = MOE_RPC_BATCH * (int)sizeof(MoePairDesc) };
 typedef struct {
     uint64_t handle, submitted[2], completed[2], pairs, hits, staged_bytes;
     uint8_t *base;
     void *io;
-    float *work;
     int failed;
 } MoeRpc;
 static pthread_mutex_t moe_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2342,106 +2340,132 @@ static void moe_rpc_drop(void) {
             (unsigned long long)s->staged_bytes, s->failed);
     if (s->base) g_rpcmem_free(s->base);
     free(s->io);
-    free(s->work);
     *s = (MoeRpc){0};
 }
 
 typedef struct {
-    uint8_t *weights;
-    uint32_t bytes, off;
-} MoeProjection;
+    const MoeRoutedCtx *c;
+    uint8_t *io0;
+    uint32_t w0, cnt, next_k;
+    ExpertSlot *slots[MOE_RPC_BATCH];
+    void *tmp[MOE_RPC_BATCH];
+    const uint8_t *gu_src[MOE_RPC_BATCH], *dn_src[MOE_RPC_BATCH];
+    int rc[MOE_RPC_BATCH];
+} MoePrefetchCtx;
 
-/* Use a bound rpcmem bank directly. A paged read targets leased cache RAM
-   or aligned private RAM, never a driver mapping. */
-static int moe_rpc_stage(const LinferBank *b, uint64_t off, uint64_t len, uint32_t dst,
-                         uint8_t *cached, int hit, MoeProjection *out) {
-    MoeRpc *s = &moe_rpc;
-    if (off > b->byte_len || len > b->byte_len - off) return EINVAL;
-    if (b->is_rpcmem) {
-        if (b->byte_len > BR_LIMIT - BR_EXTRA || b->paged) return EINVAL;
-        *out = (MoeProjection){b->ptr, (uint32_t)((b->byte_len + 4095u) & ~4095ULL), (uint32_t)off};
-        return 0;
-    }
-    if (dst > MOE_RPC_BYTES || len > MOE_RPC_BYTES - dst) return EINVAL;
-    if (!s->base) {
-        s->base = g_rpcmem_alloc(25, 1, MOE_RPC_BYTES + BR_EXTRA);
-        if (!s->base) return ENOMEM;
-        memset(s->base, 0, BR_CTRL);
-    }
-    uint8_t *src;
-    if (b->paged) {
-        if (!cached && !s->io) {
-            int rc = posix_memalign(&s->io, LINFER_PAGE, MOE_RPC_BYTES);
-            if (rc) return rc;
+static void moe_rpc_prefetch_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    (void)tid; (void)nth;
+    MoePrefetchCtx *p = (MoePrefetchCtx *)vctx;
+    const MoeRoutedCtx *c = p->c;
+    for (;;) {
+        uint32_t k = __atomic_fetch_add(&p->next_k, 1u, __ATOMIC_RELAXED);
+        if (k >= p->cnt) break;
+        uint32_t eid = c->active_eids[p->w0 + k];
+        uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
+        uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
+        if (gu > c->b_gu->byte_len || c->gu_one > c->b_gu->byte_len - gu ||
+            dn > c->b_dn->byte_len || c->dn_one > c->b_dn->byte_len - dn) {
+            p->rc[k] = EINVAL;
+            continue;
         }
-        src = cached ? cached : s->io;
-        if (!hit) {
-            int rc = moe_read_expert(b, off, src, (size_t)len);
-            if (rc) return rc;
+        int hit = 0, rc = 0;
+        ExpertSlot *slot = moe_cache_claim(c, gu, dn, &hit);
+        uint8_t *gu_w = NULL, *dn_w = NULL;
+        if (slot) {
+            ExpertCache *a = c->b_gu->cache;
+            gu_w = (uint8_t *)a + a->payload + (size_t)(slot - a->slots) * a->stride;
+            dn_w = gu_w + a->dn_start;
+        } else {
+            uint8_t *buf = NULL;
+            if (c->b_gu->paged || c->b_dn->paged) {
+                if (k == 0u && p->io0) buf = p->io0;
+                else {
+                    rc = posix_memalign(&p->tmp[k], LINFER_PAGE, (size_t)(c->gu_one + c->dn_one));
+                    if (!rc) buf = (uint8_t *)p->tmp[k];
+                }
+            }
+            if (!rc) {
+                gu_w = c->b_gu->paged ? buf : (c->b_gu->ptr + gu);
+                dn_w = c->b_dn->paged ? (buf + c->gu_one) : (c->b_dn->ptr + dn);
+            }
         }
-    } else src = b->ptr + off;
-    *out = (MoeProjection){s->base + BR_CTRL, MOE_RPC_BYTES, dst};
-    memcpy(out->weights + dst, src, (size_t)len);
-    s->staged_bytes += len;
-    return 0;
+        if (!rc && !hit && c->b_gu->paged) rc = moe_read_expert(c->b_gu, gu, gu_w, (size_t)c->gu_one);
+        if (!rc && !hit && c->b_dn->paged) rc = moe_read_expert(c->b_dn, dn, dn_w, (size_t)c->dn_one);
+        if (rc && slot) {
+            moe_cache_release(slot, 0);
+            slot = NULL;
+        }
+        p->slots[k] = slot;
+        p->gu_src[k] = gu_w;
+        p->dn_src[k] = dn_w;
+        p->rc[k] = rc;
+    }
 }
 
-/* E,H <= 4096 and batch <= 8 guarantee exactly one Method 2 command per
-   projection, including the 2E gate/up output. */
-static int moe_rpc_run(const MoeRoutedCtx *c, MoeProjection p, unsigned down,
-                       uint32_t batch, const float *x, float *y) {
+static int rpc_moe_batch(const MoeRoutedCtx *c, uint8_t *weights, uint32_t aligned_bytes,
+                         const MoePairDesc *descs, const uint32_t *out_pos,
+                         uint32_t n_desc, uint32_t tot_y, const float *input,
+                         const uint32_t *x_tok_idx, uint32_t x_rows) {
     MoeRpc *s = &moe_rpc;
-    s->submitted[down]++;
-    int rc = rpc_projection(s->handle, p.weights, p.bytes, p.off, c->cdsp_fmt,
-                            c->do_fwht ? 64u : 0u, batch, down ? c->h_dim : 2 * c->ei,
-                            down ? c->ei : c->h_dim, MOE_RPC_BATCH, x, y);
-    if (!rc) s->completed[down]++;
-    return rc;
-}
-
-static int moe_rpc_pair(const MoeRoutedCtx *c, const float *input, uint32_t eid) {
-    MoeRpc *s = &moe_rpc;
-    uint64_t gu = c->gu_off + eid * c->gu_one, dn = c->dn_off + eid * c->dn_one;
-    int hit;
-    ExpertSlot *slot = moe_cache_claim(c, gu, dn, &hit);
-    uint8_t *gu_cache = NULL, *dn_cache = NULL;
-    if (slot) {
-        ExpertCache *a = c->b_gu->cache;
-        gu_cache = (uint8_t *)a + a->payload + (size_t)(slot - a->slots) * a->stride;
-        dn_cache = gu_cache + a->dn_start;
-    }
-    MoeProjection up, down;
-    int rc = moe_rpc_stage(c->b_gu, gu, c->gu_one, 0, gu_cache, hit, &up);
-    if (!rc) rc = moe_rpc_stage(c->b_dn, dn, c->dn_one, (uint32_t)c->gu_one, dn_cache, hit, &down);
-    uint32_t h = c->h_dim, e = c->ei, end = c->hit_off[eid + 1];
-    float *x = s->work, *gate = x + MOE_RPC_BATCH * MOE_RPC_DIM;
-    for (uint32_t start = c->hit_off[eid]; !rc && start < end; ) {
-        uint32_t mb = end - start < MOE_RPC_BATCH ? end - start : MOE_RPC_BATCH;
-        const float *rows = input + (size_t)c->hit_m[start] * h;
-        if (mb > 1) {
-            for (uint32_t j = 0; j < mb; ++j)
-                memcpy(x + j * h, input + (size_t)c->hit_m[start + j] * h, h * sizeof(float));
-            rows = x;
+    if (!n_desc || n_desc > MOE_RPC_BATCH || !tot_y || tot_y > MOE_RPC_BATCH ||
+        aligned_bytes > BR_LIMIT - BR_EXTRA) return -EINVAL;
+    uint8_t *base = weights - BR_CTRL;
+    DoorbellState *db = (DoorbellState *)base;
+    s->submitted[0] += n_desc;
+    s->submitted[1] += n_desc;
+    pthread_mutex_lock(&rpc_mu);
+    uint32_t h = c->h_dim;
+    float *x_win = (float *)(weights + aligned_bytes + MOE_RPC_DESC_BYTES);
+    for (uint32_t j = 0; j < x_rows; ++j)
+        memcpy(x_win + (size_t)j * h, input + (size_t)x_tok_idx[j] * h, h * sizeof(float));
+    uint32_t seq = db->done_seq + 1u;
+    db->magic = 0x4C494E46u;
+    db->cmd = 3u;
+    db->pad[0] = n_desc;
+    db->pad[1] = tot_y;
+    db->fmt = c->cdsp_fmt;
+    db->rows = c->h_dim;
+    db->cols = c->ei;
+    db->had_block = c->do_fwht ? 64u : 0u;
+    db->w_off = aligned_bytes;
+    db->x_off = aligned_bytes + MOE_RPC_DESC_BYTES;
+    db->y_off = aligned_bytes + BR_VECTOR;
+    memcpy(weights + aligned_bytes, descs, (size_t)n_desc * sizeof(MoePairDesc));
+    __atomic_store_n(&db->seq, seq, __ATOMIC_RELEASE);
+    int rc = -EINVAL;
+#if defined(__GLIBC__) && defined(__linux__)
+    if (bridge_path) {
+        for (unsigned i = 0; i < BR_SLOTS; ++i) {
+            if (maps[i] != base || s->handle != bridge_handle) continue;
+            BridgeMsg m = {.op = BR_STEP, .slot = i};
+            rc = exchange(&m, NULL);
+            break;
         }
-        rc = moe_rpc_run(c, up, 0, mb, rows, gate);
-        if (rc) break;
-        for (uint32_t j = 0; j < mb; ++j) {
-            const float *g = gate + j * 2 * e;
-            for (uint32_t i = 0; i < e; ++i)
-                x[j * e + i] = (g[i] / (1.f + expf(-g[i]))) * g[e + i];
+    } else
+#endif
+    rc = bridge_step(g_invoke, s->handle, base, aligned_bytes + BR_EXTRA);
+    if (!rc && __atomic_load_n(&db->done_seq, __ATOMIC_ACQUIRE) != seq) rc = -EIO;
+    if (!rc) rc = (int)db->rc;
+    if (!rc) {
+        const float *y_src = (const float *)(weights + aligned_bytes + BR_VECTOR);
+        for (uint32_t d = 0; d < n_desc; ++d) {
+            memcpy(c->hit_dn_out + (size_t)out_pos[d] * c->h_dim,
+                   y_src + (size_t)descs[d].y_row * c->h_dim,
+                   (size_t)descs[d].mb * c->h_dim * sizeof(float));
         }
-        rc = moe_rpc_run(c, down, 1, mb, x, c->hit_dn_out + (size_t)start * h);
-        if (!rc) s->hits += mb;
-        start += mb;
     }
-    if (slot) moe_cache_release(slot, !rc);
-    if (!rc) s->pairs++;
+    pthread_mutex_unlock(&rpc_mu);
+    if (!rc) {
+        s->completed[0] += n_desc;
+        s->completed[1] += n_desc;
+        s->hits += tot_y;
+    }
     return rc;
 }
 
 static int moe_routed_cdsp(uint64_t handle, const MoeRoutedCtx *c, const float *input) {
     if (!handle || c->ei > MOE_RPC_DIM || c->h_dim > MOE_RPC_DIM ||
-        c->gu_one > MOE_RPC_BYTES || c->dn_one > MOE_RPC_BYTES - c->gu_one) return EINVAL;
+        c->gu_one > MOE_RPC_SINGLE || c->dn_one > MOE_RPC_SINGLE - c->gu_one) return EINVAL;
     if (cdsp_bind() || !g_rpcmem_alloc || !g_rpcmem_free || !g_invoke) return ENODEV;
     pthread_mutex_lock(&moe_rpc_mu);
     MoeRpc *s = &moe_rpc;
@@ -2449,13 +2473,122 @@ static int moe_routed_cdsp(uint64_t handle, const MoeRoutedCtx *c, const float *
         pthread_mutex_unlock(&moe_rpc_mu);
         return EBUSY;
     }
-    if (!s->handle) {
-        s->handle = handle;
-        s->work = malloc(3 * MOE_RPC_BATCH * MOE_RPC_DIM * sizeof(float));
-        if (!s->work) s->failed = ENOMEM;
+    if (!s->handle) s->handle = handle;
+    int direct = (c->b_gu == c->b_dn) && c->b_gu->is_rpcmem;
+    if (!s->failed && c->num_active > 0u) {
+        if (direct) {
+            if (c->b_gu->byte_len > BR_LIMIT - BR_EXTRA || c->b_gu->paged) s->failed = EINVAL;
+        } else {
+            if (!s->base) {
+                s->base = g_rpcmem_alloc(25, 1, MOE_RPC_BYTES + BR_EXTRA);
+                if (!s->base) s->failed = ENOMEM;
+                else memset(s->base, 0, BR_CTRL);
+            }
+            if (!s->failed && (c->b_gu->paged || c->b_dn->paged) && !c->b_gu->cache && !s->io)
+                s->failed = posix_memalign(&s->io, LINFER_PAGE, MOE_RPC_SINGLE);
+        }
     }
-    for (uint32_t i = 0; !s->failed && i < c->num_active; ++i)
-        s->failed = moe_rpc_pair(c, input, c->active_eids[i]);
+    uint32_t pair_bytes = (uint32_t)(c->gu_one + c->dn_one);
+    uint8_t *weights = direct ? c->b_gu->ptr : (s->base ? s->base + BR_CTRL : NULL);
+    uint32_t aligned_bytes = direct ? (uint32_t)((c->b_gu->byte_len + 4095u) & ~4095ULL) : MOE_RPC_BYTES;
+    for (uint32_t w0 = 0; !s->failed && w0 < c->num_active; w0 += MOE_RPC_BATCH) {
+        uint32_t cnt = (c->num_active - w0 < MOE_RPC_BATCH) ? (c->num_active - w0) : MOE_RPC_BATCH;
+        MoePrefetchCtx p = { .c = c, .io0 = (uint8_t *)s->io, .w0 = w0, .cnt = cnt, .next_k = 0u };
+        if (!direct) par_run_ext(cnt, (c->b_gu->paged || c->b_dn->paged), moe_rpc_prefetch_par, &p);
+        MoePairDesc descs[MOE_RPC_BATCH];
+        uint32_t out_pos[MOE_RPC_BATCH];
+        uint32_t n_desc = 0u, x_rows = 0u, y_rows = 0u, staged_used = 0u, rel_begin = 0u;
+        int shared_m = -1, shared_xr = 0, rc = 0;
+        uint32_t x_tok_idx[MOE_RPC_BATCH];
+        for (uint32_t k = 0; !rc && k < cnt; ++k) {
+            uint32_t eid = c->active_eids[w0 + k];
+            uint32_t h0 = c->hit_off[eid], end = c->hit_off[eid + 1u], hm = end - h0;
+            uint32_t first_mb = hm < MOE_RPC_BATCH ? hm : MOE_RPC_BATCH;
+            if (!direct && p.rc[k]) {
+                if (n_desc > 0u) {
+                    rc = rpc_moe_batch(c, weights, aligned_bytes, descs, out_pos, n_desc, y_rows, input, x_tok_idx, x_rows);
+                    if (!rc) {
+                        for (uint32_t j = rel_begin; j < k; ++j)
+                            if (p.slots[j]) { moe_cache_release(p.slots[j], 1); p.slots[j] = NULL; }
+                        s->pairs += (k - rel_begin);
+                        rel_begin = k;
+                    }
+                    n_desc = 0u;
+                }
+                if (!rc) rc = p.rc[k];
+                break;
+            }
+            if (n_desc > 0u && (n_desc == MOE_RPC_BATCH || y_rows + first_mb > MOE_RPC_BATCH ||
+                                (!direct && staged_used + pair_bytes > MOE_RPC_BYTES))) {
+                rc = rpc_moe_batch(c, weights, aligned_bytes, descs, out_pos, n_desc, y_rows, input, x_tok_idx, x_rows);
+                if (rc) break;
+                for (uint32_t j = rel_begin; j < k; ++j)
+                    if (p.slots[j]) { moe_cache_release(p.slots[j], 1); p.slots[j] = NULL; }
+                s->pairs += (k - rel_begin);
+                rel_begin = k;
+                n_desc = x_rows = y_rows = staged_used = 0u;
+                shared_m = -1;
+            }
+            uint32_t gu_w_off, dn_w_off;
+            if (direct) {
+                uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
+                uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
+                if (gu > c->b_gu->byte_len || c->gu_one > c->b_gu->byte_len - gu ||
+                    dn > c->b_dn->byte_len || c->dn_one > c->b_dn->byte_len - dn) { rc = EINVAL; break; }
+                gu_w_off = (uint32_t)gu;
+                dn_w_off = (uint32_t)dn;
+            } else {
+                memcpy(weights + staged_used, p.gu_src[k], (size_t)c->gu_one);
+                memcpy(weights + staged_used + c->gu_one, p.dn_src[k], (size_t)c->dn_one);
+                gu_w_off = staged_used;
+                dn_w_off = staged_used + (uint32_t)c->gu_one;
+                staged_used += pair_bytes;
+                s->staged_bytes += pair_bytes;
+            }
+            for (uint32_t start = h0; start < end; ) {
+                uint32_t mb = (end - start < MOE_RPC_BATCH) ? (end - start) : MOE_RPC_BATCH;
+                if (n_desc > 0u && (n_desc == MOE_RPC_BATCH || y_rows + mb > MOE_RPC_BATCH)) {
+                    rc = rpc_moe_batch(c, weights, aligned_bytes, descs, out_pos, n_desc, y_rows, input, x_tok_idx, x_rows);
+                    if (rc) break;
+                    for (uint32_t j = rel_begin; j < k; ++j)
+                        if (p.slots[j]) { moe_cache_release(p.slots[j], 1); p.slots[j] = NULL; }
+                    s->pairs += (k - rel_begin);
+                    rel_begin = k;
+                    n_desc = x_rows = y_rows = 0u;
+                    staged_used = direct ? 0u : pair_bytes;
+                    shared_m = -1;
+                }
+                uint32_t xr;
+                if (mb == 1u && (int)c->hit_m[start] == shared_m) {
+                    xr = (uint32_t)shared_xr;
+                } else {
+                    xr = x_rows;
+                    for (uint32_t j = 0; j < mb; ++j)
+                        x_tok_idx[xr + j] = c->hit_m[start + j];
+                    if (mb == 1u && shared_m < 0) { shared_m = (int)c->hit_m[start]; shared_xr = (int)xr; }
+                    x_rows += mb;
+                }
+                descs[n_desc] = (MoePairDesc){ gu_w_off, dn_w_off, (uint16_t)xr, (uint16_t)y_rows, (uint16_t)mb, 0u };
+                out_pos[n_desc] = start;
+                n_desc++;
+                y_rows += mb;
+                start += mb;
+            }
+        }
+        if (!rc && n_desc > 0u) {
+            rc = rpc_moe_batch(c, weights, aligned_bytes, descs, out_pos, n_desc, y_rows, input, x_tok_idx, x_rows);
+            if (!rc) {
+                for (uint32_t j = rel_begin; j < cnt; ++j)
+                    if (p.slots[j]) { moe_cache_release(p.slots[j], 1); p.slots[j] = NULL; }
+                s->pairs += (cnt - rel_begin);
+            }
+        }
+        for (uint32_t j = 0; j < cnt; ++j) {
+            if (p.slots[j]) moe_cache_release(p.slots[j], 0);
+            free(p.tmp[j]);
+        }
+        if (rc) s->failed = rc;
+    }
     int rc = s->failed;
     pthread_mutex_unlock(&moe_rpc_mu);
     return rc;
