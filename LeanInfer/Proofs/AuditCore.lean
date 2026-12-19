@@ -21,7 +21,7 @@ def allowedPureKernelPrinciples : List Name :=
     and out-of-namespace declarations are all included, as are definitions and opaques. -/
 def enumerateLeanInferConstants (env : Environment) : Array Name := Id.run do
   let mut acc : Array Name := #[]
-  for (n, _) in env.constants.map₁.toList do
+  for (n, _) in env.constants.map₁ do
     match env.getModuleIdxFor? n with
     | some idx =>
       match env.header.moduleNames[idx.toNat]? with

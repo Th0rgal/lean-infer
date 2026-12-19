@@ -9,7 +9,7 @@ and zero vendor-specific accelerator backends by default).
 
 ## Trusted by every Lean program and native build
 
-The Lean 4 (`v4.36.0`) kernel, compiler, and runtime (`libleanrt.a`), `Th0rgal/lean-sys`,
+The Lean 4 (`v4.37.1`) kernel, compiler, and runtime (`libleanrt.a`), `Th0rgal/lean-sys`,
 `Th0rgal/lean-native` (`LLVMAst`), `clang` / Qualcomm Hexagon LLVM (`hexagon-clang`), Linux / Android
 FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64 CPU).
 
@@ -205,7 +205,7 @@ using the scalar skeleton behind a mock provider in an isolated executable.
 
 ## Axiom-audit modules
 
-`LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0x4219d8bc047d92b5
+`LeanInfer/Proofs/AuditCore.lean`, 54 lines, fnv1a64=0xa9da9cb2f510a102
 `LeanInfer/Proofs/AxiomAudit.lean`, 142 lines, fnv1a64=0xd2a2ad8f8b965dbc
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
